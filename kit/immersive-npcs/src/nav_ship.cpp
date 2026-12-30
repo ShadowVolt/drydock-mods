@@ -413,15 +413,52 @@ void ShipNav::roomFloorAnchor(const ShipRoomNode& room, float out_pos[3]) {
 }
 
 uint32_t ShipNav::findContainingRoom(const ShipNavData& nav, const float pos[3], float margin_ft) {
-    // Prefer exact interior hit first, then margin hit.
-    for (const auto& r : nav.rooms) {
-        if (isRoomHit(r, pos, 0.0f)) return r.room_id;
-    }
-    if (margin_ft > 0.0f) {
-        for (const auto& r : nav.rooms) {
-            if (isRoomHit(r, pos, margin_ft)) return r.room_id;
+    // 1. When a live ship floor sampler is available, ask the exact room void first so nested rooms
+    //    (e.g. a transporter room inside the center hole of a ring promenade) never bleed into the outer AABB.
+    if (nav.ship != 0u) {
+#if !defined(__wasm__)
+        if (osm_host && osm_host->ship_floor_sample)
+#endif
+        {
+            static constexpr float kUp[3] = { 0.0f, 0.0f, 1.0f };
+            float probe[3] = { pos[0], pos[1], pos[2] };
+            uint32_t hit_rid = 0u;
+            if (snapToShipFloor(nav.ship, probe, kUp, 1.5f, 4.0f, &hit_rid) && hit_rid != 0u) {
+                const auto it = nav.room_index_by_id.find(hit_rid);
+                if (it != nav.room_index_by_id.end() &&
+                    isRoomHit(nav.rooms[it->second], pos, std::max(0.5f, margin_ft))) {
+                    return hit_rid;
+                }
+            }
         }
     }
+
+    // 2. Otherwise pick the smallest-volume containing room (exact hit first, then margin hit),
+    //    preferring non-lift rooms on volume ties.
+    auto pickSmallest = [&](float m) -> uint32_t {
+        uint32_t best_id = 0u;
+        double best_vol = std::numeric_limits<double>::max();
+        bool best_is_lift = true;
+        for (const auto& r : nav.rooms) {
+            if (!isRoomHit(r, pos, m)) continue;
+            const double vol =
+                static_cast<double>(std::max(0.1f, r.bbox_max[0] - r.bbox_min[0])) *
+                static_cast<double>(std::max(0.1f, r.bbox_max[1] - r.bbox_min[1])) *
+                static_cast<double>(std::max(0.1f, r.bbox_max[2] - r.bbox_min[2]));
+            if (best_id == 0u ||
+                vol < best_vol * 0.999 ||
+                (std::fabs(vol - best_vol) <= best_vol * 0.001 && best_is_lift && !r.is_lift_room)) {
+                best_id = r.room_id;
+                best_vol = vol;
+                best_is_lift = r.is_lift_room;
+            }
+        }
+        return best_id;
+    };
+
+    const uint32_t exact = pickSmallest(0.0f);
+    if (exact != 0u) return exact;
+    if (margin_ft > 0.0f) return pickSmallest(margin_ft);
     return 0u;
 }
 
@@ -2346,7 +2383,8 @@ void ShipNav::computeRoomSuitability(ShipNavData& nav,
         bool saw_station_or_sys_work = false;
         if (stations != nullptr) {
             for (const auto& st : *stations) {
-                if (!isFiniteVec3(st.at) || !isRoomHit(r, st.at, 1.0f)) continue;
+                if (!isFiniteVec3(st.at)) continue;
+                if (findContainingRoom(nav, st.at, 1.0f) != r.room_id) continue;
                 if (st.kind == OSM_STATION_TRANSPORTER) {
                     r.is_transporter_room = true;
                     s.transit_only = true;
@@ -2359,7 +2397,8 @@ void ShipNav::computeRoomSuitability(ShipNavData& nav,
         }
         if (systems != nullptr) {
             for (const auto& sys : *systems) {
-                if (sys.placed == 0u || !isFiniteVec3(sys.at) || !isRoomHit(r, sys.at, 1.0f)) continue;
+                if (sys.placed == 0u || !isFiniteVec3(sys.at)) continue;
+                if (findContainingRoom(nav, sys.at, 1.0f) != r.room_id) continue;
                 if (sys.kind == OSM_SYSTEM_TRANSPORTER) {
                     r.is_transporter_room = true;
                     s.transit_only = true;

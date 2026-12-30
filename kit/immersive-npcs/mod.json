@@ -2,7 +2,7 @@
   "id": "immersive-npcs",
   "name": "Immersive NPCs",
   "description": "Populates ships, space stations, cities, and building interiors with reactive GPU-instanced NPCs, outfits, animations, ambient audio, and walk-up dialogue.",
-  "version": "1.1.0",
+  "version": "1.1.2",
   "api": [1, 3],
   "kind": "mod",
   "default_enabled": false,

@@ -76,6 +76,7 @@ struct MockShipData {
     std::vector<OsmWalkSpot> spots;
     std::vector<OsmRosterEntry> roster;
     std::vector<OsmTaggedPart> tagged;
+    std::vector<OsmStation> stations;
     // Floor sample fallback for AuScOldPlan tests
     bool use_old_plan_floors = false;
     float old_plan_min[3] = { 0.0f, 0.0f, 0.0f };
@@ -130,6 +131,7 @@ struct MockHostEnv {
         table.ship_floor_sample = &shipFloorSample;
         table.ship_roster = &shipRoster;
         table.parts_tagged = &partsTagged;
+        table.stations = &shipStations;
         table.city_info = &cityInfo;
         table.city_buildings = &cityBuildings;
         table.world_roads = &worldRoads;
@@ -232,6 +234,13 @@ struct MockHostEnv {
         auto it = env->ships.find(ship);
         if (it == env->ships.end()) return 0;
         return copyBatch(it->second.roster, out, stride, most);
+    }
+
+    static uint32_t shipStations(void* self, OsmShip ship, OsmStation* out, uint32_t stride, uint32_t most) {
+        auto* env = static_cast<MockHostEnv*>(self);
+        auto it = env->ships.find(ship);
+        if (it == env->ships.end()) return 0;
+        return copyBatch(it->second.stations, out, stride, most);
     }
 
     static uint32_t partsTagged(void* self, OsmShip ship, const char* prefix, OsmTaggedPart* out, uint32_t stride, uint32_t most) {
@@ -2394,6 +2403,103 @@ void testHiddenLiftActorDoesNotShiftOutfitsOrIds() {
     CHECK(verified);
 }
 
+void testNestedTransporterRoomDoesNotPoisonOuterRing() {
+    MockHostEnv env;
+    env.reset();
+
+    auto& sd = env.ships[101];
+    sd.state.has = OSM_HAS_ON | OSM_HAS_CREW_META;
+    sd.state.on = OSM_POWER_PLANT | OSM_LIFE_SUPPORT;
+    sd.state.ship_structure = static_cast<uint32_t>(npc::ShipStructure::Spaceship);
+    sd.state.crew_capacity = 15;
+
+    // Reproduce Stalwart Defender geometry:
+    // - Bridge (239) at z=332..384.5
+    // - Top Deck (365) ring promenade at z=132.9..163.4 whose AABB encloses Teleportation Room (370)
+    // - Teleportation Room (370) nested in the center hole at [-34..34, -29..29, 131.9..177.8]
+    //   holding a StationTransporter (kind == OSM_STATION_TRANSPORTER) at (0, 0, 132.9).
+    sd.rooms.push_back(makeRoom(239, "Bridge", -52, -28, 332, 52, 60, 384.5f));
+    sd.rooms.push_back(makeRoom(365, "Top Deck", -189, -189, 132.9f, 189, 189, 163.4f));
+    sd.rooms.push_back(makeRoom(370, "Teleportation Room", -34, -29, 131.9f, 34, 29, 177.8f));
+
+    OsmStation tp = {};
+    tp.kind = OSM_STATION_TRANSPORTER;
+    tp.at[0] = 0.0f; tp.at[1] = 0.0f; tp.at[2] = 132.9f;
+    sd.stations.push_back(tp);
+
+    // Put spots on Bridge & Top Deck (and a transporter spot in room 370).
+    sd.spots.push_back(makeSpot(1, OSM_SPOT_BERTH, 239, -12, 10, 332));
+    sd.spots.push_back(makeSpot(2, OSM_SPOT_BERTH, 239, 12, 10, 332));
+    sd.spots.push_back(makeSpot(3, OSM_SPOT_WORK, 365, -80, 0, 132.9f));
+    sd.spots.push_back(makeSpot(4, OSM_SPOT_WORK, 365, 80, 0, 132.9f));
+    sd.spots.push_back(makeSpot(5, OSM_SPOT_STATION, 370, 0, 0, 132.9f));
+
+    npc::ShipNav nav;
+    const auto* d = nav.getOrBuild(101, 1010);
+    CHECK(d != nullptr);
+    CHECK(npc::ShipNav::roomAllowsAmbient(*d, 239u));
+    CHECK(npc::ShipNav::roomAllowsAmbient(*d, 365u)); // Top Deck must NOT be flagged as transporter room!
+    CHECK(!npc::ShipNav::roomAllowsAmbient(*d, 370u)); // Teleportation Room stays transit-only.
+
+    // Verify CrowdSim spawns crew on BOTH Bridge and Top Deck.
+    npc::IdentityStore ids;
+    npc::CrowdSim sim;
+    sim.syncShip(101, *d, sd.state, {}, ids, npc::Density::High, 0);
+    uint32_t bridge_n = 0, top_deck_n = 0, tp_n = 0;
+    for (uint32_t i = 0; i < sim.shipActorCount(101); ++i) {
+        npc::ActorDebugState st = {};
+        CHECK(sim.debugGetShipActor(101, i, st));
+        if (st.room_id == 239u) ++bridge_n;
+        else if (st.room_id == 365u) ++top_deck_n;
+        else if (st.room_id == 370u) ++tp_n;
+    }
+    CHECK(bridge_n >= 1u);
+    CHECK(top_deck_n >= 1u);
+    CHECK(tp_n == 0u);
+}
+
+void testPersonalSpaceSeparatesCrowdedNpcs() {
+    MockHostEnv env;
+    env.reset();
+
+    auto& sd = env.ships[102];
+    sd.state.has = OSM_HAS_ON | OSM_HAS_CREW_META;
+    sd.state.on = OSM_POWER_PLANT | OSM_LIFE_SUPPORT;
+    sd.state.ship_structure = static_cast<uint32_t>(npc::ShipStructure::Spaceship);
+    sd.state.crew_capacity = 12;
+    sd.rooms.push_back(makeRoom(1, "Lounge", 0, 0, 0, 36, 36, 12));
+    sd.spots.push_back(makeSpot(1, OSM_SPOT_WORK, 1, 18, 18, 0));
+
+    npc::ShipNav nav;
+    const auto* d = nav.getOrBuild(102, 1020);
+    CHECK(d != nullptr);
+
+    npc::IdentityStore ids;
+    npc::CrowdSim sim;
+    sim.syncShip(102, *d, sd.state, {}, ids, npc::Density::High, 0);
+    const uint32_t n = sim.shipActorCount(102);
+    CHECK(n >= 2u);
+
+    // Place actor 0 and actor 1 almost on top of each other inside the room.
+    sim.debugPlaceShipActorInRoom(102, 0u, 1u, 18.0f, 18.0f, 0.0f);
+    sim.debugPlaceShipActorInRoom(102, 1u, 1u, 18.15f, 18.10f, 0.0f);
+
+    for (int t = 0; t < 80; ++t) {
+        sim.tick(0.05f);
+    }
+
+    npc::ActorDebugState a0 = {}, a1 = {};
+    CHECK(sim.debugGetShipActor(102, 0u, a0));
+    CHECK(sim.debugGetShipActor(102, 1u, a1));
+    const float dx = a0.px - a1.px;
+    const float dy = a0.py - a1.py;
+    const float dz = a0.pz - a1.pz;
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    CHECK(dist >= 2.2f);
+    CHECK(a0.px >= 0.0f && a0.px <= 36.0f && a0.py >= 0.0f && a0.py <= 36.0f);
+    CHECK(a1.px >= 0.0f && a1.px <= 36.0f && a1.py >= 0.0f && a1.py <= 36.0f);
+}
+
 } // namespace
 
 int main() {
@@ -2417,6 +2523,8 @@ int main() {
     testLiftTeleportTransitAndTransporterTransitOnly();
     testNonConvexRoomGridAvoidsHolePillarRoofNoGhostFlyAndSkipsCrewStations();
     testHiddenLiftActorDoesNotShiftOutfitsOrIds();
+    testNestedTransporterRoomDoesNotPoisonOuterRing();
+    testPersonalSpaceSeparatesCrowdedNpcs();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "nav_and_sim_test: %d failure(s)\n", g_failures);

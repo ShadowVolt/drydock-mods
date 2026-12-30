@@ -263,6 +263,7 @@ private:
         uint32_t headBone = 7u;
         float neckPivot[3] = {0.f, 0.f, 4.1f};
         float headPivot[3] = {0.f, 0.f, 4.6f};
+        float handRestPivot[3] = {0.f, 0.f, 0.f};
         bool hasStandRig = false;
         float standBones[kCanonicalBoneCount * 12u] = {};
         float standPivots[kCanonicalBoneCount * 3u] = {};

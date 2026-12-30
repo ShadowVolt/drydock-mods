@@ -816,13 +816,26 @@ bool selectSpotInNavRoom(const ShipNavData& nav,
     }
 
     // 3. No free fixed spot -> Stage B open-floor gather ring/browser or work perimeter sampler.
+    // Include both current positions in `room_id` AND reserved destinations of peers heading into `room_id`
+    // so two NPCs walking into the same room never converge on the same open-floor coordinates.
     scratch_occupied_xyz.clear();
     for (size_t j = 0; j < soa.size(); ++j) {
-        if (j == actor_idx) continue;
-        if (soa.room_id[j] != room_id || soa.lift_phase[j] == 2u) continue;
-        scratch_occupied_xyz.push_back(soa.px[j]);
-        scratch_occupied_xyz.push_back(soa.py[j]);
-        scratch_occupied_xyz.push_back(soa.pz[j]);
+        if (j == actor_idx || soa.lift_phase[j] == 2u) continue;
+        if (soa.room_id[j] == room_id) {
+            scratch_occupied_xyz.push_back(soa.px[j]);
+            scratch_occupied_xyz.push_back(soa.py[j]);
+            scratch_occupied_xyz.push_back(soa.pz[j]);
+        }
+        if (soa.target_room_id[j] == room_id) {
+            const float dtx = soa.tx[j] - soa.px[j];
+            const float dty = soa.ty[j] - soa.py[j];
+            const float dtz = soa.tz[j] - soa.pz[j];
+            if (soa.room_id[j] != room_id || (dtx * dtx + dty * dty + dtz * dtz) > 1.0f) {
+                scratch_occupied_xyz.push_back(soa.tx[j]);
+                scratch_occupied_xyz.push_back(soa.ty[j]);
+                scratch_occupied_xyz.push_back(soa.tz[j]);
+            }
+        }
     }
 
     OpenFloorSpot ofs;
@@ -3894,6 +3907,7 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
             float dir_z = tdz / dist;
 
             float sep_x = 0.0f, sep_y = 0.0f, sep_z = 0.0f;
+            float nearest_peer_sq = 1.0e9f;
             const int32_t bcx = static_cast<int32_t>(std::floor(soa.px[i] * inv_cell));
             const int32_t bcy = static_cast<int32_t>(std::floor(soa.py[i] * inv_cell));
             const int32_t bcz = static_cast<int32_t>(std::floor(soa.pz[i] * inv_cell));
@@ -3903,26 +3917,53 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                     for (int32_t ox = -1; ox <= 1 && checked < 8; ++ox) {
                         const int32_t b = hashCellKey(bcx + ox, bcy + oy, bcz + oz);
                         for (int32_t j = m_hashHead[static_cast<size_t>(b)]; j >= 0 && checked < 8; j = m_hashNext[static_cast<size_t>(j)]) {
-                            if (static_cast<size_t>(j) == i) continue;
-                            const float rx = soa.px[i] - soa.px[static_cast<size_t>(j)];
-                            const float ry = soa.py[i] - soa.py[static_cast<size_t>(j)];
-                            const float rz = soa.pz[i] - soa.pz[static_cast<size_t>(j)];
+                            const size_t ju = static_cast<size_t>(j);
+                            if (ju == i || soa.lift_phase[ju] == 2u) continue;
+                            if (is_ship && soa.room_id[ju] != soa.room_id[i]) continue;
+                            const float rx = soa.px[i] - soa.px[ju];
+                            const float ry = soa.py[i] - soa.py[ju];
+                            const float rz = soa.pz[i] - soa.pz[ju];
                             const float dsq = rx * rx + ry * ry + rz * rz;
-                            if (dsq > 1.0e-4f && dsq < 9.0f) {
-                                const float inv_d = 1.0f / std::sqrt(dsq);
-                                const float w = (3.0f - (1.0f / inv_d)) * 0.35f;
-                                sep_x += rx * inv_d * w;
-                                sep_y += ry * inv_d * w;
-                                sep_z += rz * inv_d * w;
+                            if (dsq < 3.4f * 3.4f) {
+                                if (dsq < nearest_peer_sq) nearest_peer_sq = dsq;
+                                float nx = rx, ny = ry, nz = rz;
+                                float d = 0.0f;
+                                if (dsq < 1.0e-4f) {
+                                    const float a = static_cast<float>(i) * 2.3999632f;
+                                    const float sgn = (i < ju) ? 1.0f : -1.0f;
+                                    nx = std::cos(a) * sgn;
+                                    ny = std::sin(a) * sgn;
+                                    nz = 0.0f;
+                                } else {
+                                    d = std::sqrt(dsq);
+                                    const float inv_d = 1.0f / d;
+                                    nx *= inv_d; ny *= inv_d; nz *= inv_d;
+                                }
+                                // Stronger repulsion inside personal space (< 2.4 ft) + right-hand passing bias.
+                                const float w = (d < 2.4f) ? ((2.4f - d) * 0.95f + 0.45f) : ((3.4f - d) * 0.45f);
+                                sep_x += nx * w;
+                                sep_y += ny * w;
+                                sep_z += nz * w;
+                                if (!use_3d_steer && d < 2.8f) {
+                                    const float side_x = dir_y * uz - dir_z * uy;
+                                    const float side_y = dir_z * ux - dir_x * uz;
+                                    const float side_z = dir_x * uy - dir_y * ux;
+                                    const float sgn = (i < ju) ? 1.0f : -1.0f;
+                                    const float lat_w = (2.8f - d) * 0.35f;
+                                    sep_x += side_x * sgn * lat_w;
+                                    sep_y += side_y * sgn * lat_w;
+                                    sep_z += side_z * sgn * lat_w;
+                                }
                                 ++checked;
                             }
                         }
                     }
                 }
             }
+            const float sep_cap = (nearest_peer_sq < 2.4f * 2.4f) ? 1.65f : 0.85f;
             const float sep_len = std::sqrt(sep_x * sep_x + sep_y * sep_y + sep_z * sep_z);
-            if (sep_len > 0.70f) {
-                const float inv = 0.70f / sep_len;
+            if (sep_len > sep_cap) {
+                const float inv = sep_cap / sep_len;
                 sep_x *= inv; sep_y *= inv; sep_z *= inv;
             }
 
@@ -4364,26 +4405,36 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
             }
         }
 
-        // Gentle idle separation on ships so stationary NPCs in the same room never stack inside each other.
-        if (is_ship && ship_ctx && !is_moving && st != NpcState::Sleep) {
+        // Continuous personal-space separation so NPCs (stationary or passing) never stand inside each other.
+        // Anchored seat/berth occupants stay planted while unseated neighbors yield around them.
+        const bool self_seated_anchor = is_ship && ship_ctx &&
+                                        (st == NpcState::Sit || st == NpcState::Eat || st == NpcState::Sleep) &&
+                                        holdsSeatSpot(ship_ctx->nav, soa.reserved_spot[i]);
+        if (st != NpcState::Sleep && !self_seated_anchor && soa.lift_phase[i] != 2u &&
+            ((is_ship && ship_ctx) || (!is_ship && world_ctx))) {
+            constexpr float kPersonalSpaceFt = 2.8f;
             float idle_sx = 0.0f, idle_sy = 0.0f, idle_sz = 0.0f;
             const int32_t bcx = static_cast<int32_t>(std::floor(soa.px[i] * inv_cell));
             const int32_t bcy = static_cast<int32_t>(std::floor(soa.py[i] * inv_cell));
             const int32_t bcz = static_cast<int32_t>(std::floor(soa.pz[i] * inv_cell));
             int checked = 0;
-            for (int32_t oz = -1; oz <= 1 && checked < 6; ++oz) {
-                for (int32_t oy = -1; oy <= 1 && checked < 6; ++oy) {
-                    for (int32_t ox = -1; ox <= 1 && checked < 6; ++ox) {
+            for (int32_t oz = -1; oz <= 1 && checked < 8; ++oz) {
+                for (int32_t oy = -1; oy <= 1 && checked < 8; ++oy) {
+                    for (int32_t ox = -1; ox <= 1 && checked < 8; ++ox) {
                         const int32_t b = hashCellKey(bcx + ox, bcy + oy, bcz + oz);
-                        for (int32_t j = m_hashHead[static_cast<size_t>(b)]; j >= 0 && checked < 6; j = m_hashNext[static_cast<size_t>(j)]) {
+                        for (int32_t j = m_hashHead[static_cast<size_t>(b)]; j >= 0 && checked < 8; j = m_hashNext[static_cast<size_t>(j)]) {
                             const size_t ju = static_cast<size_t>(j);
-                            if (ju == i || soa.room_id[ju] != soa.room_id[i]) continue;
+                            if (ju == i || soa.lift_phase[ju] == 2u) continue;
+                            if (is_ship && soa.room_id[ju] != soa.room_id[i]) continue;
+                            if (!is_ship && soa.domain_idx[ju] != soa.domain_idx[i]) continue;
                             const float rx = soa.px[i] - soa.px[ju];
                             const float ry = soa.py[i] - soa.py[ju];
                             const float rz = soa.pz[i] - soa.pz[ju];
                             const float dsq = rx * rx + ry * ry + rz * rz;
-                            if (dsq < 1.8f * 1.8f) {
+                            const float min_r = is_moving ? 2.1f : kPersonalSpaceFt;
+                            if (dsq < min_r * min_r) {
                                 float nx = rx, ny = ry, nz = rz;
+                                float d = 0.0f;
                                 if (dsq < 1.0e-4f) {
                                     const float a = static_cast<float>(i) * 2.3999632f;
                                     const float sgn = (i < ju) ? 1.0f : -1.0f;
@@ -4391,10 +4442,17 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                                     ny = std::sin(a) * sgn;
                                     nz = 0.0f;
                                 } else {
-                                    const float inv_d = 1.0f / std::sqrt(dsq);
+                                    d = std::sqrt(dsq);
+                                    const float inv_d = 1.0f / d;
                                     nx *= inv_d; ny *= inv_d; nz *= inv_d;
                                 }
-                                const float push = (1.8f - std::sqrt(std::max(0.0f, dsq))) * 0.5f;
+                                const bool peer_seated = is_ship && ship_ctx &&
+                                    (static_cast<NpcState>(soa.state[ju]) == NpcState::Sit ||
+                                     static_cast<NpcState>(soa.state[ju]) == NpcState::Eat ||
+                                     static_cast<NpcState>(soa.state[ju]) == NpcState::Sleep) &&
+                                    holdsSeatSpot(ship_ctx->nav, soa.reserved_spot[ju]);
+                                const float share = peer_seated ? 1.0f : 0.6f;
+                                const float push = (min_r - d) * share;
                                 idle_sx += nx * push;
                                 idle_sy += ny * push;
                                 idle_sz += nz * push;
@@ -4407,35 +4465,62 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
             if (checked > 0) {
                 projectTangent(idle_sx, idle_sy, idle_sz, ux, uy, uz, idle_sx, idle_sy, idle_sz);
                 const float plen = std::sqrt(idle_sx * idle_sx + idle_sy * idle_sy + idle_sz * idle_sz);
-                const float max_nudge = std::min(plen, 2.5f * step_dt);
+                const float max_nudge = std::min(plen, 4.2f * step_dt);
                 if (plen > 1.0e-4f && max_nudge > 0.0f) {
-                    const float k = max_nudge / plen;
-                    float npx = soa.px[i] + idle_sx * k;
-                    float npy = soa.py[i] + idle_sy * k;
-                    float npz = soa.pz[i] + idle_sz * k;
-                    const bool has_grid = ShipNav::roomHasFloorGrid(ship_ctx->nav, soa.room_id[i]);
-                    if (has_grid) {
-                        float nudge_pos[3] = { npx, npy, npz };
+                    const float dx0 = idle_sx / plen;
+                    const float dy0 = idle_sy / plen;
+                    const float dz0 = idle_sz / plen;
+                    // Also prepare +/-90-deg tangent slide directions so NPCs near a wall slide apart instead of stalling overlapped.
+                    const float tx0 = dy0 * uz - dz0 * uy;
+                    const float ty0 = dz0 * ux - dx0 * uz;
+                    const float tz0 = dx0 * uy - dy0 * ux;
+                    const float tries[3][3] = {
+                        { dx0, dy0, dz0 },
+                        { tx0, ty0, tz0 },
+                        { -tx0, -ty0, -tz0 }
+                    };
+                    if (is_ship && ship_ctx) {
+                        const bool has_grid = ShipNav::roomHasFloorGrid(ship_ctx->nav, soa.room_id[i]);
                         const float nudge_up[3] = { ux, uy, uz };
-                        uint32_t hit_rid = 0u;
-                        if (ShipNav::snapToShipFloor(ship_ctx->ship, nudge_pos, nudge_up, 1.5f, 2.2f, &hit_rid) &&
-                            hit_rid == soa.room_id[i] &&
-                            ShipNav::isPointWalkableInRoom(ship_ctx->nav, soa.room_id[i], nudge_pos, 3.0f)) {
-                            soa.px[i] = nudge_pos[0]; soa.py[i] = nudge_pos[1]; soa.pz[i] = nudge_pos[2];
+                        for (int ti = 0; ti < 3; ++ti) {
+                            float npx = soa.px[i] + tries[ti][0] * max_nudge;
+                            float npy = soa.py[i] + tries[ti][1] * max_nudge;
+                            float npz = soa.pz[i] + tries[ti][2] * max_nudge;
+                            if (has_grid) {
+                                float nudge_pos[3] = { npx, npy, npz };
+                                uint32_t hit_rid = 0u;
+                                if (ShipNav::snapToShipFloor(ship_ctx->ship, nudge_pos, nudge_up, 1.5f, 2.2f, &hit_rid) &&
+                                    hit_rid == soa.room_id[i] &&
+                                    ShipNav::isPointWalkableInRoom(ship_ctx->nav, soa.room_id[i], nudge_pos, 3.0f)) {
+                                    soa.px[i] = nudge_pos[0]; soa.py[i] = nudge_pos[1]; soa.pz[i] = nudge_pos[2];
+                                    break;
+                                }
+                            } else {
+                                const uint32_t ridx = findRoomIndex(ship_ctx->nav, soa.room_id[i]);
+                                if (ridx != UINT32_MAX) {
+                                    const ShipRoomNode& r = ship_ctx->nav.rooms[ridx];
+                                    npx = std::max(r.bbox_min[0] + 0.5f, std::min(r.bbox_max[0] - 0.5f, npx));
+                                    npy = std::max(r.bbox_min[1] + 0.5f, std::min(r.bbox_max[1] - 0.5f, npy));
+                                    npz = std::max(r.bbox_min[2], std::min(r.bbox_max[2], npz));
+                                }
+                                float nudge_pos[3] = { npx, npy, npz };
+                                if (ShipNav::snapToShipFloor(ship_ctx->ship, nudge_pos, nudge_up, 1.5f, 2.5f)) {
+                                    soa.px[i] = nudge_pos[0]; soa.py[i] = nudge_pos[1]; soa.pz[i] = nudge_pos[2];
+                                } else {
+                                    soa.px[i] = npx; soa.py[i] = npy; soa.pz[i] = npz;
+                                }
+                                break;
+                            }
                         }
-                    } else {
-                        const uint32_t ridx = findRoomIndex(ship_ctx->nav, soa.room_id[i]);
-                        if (ridx != UINT32_MAX) {
-                            const ShipRoomNode& r = ship_ctx->nav.rooms[ridx];
-                            npx = std::max(r.bbox_min[0] + 0.5f, std::min(r.bbox_max[0] - 0.5f, npx));
-                            npy = std::max(r.bbox_min[1] + 0.5f, std::min(r.bbox_max[1] - 0.5f, npy));
-                            npz = std::max(r.bbox_min[2], std::min(r.bbox_max[2], npz));
-                        }
-                        soa.px[i] = npx; soa.py[i] = npy; soa.pz[i] = npz;
-                        float nudge_pos[3] = { soa.px[i], soa.py[i], soa.pz[i] };
-                        const float nudge_up[3] = { ux, uy, uz };
-                        if (ShipNav::snapToShipFloor(ship_ctx->ship, nudge_pos, nudge_up, 1.5f, 2.5f)) {
-                            soa.px[i] = nudge_pos[0]; soa.py[i] = nudge_pos[1]; soa.pz[i] = nudge_pos[2];
+                    } else if (!is_ship && world_ctx) {
+                        const uint32_t di = soa.domain_idx[i];
+                        if (di < world_ctx->grids.size()) {
+                            float gx = soa.px[i] + dx0 * max_nudge;
+                            float gy = soa.py[i] + dy0 * max_nudge;
+                            float gz = soa.pz[i];
+                            if (nudgeToWalkableGrid(world_ctx->grids[di], gx, gy, gx, gy, gz)) {
+                                soa.px[i] = gx; soa.py[i] = gy; soa.pz[i] = gz;
+                            }
                         }
                     }
                 }

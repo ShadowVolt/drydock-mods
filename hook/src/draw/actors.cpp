@@ -2695,6 +2695,7 @@ OsmArchetype Actors::archetypeFromSpecies(const QString& modId, const OsmArchety
                     std::memcpy(rec.headPivot, parsed.joints[j].restPos, sizeof rec.headPivot);
                 } else if (jn.contains(QStringLiteral("hand_r")) || jn.contains(QStringLiteral("righthand")) || jn.contains(QStringLiteral("wrist_r"))) {
                     rec.handBone = uint32_t(j);
+                    std::memcpy(rec.handRestPivot, parsed.joints[j].restPos, sizeof rec.handRestPivot);
                 }
             }
         }
@@ -2746,6 +2747,30 @@ OsmArchetype Actors::archetypeFromSpecies(const QString& modId, const OsmArchety
             rec.hasStandRig = true;
             rec.neckPivot[0] = 0.f; rec.neckPivot[1] = 0.f; rec.neckPivot[2] = 4.70f;
             rec.headPivot[0] = 0.f; rec.headPivot[1] = 0.f; rec.headPivot[2] = 5.30f;
+            // Invert standBones[kDefaultRightHandBone] on standPivots[kDefaultRightHandBone] to recover
+            // the rest-pose wrist point, then offset +0.25 ft along rest +y into the palm.
+            {
+                const float* rb = rec.standBones + size_t(kDefaultRightHandBone) * 12u;
+                const float* sp = rec.standPivots + size_t(kDefaultRightHandBone) * 3u;
+                const float a00 = rb[0], a01 = rb[1], a02 = rb[2];
+                const float a10 = rb[4], a11 = rb[5], a12 = rb[6];
+                const float a20 = rb[8], a21 = rb[9], a22 = rb[10];
+                const float det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+                if (std::fabs(det) > 1e-6f && std::isfinite(det)) {
+                    const float invDet = 1.f / det;
+                    const float dx = sp[0] - rb[3];
+                    const float dy = sp[1] - rb[7];
+                    const float dz = sp[2] - rb[11];
+                    const float rx = ((a11 * a22 - a12 * a21) * dx + (a02 * a21 - a01 * a22) * dy + (a01 * a12 - a02 * a11) * dz) * invDet;
+                    const float ry = ((a12 * a20 - a10 * a22) * dx + (a00 * a22 - a02 * a20) * dy + (a02 * a10 - a00 * a12) * dz) * invDet;
+                    const float rz = ((a10 * a21 - a11 * a20) * dx + (a01 * a20 - a00 * a21) * dy + (a00 * a11 - a01 * a10) * dz) * invDet;
+                    if (std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz)) {
+                        rec.handRestPivot[0] = rx;
+                        rec.handRestPivot[1] = ry + 0.25f;
+                        rec.handRestPivot[2] = rz;
+                    }
+                }
+            }
         }
         const int vCount = pos.size() / 3;
         rec.vertices.resize(vCount);
@@ -3011,6 +3036,15 @@ void Actors::cacheHandBoneTransformLocked(uint32_t frameKind, uint32_t frameHand
     const float blend = std::isfinite(qa.inst.blend) ? std::clamp(qa.inst.blend, 0.f, 1.f) : 0.f;
     for (int k = 0; k < 12; ++k)
         boneMat[k] = matA[k] + (matB[k] - matA[k]) * blend;
+
+    // Transform rest-pose hand palm pivot (scaled by bodyScale) through the skinning matrix
+    // so prop origin (0, 0, 0) lands inside the actor's posed hand instead of the rotated waist.
+    const float px = arch.handRestPivot[0] * arch.bodyScale;
+    const float py = arch.handRestPivot[1] * arch.bodyScale;
+    const float pz = arch.handRestPivot[2] * arch.bodyScale;
+    boneMat[3] = boneMat[0] * px + boneMat[1] * py + boneMat[2] * pz + boneMat[3];
+    boneMat[7] = boneMat[4] * px + boneMat[5] * py + boneMat[6] * pz + boneMat[7];
+    boneMat[11] = boneMat[8] * px + boneMat[9] * py + boneMat[10] * pz + boneMat[11];
 
     float worldHand[12];
     mul3x4(qa.inst.xform, boneMat, worldHand);

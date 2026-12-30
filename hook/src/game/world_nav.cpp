@@ -768,6 +768,7 @@ void WorldNav::refreshShipLive(OsmShip ship, const void* daSc, bool isAboard, ui
     data.isAboard = isAboard;
     data.isOpenAccess = false;
     uint32_t nextEdgeId = 1u;
+    QVector<PropObstacleBox> rawPropBoxes;
 
     for (auto it = parts->cbegin(); it != parts->cend(); ++it) {
         const void* part = it.value();
@@ -820,6 +821,52 @@ void WorldNav::refreshShipLive(OsmShip ship, const void* daSc, bool isAboard, ui
                 : std::array<float, 3>{0.f, 0.f, 0.f};
             data.spots.append(makeSpotForPart(uint32_t(data.spots.size() + 1), uint32_t(partType), 0u, pos, {0.f, 1.f, 0.f}, it.key()));
         }
+
+        // Collect compact non-marker interior MESH props (partType == 1) so shipFloorSample
+        // keeps NPCs out of collisionless furniture, consoles, pillars, and crates.
+        if (partType == 1 && hasExtents && rawPropBoxes.size() < 2048 &&
+            !group.contains(QStringLiteral("#osm1-"))) {
+            const float dx = std::fabs(bboxMax[0] - bboxMin[0]);
+            const float dy = std::fabs(bboxMax[1] - bboxMin[1]);
+            const float dz = std::fabs(bboxMax[2] - bboxMin[2]);
+            if (dz >= 0.9f && dx <= 25.f && dy <= 25.f && (dx * dy) <= 400.f) {
+                PropObstacleBox ob;
+                std::memcpy(ob.min, bboxMin, sizeof(ob.min));
+                std::memcpy(ob.max, bboxMax, sizeof(ob.max));
+                rawPropBoxes.append(ob);
+            }
+        }
+    }
+
+    // Bind compact mesh prop boxes to their tightest containing room, rejecting room-shell sizes.
+    for (PropObstacleBox ob : rawPropBoxes) {
+        const float cx = 0.5f * (ob.min[0] + ob.max[0]);
+        const float cy = 0.5f * (ob.min[1] + ob.max[1]);
+        const float cz = 0.5f * (ob.min[2] + ob.max[2]);
+        const float propArea = std::max(0.f, ob.max[0] - ob.min[0]) * std::max(0.f, ob.max[1] - ob.min[1]);
+        const OsmWalkRoom* bestRoom = nullptr;
+        double bestVol = std::numeric_limits<double>::max();
+        for (const OsmWalkRoom& r : data.rooms) {
+            if (r.room_type == 9u) continue;
+            if (cx >= r.bbox_min[0] && cx <= r.bbox_max[0] &&
+                cy >= r.bbox_min[1] && cy <= r.bbox_max[1] &&
+                cz >= r.bbox_min[2] && cz <= r.bbox_max[2]) {
+                const double vol = double(std::max(0.1f, r.bbox_max[0] - r.bbox_min[0])) *
+                                   double(std::max(0.1f, r.bbox_max[1] - r.bbox_min[1])) *
+                                   double(std::max(0.1f, r.bbox_max[2] - r.bbox_min[2]));
+                if (!bestRoom || vol < bestVol) {
+                    bestRoom = &r;
+                    bestVol = vol;
+                }
+            }
+        }
+        if (!bestRoom) continue;
+        const float roomArea = std::max(1.f, bestRoom->bbox_max[0] - bestRoom->bbox_min[0]) *
+                               std::max(1.f, bestRoom->bbox_max[1] - bestRoom->bbox_min[1]);
+        if (propArea >= roomArea * 0.45f) continue;
+        if (ob.max[2] <= bestRoom->bbox_min[2] + 0.9f || ob.min[2] >= bestRoom->bbox_min[2] + 5.0f) continue;
+        ob.roomId = bestRoom->room_id;
+        data.propObstacles.append(ob);
     }
 
     // Fallback to compact AuScOldPlan synthetic rooms when no Room/RoomVoid parts exist.
@@ -1532,8 +1579,8 @@ uint32_t WorldNav::shipFloorSample(OsmShip ship, const float at[3], const float 
                             ship::Point hitAt = {}, hitNorm = {};
                             blocked = pathBlockedFn(liveRef.ptr, &c0, &c1, &hitAt, &hitNorm, nullptr);
                         }
+                        uint32_t roomId = 0u;
                         if (!blocked) {
-                            uint32_t roomId = 0u;
                             if (roomVoidAtFn && lockDes && unlockDes && partsFn) {
                                 struct ScUnlockGuard
                                 {
@@ -1554,6 +1601,27 @@ uint32_t WorldNav::shipFloorSample(OsmShip ship, const float at[3], const float 
                                     }
                                 }
                             }
+                            // Reject cells whose body column [0.9..5.0 ft] overlaps a collisionless interior MESH prop.
+                            if (!walkCopy.propObstacles.isEmpty()) {
+                                const float fx = float(foot.x);
+                                const float fy = float(foot.y);
+                                const float fz0 = float(foot.z + uz * 0.9);
+                                const float fz1 = float(foot.z + uz * 5.0);
+                                const float zLo = std::min(fz0, fz1);
+                                const float zHi = std::max(fz0, fz1);
+                                constexpr float kPad = 0.55f;
+                                for (const PropObstacleBox& ob : walkCopy.propObstacles) {
+                                    if (roomId != 0u && ob.roomId != 0u && ob.roomId != roomId) continue;
+                                    if (fx + kPad >= ob.min[0] && fx - kPad <= ob.max[0] &&
+                                        fy + kPad >= ob.min[1] && fy - kPad <= ob.max[1] &&
+                                        zHi >= ob.min[2] && zLo <= ob.max[2]) {
+                                        blocked = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!blocked) {
                             const double queryH = pt.x * ux + pt.y * uy + pt.z * uz;
                             sample.has_floor = 1u;
                             sample.floor_z = float(queryH - htAbv);

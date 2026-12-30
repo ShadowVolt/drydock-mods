@@ -51,12 +51,20 @@ struct OldPlanInput
     QVector<OldPlanEdgeInput> edges;
 };
 
+struct PropObstacleBox
+{
+    float min[3] = {};
+    float max[3] = {};
+    uint32_t roomId = 0;
+};
+
 struct ShipWalkData
 {
     QVector<OsmWalkRoom> rooms;
     QVector<OsmWalkEdge> edges;
     QVector<OsmWalkSpot> spots;
     QVector<OsmRosterEntry> roster;
+    QVector<PropObstacleBox> propObstacles;
     uint32_t empireId = 0;
     bool isAboard = false;
     bool isOpenAccess = false;
