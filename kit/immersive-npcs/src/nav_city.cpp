@@ -93,6 +93,20 @@ void boundedBuildingWalkSpots(OsmBuilding b, std::vector<OsmWalkSpot>& out) {
     out.resize(std::min<uint32_t>(got, count));
 }
 
+void boundedBuildingTaggedParts(OsmBuilding b, std::vector<OsmTaggedPart>& out) {
+    out.clear();
+    if (!b) return;
+#if !defined(__wasm__)
+    if (!osm_host || !osm_host->building_parts_tagged) return;
+#endif
+    const uint32_t reported = osm_building_parts_tagged(b, kNpcMarkerPrefix, nullptr, sizeof(OsmTaggedPart), 0);
+    const uint32_t count = std::min<uint32_t>(reported, ShipNav::kMaxTagged);
+    if (count == 0) return;
+    out.resize(count);
+    const uint32_t got = osm_building_parts_tagged(b, kNpcMarkerPrefix, out.data(), sizeof(OsmTaggedPart), count);
+    out.resize(std::min<uint32_t>(got, count));
+}
+
 float cellCost(uint8_t kind) {
     switch (kind) {
         case kCellRoadShoulder: return 0.55f;
@@ -568,6 +582,7 @@ void CityNav::clear() {
     m_domains.clear();
     m_domainIndex.clear();
     m_links.clear();
+    m_interiorCache.clear();
 }
 
 const DomainGrid* CityNav::findDomainLocked(const NavDomainKey& key) const {
@@ -883,7 +898,6 @@ uint32_t CityNav::computeTargetCityNpcCount(const OsmCityInfo& info,
     const float mult = densityMultiplier(density);
     const float morale_factor = info.has_morale ?
         (0.75f + 0.45f * std::max(0.0f, std::min(1.0f, info.morale_x100 / 100.0f))) : 1.0f;
-    const float night_factor = isNight(info) ? 0.45f : 1.0f;
 
     float base = 0.0f;
     if (kind == OSM_SETTLEMENT_MILITARY_BASE) {
@@ -893,57 +907,307 @@ uint32_t CityNav::computeTargetCityNpcCount(const OsmCityInfo& info,
         }
         base = 6.0f + static_cast<float>(std::max<uint32_t>(mil_b, 1u)) * 3.0f +
                static_cast<float>(info.residents) * 0.25f;
-        const int n = static_cast<int>(std::lround(base * mult * (isNight(info) ? 0.75f : 1.0f)));
+        const int n = static_cast<int>(std::lround(base * mult));
         return static_cast<uint32_t>(std::max(4, std::min(160, n)));
     }
 
     if (kind == OSM_SETTLEMENT_OUTPOST) {
         base = 4.0f + static_cast<float>(buildings.size()) * 2.0f +
                static_cast<float>(info.residents) * 0.5f;
-        const int n = static_cast<int>(std::lround(base * mult * (isNight(info) ? 0.65f : 1.0f)));
+        const int n = static_cast<int>(std::lround(base * mult));
         return static_cast<uint32_t>(std::max(3, std::min(80, n)));
     }
 
-    // Standard Capitol / city.
+    // Standard Capitol / city (stable 24h resident roster; streets empty organically indoors).
     if (info.residents == 0u && buildings.empty()) return 0u;
     base = 4.0f + static_cast<float>(buildings.size()) * 1.5f +
            std::min(180.0f, static_cast<float>(info.residents) * 0.45f);
-    const int n = static_cast<int>(std::lround(base * mult * morale_factor * night_factor));
+    const int n = static_cast<int>(std::lround(base * mult * morale_factor));
     return static_cast<uint32_t>(std::max(2, std::min(250, n)));
 }
 
 CityBuildingCategory CityNav::classifyBuildingIndustry(const OsmBuildingInfo& b) {
-    // TODO(Writer B)
-    (void)b;
-    return CityBuildingCategory::Infrastructure;
+    const uint32_t id = b.industry_type;
+
+    // 1. Infrastructure checked first so roads/lights/platforms/fences/domes are never anchors.
+    if (id == 2u || id == 5u || id == 10u || id == 13u ||
+        (id >= 36u && id <= 38u) || id == 129u ||
+        (id >= 131u && id <= 133u)) {
+        return CityBuildingCategory::Infrastructure;
+    }
+
+    // 2. Explicit Home IDs (before is_military fallback so barracks classify as Home).
+    if (id == 18u || id == 20u || id == 21u || id == 22u || id == 27u) {
+        return CityBuildingCategory::Home;
+    }
+
+    // 3. Tavern / Leisure.
+    if (id == 1u || id == 40u || (id >= 102u && id <= 105u) ||
+        (id >= 112u && id <= 114u) || id == 120u) {
+        return CityBuildingCategory::TavernLeisure;
+    }
+
+    // 4. Civic / Commercial.
+    if (id == 3u || id == 100u || id == 101u || id == 111u || id == 119u ||
+        (id >= 121u && id <= 125u) || id == 127u || id == 130u) {
+        return CityBuildingCategory::CivicCommercial;
+    }
+
+    // 5. Military (checked before 137..140 so 139 maps to Military).
+    if (id == 11u || id == 12u || id == 19u || id == 28u || id == 29u ||
+        id == 128u || (id >= 134u && id <= 136u) || id == 139u) {
+        return CityBuildingCategory::Military;
+    }
+
+    // 6. Industrial.
+    if (id == 4u || (id >= 30u && id <= 35u) || (id >= 41u && id <= 48u) ||
+        (id >= 50u && id <= 52u) || (id >= 60u && id <= 68u) ||
+        (id >= 70u && id <= 90u) || id == 109u || id == 110u ||
+        id == 126u || (id >= 137u && id <= 140u)) {
+        return CityBuildingCategory::Industrial;
+    }
+
+    // 7. Signal fallbacks for unmapped / generic industry_type.
+    if (b.is_military != 0u) return CityBuildingCategory::Military;
+    if (b.residents > 0u) return CityBuildingCategory::Home;
+    if (b.workers > 0u) return CityBuildingCategory::Industrial;
+    return CityBuildingCategory::CivicCommercial;
 }
 
 std::vector<CityPlazaCandidate> CityNav::rankCityPlazas(const NavDomainKey& domain) const {
-    // TODO(Writer B)
-    (void)domain;
-    return {};
+    std::vector<CityPlazaCandidate> out;
+    for (const auto& bs : m_buildings) {
+        if (!(bs.domain == domain)) continue;
+        if (classifyBuildingIndustry(bs.info) == CityBuildingCategory::Infrastructure) continue;
+
+        float score = 0.0f;
+        uint32_t cap = 8u;
+        const uint32_t id = bs.info.industry_type;
+        if (id == 1u || id == 114u) {
+            score = 90.0f;
+            cap = 14u;
+        } else if (id == 105u || id == 102u || id == 112u || id == 113u) {
+            score = 75.0f;
+            cap = 12u;
+        } else if (id == 104u || id == 103u || id == 40u) {
+            score = 55.0f;
+            cap = 8u;
+        } else {
+            continue;
+        }
+
+        CityPlazaCandidate cand;
+        cand.domain = domain;
+        std::memcpy(cand.pos, bs.entrance_xyz, sizeof(cand.pos));
+        cand.building = bs.info.handle;
+        cand.base_score = score;
+        cand.soft_capacity = cap;
+        out.push_back(cand);
+    }
+
+    std::sort(out.begin(), out.end(), [](const CityPlazaCandidate& a, const CityPlazaCandidate& b) {
+        if (std::fabs(a.base_score - b.base_score) > 1.0e-4f) {
+            return a.base_score > b.base_score;
+        }
+        return a.building < b.building;
+    });
+
+    if (!out.empty()) return out;
+
+    // Bare or infrastructure-only outpost fallback: nearest walkable road shoulder or grid center.
+    CityPlazaCandidate fb;
+    fb.domain = domain;
+    fb.building = 0u;
+    fb.base_score = 10.0f;
+    fb.soft_capacity = 8u;
+
+    const DomainGrid* g = findDomainLocked(domain);
+    if (g && g->width > 0 && g->height > 0 &&
+        g->cells.size() >= static_cast<size_t>(g->width * g->height) &&
+        g->heights.size() >= static_cast<size_t>(g->width * g->height)) {
+        const float mid_x = 0.5f * static_cast<float>(g->width - 1);
+        const float mid_y = 0.5f * static_cast<float>(g->height - 1);
+        int32_t best_road_x = -1, best_road_y = -1;
+        float best_road_d2 = 1.0e30f;
+        int32_t best_any_x = -1, best_any_y = -1;
+        float best_any_d2 = 1.0e30f;
+
+        for (int32_t gy = 0; gy < g->height; ++gy) {
+            for (int32_t gx = 0; gx < g->width; ++gx) {
+                const uint8_t cell = g->cells[static_cast<size_t>(gy * g->width + gx)];
+                if (DomainGrid::isBlocked(cell)) continue;
+                const float dx = static_cast<float>(gx) - mid_x;
+                const float dy = static_cast<float>(gy) - mid_y;
+                const float d2 = dx * dx + dy * dy;
+                if (cell == kCellRoadShoulder && d2 < best_road_d2) {
+                    best_road_d2 = d2;
+                    best_road_x = gx;
+                    best_road_y = gy;
+                }
+                if (d2 < best_any_d2) {
+                    best_any_d2 = d2;
+                    best_any_x = gx;
+                    best_any_y = gy;
+                }
+            }
+        }
+        const int32_t bx = (best_road_x >= 0) ? best_road_x : best_any_x;
+        const int32_t by = (best_road_y >= 0) ? best_road_y : best_any_y;
+        if (bx >= 0 && by >= 0) {
+            const size_t idx = static_cast<size_t>(by * g->width + bx);
+            fb.pos[0] = g->gridToWorldX(bx);
+            fb.pos[1] = g->gridToWorldY(by);
+            fb.pos[2] = g->heights[idx];
+            out.push_back(fb);
+            return out;
+        }
+        fb.pos[0] = g->gridToWorldX(g->width / 2);
+        fb.pos[1] = g->gridToWorldY(g->height / 2);
+        fb.pos[2] = g->ref_alt_msl;
+        out.push_back(fb);
+        return out;
+    }
+
+    fb.pos[0] = m_lastFocus[0];
+    fb.pos[1] = m_lastFocus[1];
+    fb.pos[2] = m_lastFocus[2];
+    out.push_back(fb);
+    return out;
 }
 
 bool CityNav::nearestBoundaryCell(const DomainGrid& grid,
                                   const float from_pos[3],
                                   const float toward_xyz[3],
                                   float out_pos[3]) {
-    // TODO(Writer B)
-    (void)grid;
-    (void)from_pos;
-    (void)toward_xyz;
-    if (out_pos) {
-        out_pos[0] = 0.0f;
-        out_pos[1] = 0.0f;
-        out_pos[2] = 0.0f;
+    if (!from_pos || !toward_xyz || !out_pos) return false;
+    out_pos[0] = 0.0f;
+    out_pos[1] = 0.0f;
+    out_pos[2] = 0.0f;
+    if (grid.width <= 0 || grid.height <= 0) return false;
+    const size_t total = static_cast<size_t>(grid.width * grid.height);
+    if (grid.cells.size() < total || grid.heights.size() < total) return false;
+    if (!std::isfinite(from_pos[0]) || !std::isfinite(from_pos[1]) ||
+        !std::isfinite(toward_xyz[0]) || !std::isfinite(toward_xyz[1])) {
+        return false;
+    }
+
+    const float min_x = grid.gridToWorldX(0);
+    const float max_x = grid.gridToWorldX(grid.width - 1);
+    const float min_y = grid.gridToWorldY(0);
+    const float max_y = grid.gridToWorldY(grid.height - 1);
+
+    float dx = toward_xyz[0] - from_pos[0];
+    float dy = toward_xyz[1] - from_pos[1];
+    if (dx * dx + dy * dy <= 1.0e-6f) {
+        dx = 1.0f;
+        dy = 0.0f;
+    }
+
+    const bool inside = (from_pos[0] >= min_x && from_pos[0] <= max_x &&
+                         from_pos[1] >= min_y && from_pos[1] <= max_y);
+    float hit_x = std::max(min_x, std::min(max_x, from_pos[0]));
+    float hit_y = std::max(min_y, std::min(max_y, from_pos[1]));
+
+    if (inside) {
+        float t_exit = 1.0e30f;
+        if (dx > 1.0e-6f)       t_exit = std::min(t_exit, (max_x - from_pos[0]) / dx);
+        else if (dx < -1.0e-6f) t_exit = std::min(t_exit, (min_x - from_pos[0]) / dx);
+        if (dy > 1.0e-6f)       t_exit = std::min(t_exit, (max_y - from_pos[1]) / dy);
+        else if (dy < -1.0e-6f) t_exit = std::min(t_exit, (min_y - from_pos[1]) / dy);
+        if (std::isfinite(t_exit) && t_exit >= 0.0f && t_exit < 1.0e20f) {
+            hit_x = std::max(min_x, std::min(max_x, from_pos[0] + dx * t_exit));
+            hit_y = std::max(min_y, std::min(max_y, from_pos[1] + dy * t_exit));
+        }
+    } else {
+        // Incoming ray from outside grid: compute slab entry point onto perimeter.
+        float t_near = -1.0e30f;
+        float t_far = 1.0e30f;
+        bool hit_box = true;
+        if (std::fabs(dx) > 1.0e-6f) {
+            float tx0 = (min_x - from_pos[0]) / dx;
+            float tx1 = (max_x - from_pos[0]) / dx;
+            if (tx0 > tx1) std::swap(tx0, tx1);
+            t_near = std::max(t_near, tx0);
+            t_far = std::min(t_far, tx1);
+        } else if (from_pos[0] < min_x || from_pos[0] > max_x) {
+            hit_box = false;
+        }
+        if (std::fabs(dy) > 1.0e-6f) {
+            float ty0 = (min_y - from_pos[1]) / dy;
+            float ty1 = (max_y - from_pos[1]) / dy;
+            if (ty0 > ty1) std::swap(ty0, ty1);
+            t_near = std::max(t_near, ty0);
+            t_far = std::min(t_far, ty1);
+        } else if (from_pos[1] < min_y || from_pos[1] > max_y) {
+            hit_box = false;
+        }
+        if (hit_box && t_far >= t_near && t_near >= 0.0f && std::isfinite(t_near)) {
+            hit_x = std::max(min_x, std::min(max_x, from_pos[0] + dx * t_near));
+            hit_y = std::max(min_y, std::min(max_y, from_pos[1] + dy * t_near));
+        }
+    }
+
+    const int32_t gx0 = std::max(0, std::min(grid.width - 1, grid.worldToGridX(hit_x)));
+    const int32_t gy0 = std::max(0, std::min(grid.height - 1, grid.worldToGridY(hit_y)));
+
+    for (int32_t r = 0; r <= 6; ++r) {
+        int32_t best_x = -1, best_y = -1;
+        float best_score = 1.0e30f;
+        for (int32_t oy = -r; oy <= r; ++oy) {
+            for (int32_t ox = -r; ox <= r; ++ox) {
+                if (r > 0 && std::abs(ox) != r && std::abs(oy) != r) continue;
+                const int32_t nx = gx0 + ox;
+                const int32_t ny = gy0 + oy;
+                if (!grid.inBounds(nx, ny)) continue;
+                const size_t idx = static_cast<size_t>(ny * grid.width + nx);
+                const uint8_t cell = grid.cells[idx];
+                if (DomainGrid::isBlocked(cell)) continue;
+                const float d2 = static_cast<float>(ox * ox + oy * oy) -
+                                 ((cell == kCellRoadShoulder) ? 0.1f : 0.0f);
+                if (d2 < best_score) {
+                    best_score = d2;
+                    best_x = nx;
+                    best_y = ny;
+                }
+            }
+        }
+        if (best_x >= 0 && best_y >= 0) {
+            const size_t idx = static_cast<size_t>(best_y * grid.width + best_x);
+            out_pos[0] = grid.gridToWorldX(best_x);
+            out_pos[1] = grid.gridToWorldY(best_y);
+            out_pos[2] = grid.heights[idx];
+            return true;
+        }
     }
     return false;
 }
 
 const ShipNavData* CityNav::getOrBuildInteriorNav(OsmBuilding building) {
-    // TODO(Writer B)
-    (void)building;
-    return nullptr;
+    if (building == 0u) return nullptr;
+    const auto it = m_interiorCache.find(building);
+    if (it != m_interiorCache.end()) {
+        return it->second.rooms.empty() ? nullptr : &it->second;
+    }
+
+#if !defined(__wasm__)
+    if (!osm_host) return nullptr;
+#endif
+
+    std::vector<OsmWalkRoom> raw_rooms;
+    std::vector<OsmWalkEdge> raw_edges;
+    std::vector<OsmWalkSpot> raw_spots;
+    std::vector<OsmTaggedPart> raw_tagged;
+
+    boundedBuildingWalkRooms(building, raw_rooms);
+    if (raw_rooms.empty()) return nullptr;
+
+    boundedBuildingWalkEdges(building, raw_edges);
+    boundedBuildingWalkSpots(building, raw_spots);
+    boundedBuildingTaggedParts(building, raw_tagged);
+
+    ShipNavData built = ShipNav::buildFromRaw(building, 0u, raw_rooms, raw_edges, raw_spots, raw_tagged);
+    auto res = m_interiorCache.insert_or_assign(building, std::move(built));
+    return &res.first->second;
 }
 
 } // namespace npc
