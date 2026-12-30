@@ -13,7 +13,11 @@ OSM_NO_DISPLAYS
 #include "nav_city.h"
 #include "nav_ship.h"
 #include "pack_loader.h"
+#include "prop_cache.h"
+#include "routine.h"
+#include "sim_clock.h"
 #include "sim_crowd.h"
+#include "social.h"
 #include "soundscape.h"
 
 #include <algorithm>
@@ -65,6 +69,8 @@ struct ActorMeta {
     uint32_t slot_idx = 0;
     uint64_t entity_id = 0;
     uint64_t seen_gen = 0;
+    uint32_t frame_kind = OSM_FRAME_SHIP;
+    uint32_t frame_handle = 0;
     OsmShip ship = 0;
     bool is_city = false;
     bool is_server_walker = false;
@@ -111,6 +117,8 @@ struct ModState {
     npc::CrowdSim crowd;
     npc::DialogueEngine dialogue;
     npc::Soundscape soundscape;
+    npc::SimClock clock;
+    npc::PropCache prop_cache;
 
     // Parsed options
     npc::Density density = npc::Density::Medium;
@@ -168,6 +176,14 @@ bool readWhere(OsmWhere* out) {
     return osm_where(out) != 0;
 #else
     return (osm_host && osm_host->where) ? (osm_where(out) != 0) : false;
+#endif
+}
+
+bool readWorldFrame(OsmWorldFrame* out) {
+#if defined(__wasm__)
+    return osm_world_frame(out) != 0u;
+#else
+    return (osm_host && osm_host->world_frame) ? (osm_world_frame(out) != 0u) : false;
 #endif
 }
 
@@ -340,7 +356,8 @@ void advanceCrowdSim(double seconds) {
 
 void pruneShipRegistry(OsmShip ship, uint64_t keep_gen) {
     for (auto it = g_mod.registry.begin(); it != g_mod.registry.end(); ) {
-        if (!it->second.is_city && it->second.ship == ship && it->second.seen_gen != keep_gen) {
+        if (it->second.frame_kind == OSM_FRAME_SHIP && it->second.frame_handle == ship &&
+            it->second.seen_gen != keep_gen) {
             if (it->first == g_mod.prompt_actor_id) {
                 writePrompt(0u, "", "");
                 g_mod.prompt_actor_id = 0u;
@@ -352,9 +369,9 @@ void pruneShipRegistry(OsmShip ship, uint64_t keep_gen) {
     }
 }
 
-void pruneCityRegistry(uint64_t keep_gen) {
+void pruneWorldRegistry(uint64_t keep_gen) {
     for (auto it = g_mod.registry.begin(); it != g_mod.registry.end(); ) {
-        if (it->second.is_city && it->second.seen_gen != keep_gen) {
+        if (it->second.frame_kind == OSM_FRAME_WORLD && it->second.seen_gen != keep_gen) {
             if (it->first == g_mod.prompt_actor_id) {
                 writePrompt(0u, "", "");
                 g_mod.prompt_actor_id = 0u;
@@ -362,6 +379,99 @@ void pruneCityRegistry(uint64_t keep_gen) {
             it = g_mod.registry.erase(it);
         } else {
             ++it;
+        }
+    }
+}
+
+void pruneBuildingRegistry(OsmBuilding building, uint64_t keep_gen) {
+    for (auto it = g_mod.registry.begin(); it != g_mod.registry.end(); ) {
+        if (it->second.frame_kind == OSM_FRAME_BUILDING &&
+            it->second.frame_handle == building &&
+            it->second.seen_gen != keep_gen) {
+            if (it->first == g_mod.prompt_actor_id) {
+                writePrompt(0u, "", "");
+                g_mod.prompt_actor_id = 0u;
+            }
+            it = g_mod.registry.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void pruneInactiveBuildingRegistries(OsmBuilding active_building) {
+    for (auto it = g_mod.registry.begin(); it != g_mod.registry.end(); ) {
+        if (it->second.frame_kind == OSM_FRAME_BUILDING &&
+            (active_building == 0u || it->second.frame_handle != active_building)) {
+            if (it->first == g_mod.prompt_actor_id) {
+                writePrompt(0u, "", "");
+                g_mod.prompt_actor_id = 0u;
+            }
+            it = g_mod.registry.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void drainPendingBanter(double seconds,
+                        uint64_t fallback_entity_id,
+                        const std::string& fallback_species,
+                        uint32_t fallback_empire_id,
+                        bool is_cloaked,
+                        bool is_night,
+                        bool fallback_quiet,
+                        const npc::ShipNavData* nav,
+                        const std::string& fallback_room_name) {
+    npc::BanterEvent ev;
+    while (g_mod.crowd.popPendingBanter(ev)) {
+        std::string partner_name;
+        if (ev.partner_actor_id != 0u) {
+            const auto pit = g_mod.registry.find(ev.partner_actor_id);
+            if (pit != g_mod.registry.end() && !pit->second.name.empty()) {
+                partner_name = pit->second.name;
+            }
+        }
+        if (partner_name.empty() && ev.partner_slot_idx != UINT32_MAX) {
+            uint64_t eid = fallback_entity_id;
+            const auto sit = g_mod.registry.find(ev.speaker_actor_id);
+            if (sit != g_mod.registry.end() && sit->second.entity_id != 0ull) {
+                eid = sit->second.entity_id;
+            }
+            if (eid != 0ull) {
+                const npc::NpcIdentity pid = g_mod.ids.generate(
+                    eid, ev.partner_slot_idx, nullptr,
+                    fallback_species.empty() ? nullptr : fallback_species.c_str(),
+                    UINT32_MAX, &g_mod.packs.namePool(), &g_mod.packs.species(), fallback_empire_id);
+                partner_name = pid.name;
+            }
+        }
+        if (partner_name.empty()) partner_name = "friend";
+
+        std::string room_name = fallback_room_name;
+        bool quiet = fallback_quiet;
+        if (nav) {
+            const auto rit = nav->room_index_by_id.find(ev.room_or_domain);
+            if (rit != nav->room_index_by_id.end() && rit->second < nav->rooms.size()) {
+                room_name = nav->rooms[rit->second].name;
+                quiet = nav->rooms[rit->second].is_quiet;
+            }
+        } else {
+            const auto sit = g_mod.registry.find(ev.speaker_actor_id);
+            if (sit != g_mod.registry.end() && !sit->second.room_name.empty()) {
+                room_name = sit->second.room_name;
+            }
+        }
+
+        const uint32_t seed = ev.speaker_actor_id ^
+                              (ev.partner_slot_idx * 2654435761u) ^
+                              static_cast<uint32_t>(std::lround(seconds));
+        const std::string line = npc::SocialGraph::buildNamedBanter(
+            ev.tie_kind, ev.active_package, ev.watch_idx, partner_name, ev.recent_event_note, seed);
+        if (g_mod.dialogue.tryEmitNamedBanter(ev.speaker_actor_id, ev.room_or_domain,
+                                              room_name.c_str(), line, is_cloaked,
+                                              is_night, quiet, seconds)) {
+            g_mod.soundscape.playChatter(ev.frame_kind, ev.frame_handle, ev.pos, is_cloaked, quiet);
         }
     }
 }
@@ -457,6 +567,9 @@ void refreshOptions(double now_s, bool force) {
     } else {
         g_mod.walker_mode = OSM_WALKERS_OFF;
     }
+    if (readOption("day-cycle", buf, sizeof(buf))) {
+        g_mod.clock.setDayCycle(npc::SimClock::parseDayCycle(buf));
+    }
 
     if (g_mod.applied_walker_mode != g_mod.walker_mode) {
         setWalkerModeHost(g_mod.walker_mode);
@@ -541,7 +654,7 @@ void updateNearestPrompt(uint32_t frame_kind, uint32_t frame_handle, const OsmPl
     std::string best_name;
     for (const auto& kv : g_mod.registry) {
         const ActorMeta& m = kv.second;
-        const bool match = (frame_kind == OSM_FRAME_SHIP) ? (!m.is_city && m.ship == frame_handle) : m.is_city;
+        const bool match = (m.frame_kind == frame_kind && m.frame_handle == frame_handle);
         if (!match) continue;
         const float mid_h = m.is_droid ? 1.8f : 3.0f;
         const float top_h = m.is_droid ? 3.5f : 5.8f;
@@ -647,6 +760,55 @@ npc::DialogueRequest buildDialogueRequestForActor(uint32_t actor_id, OsmShip eve
         req.live_world_snapshot.place_name = fixedText(g_mod.last_city_info.name, sizeof(g_mod.last_city_info.name));
         req.live_world_snapshot.is_night = npc::CityNav::isNight(g_mod.last_city_info);
     }
+
+    npc::ActorRoutineSnapshot snap;
+    bool has_snap = false;
+    if (req.live_world_snapshot.is_ship) {
+        const OsmShip sh = event_ship ? event_ship : g_mod.last_ship;
+        if (sh != 0u) has_snap = g_mod.crowd.getShipActorRoutine(sh, actor_id, snap);
+    } else {
+        has_snap = g_mod.crowd.getWorldActorRoutine(actor_id, snap);
+    }
+    if (has_snap) {
+        req.routine.valid = true;
+        req.routine.active_package = snap.active_package;
+        req.routine.watch_idx = snap.watch_idx;
+        req.routine.local_hour_24 = snap.local_hour_24;
+        req.routine.activity_label = snap.activity_label;
+        req.routine.home_label = snap.home_label;
+        req.routine.work_label = snap.work_label;
+        req.routine.recent_event_note = snap.recent_event_note;
+        if (!snap.companion_name.empty()) {
+            req.routine.companion_name = snap.companion_name;
+        } else if (snap.companion_slot != UINT32_MAX) {
+            for (const auto& kv : g_mod.registry) {
+                if (kv.second.entity_id == req.entity_id &&
+                    kv.second.slot_idx == snap.companion_slot &&
+                    !kv.second.name.empty()) {
+                    req.routine.companion_name = kv.second.name;
+                    break;
+                }
+            }
+            if (req.routine.companion_name.empty() && req.entity_id != 0ull) {
+                std::string sp_buf;
+                uint32_t emp_id = 0u;
+                if (req.live_world_snapshot.is_ship && req.live_world_snapshot.has_ship_state) {
+                    sp_buf = fixedText(req.live_world_snapshot.ship_state.dominant_species,
+                                       sizeof(req.live_world_snapshot.ship_state.dominant_species));
+                    emp_id = req.live_world_snapshot.ship_state.empire_id;
+                } else if (g_mod.has_last_city_info) {
+                    sp_buf = fixedText(g_mod.last_city_info.resident_species,
+                                       sizeof(g_mod.last_city_info.resident_species));
+                    emp_id = g_mod.last_city_info.empire_id;
+                }
+                const npc::NpcIdentity cid = g_mod.ids.generate(
+                    req.entity_id, snap.companion_slot, nullptr,
+                    sp_buf.empty() ? nullptr : sp_buf.c_str(),
+                    UINT32_MAX, &g_mod.packs.namePool(), &g_mod.packs.species(), emp_id);
+                req.routine.companion_name = cid.name;
+            }
+        }
+    }
     return req;
 }
 
@@ -702,6 +864,10 @@ void buildTakeoverInstances(std::vector<OsmActorInstance>& world_out, uint64_t w
         meta.slot_idx = sa.atom_id;
         meta.entity_id = city_eid;
         meta.seen_gen = world_gen;
+        meta.frame_kind = (sa.parent_kind == OSM_FRAME_WORLD || sa.parent_kind == 0u)
+                              ? static_cast<uint32_t>(OSM_FRAME_WORLD)
+                              : sa.parent_kind;
+        meta.frame_handle = (meta.frame_kind == OSM_FRAME_WORLD) ? 0u : sa.parent_handle;
         meta.is_city = true;
         meta.is_server_walker = true;
         meta.name = id.name;
@@ -730,6 +896,8 @@ void maybeResetState() {
     g_mod.ship_nav.clear();
     g_mod.city_nav.clear();
     g_mod.crowd = npc::CrowdSim{};
+    g_mod.clock.reset();
+    g_mod.prop_cache.shutdown();
     g_mod.dialogue.reset();
     g_mod.dialogue.attachPacks(&g_mod.packs);
     g_mod.soundscape = npc::Soundscape{};
@@ -767,6 +935,8 @@ int osm_mod_start(void) {
     maybeResetState();
     g_mod.running = true;
     g_mod.packs.loadAll();
+    g_mod.prop_cache.init(g_mod.packs);
+    g_mod.crowd.setPropCache(&g_mod.prop_cache);
     g_mod.ids.loadIndex();
     g_mod.soundscape.init(npc::PackLoader::kBuiltinPackId);
     loadBuiltinClips();
@@ -783,6 +953,8 @@ void osm_mod_stop(void) {
     writePrompt(0u, "", "");
     g_mod.prompt_actor_id = 0u;
     g_mod.soundscape.shutdown();
+    g_mod.crowd.setPropCache(nullptr);
+    g_mod.prop_cache.shutdown();
     for (const auto& kv : g_mod.archetypes) {
         freeArchetypeHost(kv.second);
     }
@@ -888,6 +1060,12 @@ void osm_ship_draw(OsmShip ship, double seconds) {
     const bool is_night = readWhere(&where) && (where.night != 0u);
     g_mod.crowd.setNightMode(is_night);
 
+    OsmWorldFrame wf = {};
+    const bool has_wf = readWorldFrame(&wf);
+    const npc::LocalClock ship_clk = g_mod.clock.updateShipClock(design_id, seconds, has_wf ? &wf : nullptr);
+    g_mod.crowd.setShipClock(ship, ship_clk);
+    g_mod.crowd.setDialogueActiveActor(g_mod.dialogue.isCardOpen() ? g_mod.dialogue.activeActorId() : 0u);
+
     std::vector<OsmRosterEntry> roster(kMaxRoster);
     const uint32_t rcount = osm_ship_roster(ship, roster.data(), static_cast<uint32_t>(sizeof(OsmRosterEntry)), kMaxRoster);
     roster.resize(std::min<uint32_t>(rcount, kMaxRoster));
@@ -922,6 +1100,8 @@ void osm_ship_draw(OsmShip ship, double seconds) {
         meta.slot_idx = dbg.slot_idx;
         meta.entity_id = design_id;
         meta.seen_gen = ship_gen;
+        meta.frame_kind = OSM_FRAME_SHIP;
+        meta.frame_handle = ship;
         meta.ship = ship;
         meta.is_city = false;
         meta.is_droid = dbg.is_droid;
@@ -966,6 +1146,9 @@ void osm_ship_draw(OsmShip ship, double seconds) {
         g_mod.soundscape.updateAmbientBed(OSM_FRAME_SHIP, ship, rclass, pv.pos, cloaked, is_quiet_room, false);
     }
 
+    drainPendingBanter(seconds, design_id, species_hint, st.empire_id,
+                       cloaked, is_night, is_quiet_room, nav, cur_room_name);
+
     if ((seconds - g_mod.last_chatter_step_s) >= 2.0 && !instances.empty()) {
         g_mod.last_chatter_step_s = seconds;
         const std::string line = pickAmbientChatterLine(seconds);
@@ -1000,7 +1183,29 @@ void osm_world_tick(double seconds) {
 
     const uint64_t world_gen = g_mod.next_reg_gen++;
     std::vector<OsmActorInstance> world_instances;
+    g_mod.crowd.setDialogueActiveActor(g_mod.dialogue.isCardOpen() ? g_mod.dialogue.activeActorId() : 0u);
+
+    if (!has_pv || pv.parent_kind != OSM_FRAME_BUILDING) {
+        g_mod.crowd.setActiveBuildingInterior(0u, nullptr, seconds);
+        pruneInactiveBuildingRegistries(0u);
+    }
+
+    npc::LocalClock city_clk;
+    uint64_t city_eid = 0xC1710000ull;
+    std::string city_sp;
+    uint32_t city_empire_id = 0u;
+    std::string city_name;
     if (g_mod.city_npcs && has_city) {
+        city_eid = cityEntityKey(city);
+        city_sp = fixedText(city.resident_species, sizeof(city.resident_species));
+        city_empire_id = city.empire_id;
+        city_name = fixedText(city.name, sizeof(city.name));
+
+        OsmWorldFrame wf = {};
+        const bool has_wf = readWorldFrame(&wf);
+        city_clk = g_mod.clock.updateCityClock(city_eid, seconds, city, has_wf ? &wf : nullptr);
+        g_mod.crowd.setCityClock(city_clk);
+
         const float fx = has_pv ? pv.pos[0] : 0.0f;
         const float fy = has_pv ? pv.pos[1] : 0.0f;
         const float fz = has_pv ? pv.pos[2] : 0.0f;
@@ -1009,13 +1214,11 @@ void osm_world_tick(double seconds) {
         advanceCrowdSim(seconds);
         g_mod.crowd.buildWorldInstances(world_instances);
 
-        const uint64_t city_eid = cityEntityKey(city);
-        const std::string sp = fixedText(city.resident_species, sizeof(city.resident_species));
         for (uint32_t i = 0; i < world_instances.size(); ++i) {
             npc::ActorDebugState dbg;
             if (!g_mod.crowd.debugGetWorldActorById(world_instances[i].actor_id, dbg)) continue;
             const npc::NpcIdentity id = g_mod.ids.generate(
-                city_eid, dbg.slot_idx, nullptr, sp.empty() ? nullptr : sp.c_str(),
+                city_eid, dbg.slot_idx, nullptr, city_sp.empty() ? nullptr : city_sp.c_str(),
                 dbg.outfit, &g_mod.packs.namePool(), &g_mod.packs.species(), city.empire_id);
             OsmArchetype arch = dbg.is_droid ? getOrCreateDroidArchetype() : 0u;
             if (arch == 0u) arch = getOrCreateArchetype(id.species, dbg.outfit);
@@ -1029,12 +1232,14 @@ void osm_world_tick(double seconds) {
             meta.slot_idx = dbg.slot_idx;
             meta.entity_id = city_eid;
             meta.seen_gen = world_gen;
+            meta.frame_kind = OSM_FRAME_WORLD;
+            meta.frame_handle = 0u;
             meta.is_city = true;
             meta.is_droid = dbg.is_droid;
             meta.name = id.name;
             meta.role = roleLabel(dbg.role);
             meta.trait = id.trait;
-            meta.room_name = fixedText(city.name, sizeof(city.name));
+            meta.room_name = city_name;
             meta.pos[0] = dbg.px; meta.pos[1] = dbg.py; meta.pos[2] = dbg.pz;
             g_mod.registry[dbg.actor_id] = std::move(meta);
         }
@@ -1042,10 +1247,15 @@ void osm_world_tick(double seconds) {
 
     // Option 3: experimental takeover submits instanced draws matching each server walker's atom_id and pose.
     buildTakeoverInstances(world_instances, world_gen);
-    pruneCityRegistry(world_gen);
+    pruneWorldRegistry(world_gen);
 
     if (!world_instances.empty()) {
         submitActorsHost(OSM_FRAME_WORLD, 0u, world_instances.data(), static_cast<uint32_t>(world_instances.size()));
+    }
+
+    if (g_mod.city_npcs && has_city) {
+        drainPendingBanter(seconds, city_eid, city_sp, city_empire_id,
+                           false, city_clk.is_night, false, nullptr, city_name);
     }
 
     if (!g_mod.city_npcs) {
@@ -1062,9 +1272,84 @@ void osm_world_tick(double seconds) {
 void osm_building_draw(OsmBuilding building, double seconds) {
     if (!g_mod.running || !g_mod.city_npcs || building == 0u) return;
     refreshOptions(seconds, false);
-    // Keep building callback non-invasive: inspect interior rooms only when loaded.
-    OsmWalkRoom sample_room = {};
-    const uint32_t room_count = osm_building_walk_rooms(building, &sample_room,
-                                                        static_cast<uint32_t>(sizeof(OsmWalkRoom)), 1u);
-    (void)room_count;
+
+    OsmPlayerView pv = {};
+    const bool has_pv = (osm_player_view(&pv) != 0u);
+    if (!has_pv || pv.parent_kind != OSM_FRAME_BUILDING || pv.parent_handle != building) {
+        return;
+    }
+
+    g_mod.crowd.setPlayerView(pv);
+    g_mod.crowd.setDialogueActiveActor(g_mod.dialogue.isCardOpen() ? g_mod.dialogue.activeActorId() : 0u);
+
+    const npc::ShipNavData* interior_nav = g_mod.city_nav.getOrBuildInteriorNav(building);
+    if (!interior_nav) return;
+
+    g_mod.crowd.setActiveBuildingInterior(building, interior_nav, seconds);
+    pruneInactiveBuildingRegistries(building);
+
+    std::vector<OsmActorInstance> bld_instances;
+    g_mod.crowd.buildBuildingInstances(building, bld_instances);
+
+    const uint64_t bld_gen = g_mod.next_reg_gen++;
+    const uint64_t city_eid = g_mod.has_last_city_info ? cityEntityKey(g_mod.last_city_info) : 0xC1710000ull;
+    const std::string sp = g_mod.has_last_city_info
+                               ? fixedText(g_mod.last_city_info.resident_species,
+                                           sizeof(g_mod.last_city_info.resident_species))
+                               : std::string();
+    const uint32_t empire_id = g_mod.has_last_city_info ? g_mod.last_city_info.empire_id : 0u;
+    const std::string city_name = g_mod.has_last_city_info
+                                      ? fixedText(g_mod.last_city_info.name, sizeof(g_mod.last_city_info.name))
+                                      : std::string();
+
+    for (uint32_t i = 0; i < bld_instances.size(); ++i) {
+        npc::ActorDebugState dbg;
+        if (!g_mod.crowd.debugGetBuildingActorById(building, bld_instances[i].actor_id, dbg)) continue;
+        const npc::NpcIdentity id = g_mod.ids.generate(
+            city_eid, dbg.slot_idx, nullptr, sp.empty() ? nullptr : sp.c_str(),
+            dbg.outfit, &g_mod.packs.namePool(), &g_mod.packs.species(), empire_id);
+        OsmArchetype arch = dbg.is_droid ? getOrCreateDroidArchetype() : 0u;
+        if (arch == 0u) arch = getOrCreateArchetype(id.species, dbg.outfit);
+        bld_instances[i].archetype = arch;
+        bld_instances[i].clip_a = mapClipHandle(bld_instances[i].clip_a);
+        bld_instances[i].clip_b = mapClipHandle(bld_instances[i].clip_b);
+
+        ActorMeta meta;
+        meta.actor_id = dbg.actor_id;
+        meta.npc_id = id.npc_id;
+        meta.slot_idx = dbg.slot_idx;
+        meta.entity_id = city_eid;
+        meta.seen_gen = bld_gen;
+        meta.frame_kind = OSM_FRAME_BUILDING;
+        meta.frame_handle = building;
+        meta.ship = 0u;
+        meta.is_city = true;
+        meta.is_droid = dbg.is_droid;
+        meta.name = id.name;
+        meta.role = roleLabel(dbg.role);
+        meta.trait = id.trait;
+        meta.room_id = dbg.room_id;
+        const auto rit = interior_nav->room_index_by_id.find(dbg.room_id);
+        if (rit != interior_nav->room_index_by_id.end() && rit->second < interior_nav->rooms.size()) {
+            meta.room_name = interior_nav->rooms[rit->second].name;
+        } else {
+            meta.room_name = city_name;
+        }
+        meta.pos[0] = dbg.px; meta.pos[1] = dbg.py; meta.pos[2] = dbg.pz;
+        const float ux = bld_instances[i].xform[2];
+        const float uy = bld_instances[i].xform[6];
+        const float uz = bld_instances[i].xform[10];
+        const float ul = std::sqrt(ux * ux + uy * uy + uz * uz);
+        if (ul > 1e-4f) {
+            meta.up[0] = ux / ul; meta.up[1] = uy / ul; meta.up[2] = uz / ul;
+        }
+        g_mod.registry[dbg.actor_id] = std::move(meta);
+    }
+
+    pruneBuildingRegistry(building, bld_gen);
+    if (!bld_instances.empty()) {
+        submitActorsHost(OSM_FRAME_BUILDING, building, bld_instances.data(),
+                         static_cast<uint32_t>(bld_instances.size()));
+    }
+    updateNearestPrompt(OSM_FRAME_BUILDING, building, pv, has_pv);
 }

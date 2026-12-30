@@ -117,6 +117,10 @@ struct MockHostEnv {
     std::vector<OsmRoadSegment> roads;
     std::vector<OsmFenceSegment> fences;
     std::map<OsmBuilding, std::vector<OsmWalkRoom>> bld_rooms;
+    std::map<OsmBuilding, std::vector<OsmWalkEdge>> bld_edges;
+    std::map<OsmBuilding, std::vector<OsmWalkSpot>> bld_spots;
+    std::map<OsmBuilding, std::vector<OsmTaggedPart>> bld_tagged;
+    std::map<std::pair<std::string, std::string>, std::vector<uint8_t>> pack_files;
     std::vector<OsmServerActor> server_actors;
     OsmPlayerView player = {};
     OsmWhere where = {};
@@ -124,6 +128,8 @@ struct MockHostEnv {
     // Recorded calls
     uint32_t next_arch = 1;
     std::set<OsmArchetype> live_archetypes;
+    uint32_t next_mesh = 1;
+    std::set<OsmMesh> live_meshes;
     uint32_t next_clip = 1;
     std::map<std::string, OsmClip> clips;
     std::vector<SubmittedBatch> submissions;
@@ -179,10 +185,17 @@ struct MockHostEnv {
         table.world_roads = &fnWorldRoads;
         table.city_fences = &fnCityFences;
         table.building_walk_rooms = &fnBuildingWalkRooms;
+        table.building_walk_edges = &fnBuildingWalkEdges;
+        table.building_walk_spots = &fnBuildingWalkSpots;
+        table.building_parts_tagged = &fnBuildingPartsTagged;
         table.world_surface_sample = &fnWorldSurfaceSample;
         table.world_frame = &fnWorldFrame;
         table.where = &fnWhere;
         table.player_view = &fnPlayerView;
+        table.pack_file = &fnPackFile;
+        table.image_decode = &fnImageDecode;
+        table.mesh_create = &fnMeshCreate;
+        table.mesh_free = &fnMeshFree;
         table.archetype_from_species = &fnArchetypeFromSpecies;
         table.archetype_ready = &fnArchetypeReady;
         table.archetype_free = &fnArchetypeFree;
@@ -213,6 +226,7 @@ struct MockHostEnv {
         options["shadows"] = "near";
         options["interact-key"] = "auto-e";
         options["server-city-walkers"] = "off";
+        options["day-cycle"] = "36m";
 
         std::memset(&mod, 0, sizeof(mod));
         mod.size = sizeof(OsmMod);
@@ -300,6 +314,61 @@ struct MockHostEnv {
         auto* e = static_cast<MockHostEnv*>(self);
         auto it = e->bld_rooms.find(b);
         return it == e->bld_rooms.end() ? 0u : copyBatch(it->second, out, stride, most);
+    }
+    static uint32_t fnBuildingWalkEdges(void* self, OsmBuilding b, OsmWalkEdge* out, uint32_t stride, uint32_t most) {
+        auto* e = static_cast<MockHostEnv*>(self);
+        auto it = e->bld_edges.find(b);
+        return it == e->bld_edges.end() ? 0u : copyBatch(it->second, out, stride, most);
+    }
+    static uint32_t fnBuildingWalkSpots(void* self, OsmBuilding b, OsmWalkSpot* out, uint32_t stride, uint32_t most) {
+        auto* e = static_cast<MockHostEnv*>(self);
+        auto it = e->bld_spots.find(b);
+        return it == e->bld_spots.end() ? 0u : copyBatch(it->second, out, stride, most);
+    }
+    static uint32_t fnBuildingPartsTagged(void* self, OsmBuilding b, const char* prefix, OsmTaggedPart* out, uint32_t stride, uint32_t most) {
+        auto* e = static_cast<MockHostEnv*>(self);
+        auto it = e->bld_tagged.find(b);
+        if (it == e->bld_tagged.end()) return 0u;
+        std::vector<OsmTaggedPart> matched;
+        const size_t plen = prefix ? std::strlen(prefix) : 0u;
+        for (const auto& tp : it->second) {
+            if (plen == 0u || std::strstr(tp.group, prefix) != nullptr) matched.push_back(tp);
+        }
+        return copyBatch(matched, out, stride, most);
+    }
+    static uint32_t fnPackFile(void* self, const char* pack_id, const char* file, uint8_t* out, uint32_t most) {
+        auto* e = static_cast<MockHostEnv*>(self);
+        if (!pack_id || !file) return 0u;
+        auto it = e->pack_files.find({ std::string(pack_id), std::string(file) });
+        if (it == e->pack_files.end()) return 0u;
+        const auto& bytes = it->second;
+        if (!out || most == 0u) return static_cast<uint32_t>(bytes.size());
+        const uint32_t n = std::min<uint32_t>(most, static_cast<uint32_t>(bytes.size()));
+        if (n > 0u) std::memcpy(out, bytes.data(), n);
+        return static_cast<uint32_t>(bytes.size());
+    }
+    static uint32_t fnImageDecode(void*, const uint8_t* data, uint32_t len,
+                                  uint32_t* out_w, uint32_t* out_h,
+                                  uint8_t* out_rgba, uint32_t max_bytes) {
+        if (!data || len < 4u || std::memcmp(data, "PNG!", 4u) != 0) return 0u;
+        if (out_w) *out_w = 2u;
+        if (out_h) *out_h = 2u;
+        if (!out_rgba) return 1u;
+        if (max_bytes < 16u) return 0u;
+        std::memset(out_rgba, 0xFF, 16u);
+        return 1u;
+    }
+    static OsmMesh fnMeshCreate(void* self, const OsmMeshDesc* desc) {
+        auto* e = static_cast<MockHostEnv*>(self);
+        if (!desc || !desc->positions || desc->vertex_count == 0u || !desc->indices || desc->index_count < 3u) {
+            return 0u;
+        }
+        const OsmMesh h = e->next_mesh++;
+        e->live_meshes.insert(h);
+        return h;
+    }
+    static void fnMeshFree(void* self, OsmMesh mesh) {
+        static_cast<MockHostEnv*>(self)->live_meshes.erase(mesh);
     }
     static uint32_t fnWorldSurfaceSample(void*, const float at[3], float ref_alt, uint32_t, OsmSurfaceSample* out) {
         if (!out) return 0;
@@ -1299,6 +1368,180 @@ void testCrosshairPromptTargeting() {
     g_env.mod.stop();
 }
 
+void testBuildingDrawGatingAndMultiFrameRegistry() {
+    // Review Focus #4: outdoors osm_building_draw promotes zero actors & preserves street prompt;
+    // entering building 77 promotes <= 16 interior actors, osm_world_tick does not prune building 77's
+    // registry, interior prompt + OSM_EVENT_INTERACT works, and leaving demotes & clears cleanly.
+    g_env.reset();
+    g_env.options["density"] = "crowded";
+    g_env.options["city-npcs"] = "on";
+    g_env.options["server-city-walkers"] = "takeover";
+    g_env.where.at = OSM_AT_CITY;
+    g_env.world_frame.size = sizeof(OsmWorldFrame);
+    g_env.world_frame.world_id = 77u;
+    g_env.world_frame.world_kind = 1u;
+    g_env.city.size = sizeof(OsmCityInfo);
+    g_env.city.settlement_kind = OSM_SETTLEMENT_CITY;
+    g_env.city.capitol_id = 77u;
+    copyText(g_env.city.name, sizeof(g_env.city.name), "Solis Harbor");
+    copyText(g_env.city.resident_species, sizeof(g_env.city.resident_species), "human");
+    g_env.city.residents = 160u;
+    g_env.city.has_air = 1u;
+    g_env.city.has_morale = 1u;
+    g_env.city.morale_x100 = 85.0f;
+    g_env.city.sun_level = 0.01f; // night -> DayShift residents IndoorsHidden inside Home(77)
+
+    auto makeBld = [](OsmBuilding h, uint32_t ind, float x, float y, uint32_t res, uint32_t wrk, uint32_t loaded) {
+        OsmBuildingInfo b = {};
+        b.handle = h;
+        b.industry_type = ind;
+        b.capitol_id = 77u;
+        b.design_loaded = loaded;
+        b.residents = res;
+        b.workers = wrk;
+        b.transform[0] = 1.0f; b.transform[5] = 1.0f; b.transform[10] = 1.0f;
+        b.transform[3] = x; b.transform[7] = y; b.transform[11] = 0.0f;
+        b.site_min[0] = -8.0f; b.site_min[1] = -8.0f; b.site_max[0] = 8.0f; b.site_max[1] = 8.0f; b.site_max[2] = 12.0f;
+        b.hull_min[0] = -6.0f; b.hull_min[1] = -6.0f; b.hull_max[0] = 6.0f; b.hull_max[1] = 6.0f; b.hull_max[2] = 12.0f;
+        b.entrance_count = 1u;
+        b.entrances[0][0] = x; b.entrances[0][1] = y - 8.5f; b.entrances[0][2] = 0.0f;
+        return b;
+    };
+    g_env.buildings = {
+        makeBld(77u, 20u,  0.0f, 20.0f, 140u,  0u, 1u),
+        makeBld(78u, 20u, 40.0f, 20.0f,  20u,  0u, 1u),
+        makeBld(79u, 75u, 80.0f, 20.0f,   0u, 40u, 0u)
+    };
+    OsmRoadSegment road = {};
+    road.road_type = 20u;
+    road.width_ft = 14.0f;
+    road.start_xyz[0] = -40.0f; road.start_xyz[1] = 0.0f;
+    road.end_xyz[0]   = 100.0f; road.end_xyz[1]   = 0.0f;
+    g_env.roads = { road };
+
+    g_env.bld_rooms[77u] = {
+        makeRoom(1u, "Lobby",    -10.0f, -10.0f, 10.0f, 10.0f),
+        makeRoom(2u, "Quarters",  10.0f, -10.0f, 30.0f, 10.0f)
+    };
+    OsmWalkEdge b77_door = {};
+    b77_door.edge_id = 1u; b77_door.edge_kind = OSM_EDGE_DOOR;
+    b77_door.from_room = 1u; b77_door.to_room = 2u;
+    b77_door.p0[0] = 10.0f; b77_door.p1[0] = 10.0f;
+    b77_door.open = 1u; b77_door.gravity_up[2] = 1.0f;
+    g_env.bld_edges[77u] = { b77_door };
+    OsmWalkSpot b77_berth = {};
+    b77_berth.spot_id = 1u; b77_berth.spot_kind = OSM_SPOT_BERTH; b77_berth.room_id = 2u;
+    b77_berth.pos[0] = 18.0f; b77_berth.pos[1] = 0.0f; b77_berth.facing[1] = 1.0f; b77_berth.gravity_up[2] = 1.0f;
+    g_env.bld_spots[77u] = { b77_berth };
+    g_env.bld_rooms[78u] = { makeRoom(1u, "Hall", -10.0f, -10.0f, 10.0f, 10.0f) };
+
+    // Deterministic outdoor street walker right in front of the player so street prompt is testable.
+    OsmServerActor street_npc = {};
+    street_npc.atom_id = 9501u;
+    street_npc.parent_kind = OSM_FRAME_WORLD;
+    street_npc.parent_handle = 0u;
+    street_npc.pos[0] = 0.0f; street_npc.pos[1] = 6.0f; street_npc.pos[2] = 0.0f;
+    street_npc.flags = OSM_SA_IS_ALIVE | OSM_SA_AMBIENT_WALKER;
+    copyText(street_npc.species_key, sizeof(street_npc.species_key), "human");
+    g_env.server_actors.push_back(street_npc);
+
+    // 1. Outdoors (OSM_FRAME_WORLD): multiple osm_building_draw calls produce ZERO building submissions
+    //    and leave the outdoor street prompt intact.
+    g_env.player.parent_kind = OSM_FRAME_WORLD;
+    g_env.player.parent_handle = 0u;
+    g_env.player.pos[0] = 0.0f; g_env.player.pos[1] = 0.0f; g_env.player.pos[2] = 0.0f;
+    g_env.player.eye[0] = 0.0f; g_env.player.eye[1] = 0.0f; g_env.player.eye[2] = 3.0f;
+    g_env.player.look[0] = 0.0f; g_env.player.look[1] = 1.0f; g_env.player.look[2] = 0.0f;
+
+    CHECK(g_env.mod.start() == 1);
+    g_env.mod.world_tick(1.0);
+    CHECK(g_env.last_prompt_actor == street_npc.atom_id);
+
+    g_env.submissions.clear();
+    g_env.mod.building_draw(77u, 1.0);
+    g_env.mod.building_draw(78u, 1.0);
+    for (const auto& b : g_env.submissions) {
+        CHECK(b.frame_kind != OSM_FRAME_BUILDING);
+    }
+    CHECK(g_env.last_prompt_actor == street_npc.atom_id);
+
+    // 2. Enter building 77 (OSM_FRAME_BUILDING, handle 77): promotes <= 16 interior actors;
+    //    osm_world_tick does NOT prune building 77's registry; interior prompt + interact works!
+    g_env.player.parent_kind = OSM_FRAME_BUILDING;
+    g_env.player.parent_handle = 77u;
+    g_env.mod.world_tick(2.0);
+    g_env.submissions.clear();
+    g_env.mod.building_draw(77u, 2.0);
+    g_env.mod.building_draw(78u, 2.0); // non-active building must still be gated out!
+
+    const SubmittedBatch* b77_batch = nullptr;
+    for (const auto& b : g_env.submissions) {
+        if (b.frame_kind == OSM_FRAME_BUILDING) {
+            CHECK(b.frame_handle == 77u);
+            b77_batch = &b;
+        }
+    }
+    CHECK(b77_batch != nullptr);
+    uint32_t interior_actor_id = 0u;
+    if (b77_batch) {
+        CHECK(!b77_batch->instances.empty());
+        CHECK(b77_batch->instances.size() <= npc::CrowdSim::kMaxInteriorActorsPerBuilding);
+        const auto& a = b77_batch->instances[0];
+        interior_actor_id = a.actor_id;
+        // Aim directly at interior actor a from 5 ft away.
+        g_env.player.pos[0] = a.xform[3]; g_env.player.pos[1] = a.xform[7] - 5.0f; g_env.player.pos[2] = a.xform[11];
+        g_env.player.eye[0] = a.xform[3]; g_env.player.eye[1] = a.xform[7] - 5.0f; g_env.player.eye[2] = a.xform[11] + 3.0f;
+        g_env.player.look[0] = 0.0f; g_env.player.look[1] = 1.0f; g_env.player.look[2] = 0.0f;
+        g_env.mod.building_draw(77u, 2.05);
+        CHECK(g_env.last_prompt_actor == interior_actor_id);
+        CHECK(containsStr(g_env.last_prompt_text, "Talk to "));
+    }
+
+    // Subsequent osm_world_tick while indoors must NOT prune building 77's registry or clear interior prompt!
+    g_env.mod.world_tick(2.1);
+    CHECK(g_env.last_prompt_actor == interior_actor_id);
+
+    OsmEvent interact = {};
+    interact.size = sizeof(interact);
+    interact.kind = OSM_EVENT_INTERACT;
+    interact.contact = interior_actor_id;
+    g_env.mod.event(0u, &interact);
+    CHECK(g_env.card_open);
+    CHECK(!g_env.opened_cards.empty());
+    CHECK(g_env.opened_cards.back().actor_id == interior_actor_id);
+
+    OsmEvent close_ev = {};
+    close_ev.size = sizeof(close_ev);
+    close_ev.kind = OSM_EVENT_UI_CHOICE;
+    close_ev.value = 0.0f;
+    g_env.mod.event(0u, &close_ev);
+    CHECK(!g_env.card_open);
+
+    // 3. Leave building 77 back to OSM_FRAME_WORLD -> clean demotion & building registry clear.
+    g_env.player.parent_kind = OSM_FRAME_WORLD;
+    g_env.player.parent_handle = 0u;
+    g_env.player.pos[0] = 0.0f; g_env.player.pos[1] = 0.0f; g_env.player.pos[2] = 0.0f;
+    g_env.player.eye[0] = 0.0f; g_env.player.eye[1] = 0.0f; g_env.player.eye[2] = 3.0f;
+    g_env.player.look[0] = 0.0f; g_env.player.look[1] = 1.0f; g_env.player.look[2] = 0.0f;
+    g_env.mod.world_tick(2.5);
+    g_env.mod.world_tick(4.8);
+
+    // Old interior actor must no longer be interactable in registry while outdoors.
+    g_env.mod.event(0u, &interact);
+    CHECK(!g_env.card_open);
+
+    g_env.submissions.clear();
+    g_env.mod.building_draw(77u, 4.9);
+    for (const auto& b : g_env.submissions) {
+        CHECK(b.frame_kind != OSM_FRAME_BUILDING);
+    }
+
+    g_env.mod.stop();
+    CHECK(g_env.live_archetypes.empty());
+    CHECK(g_env.live_meshes.empty());
+    CHECK(g_env.liveVoiceCount() == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -1311,6 +1554,7 @@ int main() {
     testTakeoverTintAndCityAmbientStop();
     testMainLifecycleShipInteractAndBuildingDraw();
     testCrosshairPromptTargeting();
+    testBuildingDrawGatingAndMultiFrameRegistry();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "dialogue_and_sound_test: %d failure(s)\n", g_failures);
