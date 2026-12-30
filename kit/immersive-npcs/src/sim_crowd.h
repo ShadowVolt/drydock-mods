@@ -14,6 +14,7 @@
 #include "social.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -101,6 +102,8 @@ struct PathNode {
 };
 
 // Flat SoA container backing one simulation batch (either one ship/station or the outdoor world).
+// Invariant: for every live entry i in [0, size()), slot_idx[i] == i (slots are appended/trimmed
+// at the tail only so social tie indices and routine tables remain O(1)-aligned with array indices).
 struct CrowdSoA {
     std::vector<uint32_t> actor_id;
     std::vector<uint32_t> slot_idx;
@@ -175,6 +178,8 @@ struct CrowdSoA {
     std::vector<float> virtual_accum;
     std::vector<float> subtask_timer;
     std::vector<uint32_t> reserved_spot;
+    std::vector<uint32_t> reserved_spot_id;
+    std::vector<uint8_t> dialogue_paused_state;
     std::vector<float> order_timer;
     std::vector<uint8_t> order_start_watch;
 
@@ -249,6 +254,7 @@ public:
     bool getShipActorRoutine(OsmShip ship, uint32_t actor_id, ActorRoutineSnapshot& out) const;
     bool getWorldActorRoutine(uint32_t actor_id, ActorRoutineSnapshot& out) const;
     bool popPendingBanter(BanterEvent& out);
+    bool popPendingBanterForFrame(uint32_t frame_kind, uint32_t frame_handle, BanterEvent& out);
 
     // Debug / headless test helpers.
     bool debugGetShipActor(OsmShip ship, uint32_t idx, ActorDebugState& out) const;
@@ -293,6 +299,7 @@ private:
         float post_event_timer = 0.0f;
         std::string post_event_note;
         uint32_t prev_alert = OSM_GREEN;
+        bool was_red_alert = false;
         bool was_landed = false;
         std::unordered_map<uint32_t, uint32_t> spot_reservations;
         std::unordered_map<OsmBuilding, float> doorway_exit_cooldown;
@@ -375,14 +382,16 @@ private:
     uint32_t m_dialogueActiveActor = 0;
     std::vector<BanterEvent> m_pendingBanter;
     OsmBuilding m_activeInteriorBuilding = 0;
-    const ShipNavData* m_activeInteriorNav = nullptr;
+    std::shared_ptr<const ShipNavData> m_activeInteriorNav;
     double m_activeInteriorLastSeenS = 0.0;
     float m_activeInteriorStaleTimer = 0.0f;
     std::unordered_map<uint32_t, uint32_t> m_interiorSpotReservations;
 
-    // Reusable zero-allocation spatial hash buffers.
+    // Reusable zero-allocation spatial hash & spot-selection scratch buffers.
     std::vector<int32_t> m_hashHead;
     std::vector<int32_t> m_hashNext;
+    std::unordered_map<uint32_t, uint32_t> m_scratchRoomOcc;
+    std::vector<float> m_scratchOccupiedXyz;
 };
 
 } // namespace npc

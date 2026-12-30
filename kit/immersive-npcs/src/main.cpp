@@ -131,6 +131,8 @@ struct ModState {
     uint32_t applied_walker_mode = UINT32_MAX;
 
     double last_option_poll_s = -100.0;
+    double last_room_cond_poll_s = -100.0;
+    uint32_t last_power_bits = UINT32_MAX;
     double last_ship_time_s = 0.0;
     double last_sim_time_s = 0.0;
     double last_chatter_step_s = -100.0;
@@ -143,6 +145,8 @@ struct ModState {
     bool has_last_ship_state = false;
     OsmCityInfo last_city_info = {};
     bool has_last_city_info = false;
+    npc::LocalClock last_city_clock;
+    bool has_last_city_clock = false;
     uint32_t prompt_actor_id = 0;
 
     uint64_t next_reg_gen = 1;
@@ -414,7 +418,23 @@ void pruneInactiveBuildingRegistries(OsmBuilding active_building) {
     }
 }
 
-void drainPendingBanter(double seconds,
+void pruneServerWalkerRegistry() {
+    for (auto it = g_mod.registry.begin(); it != g_mod.registry.end(); ) {
+        if (it->second.is_server_walker) {
+            if (it->first == g_mod.prompt_actor_id) {
+                writePrompt(0u, "", "");
+                g_mod.prompt_actor_id = 0u;
+            }
+            it = g_mod.registry.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void drainPendingBanter(uint32_t frame_kind,
+                        uint32_t frame_handle,
+                        double seconds,
                         uint64_t fallback_entity_id,
                         const std::string& fallback_species,
                         uint32_t fallback_empire_id,
@@ -424,7 +444,7 @@ void drainPendingBanter(double seconds,
                         const npc::ShipNavData* nav,
                         const std::string& fallback_room_name) {
     npc::BanterEvent ev;
-    while (g_mod.crowd.popPendingBanter(ev)) {
+    while (g_mod.crowd.popPendingBanterForFrame(frame_kind, frame_handle, ev)) {
         std::string partner_name;
         if (ev.partner_actor_id != 0u) {
             const auto pit = g_mod.registry.find(ev.partner_actor_id);
@@ -574,6 +594,9 @@ void refreshOptions(double now_s, bool force) {
     if (g_mod.applied_walker_mode != g_mod.walker_mode) {
         setWalkerModeHost(g_mod.walker_mode);
         g_mod.applied_walker_mode = g_mod.walker_mode;
+    }
+    if (g_mod.walker_mode == OSM_WALKERS_OFF) {
+        pruneServerWalkerRegistry();
     }
 }
 
@@ -758,7 +781,9 @@ npc::DialogueRequest buildDialogueRequestForActor(uint32_t actor_id, OsmShip eve
         req.live_world_snapshot.has_city_info = true;
         req.live_world_snapshot.city_info = g_mod.last_city_info;
         req.live_world_snapshot.place_name = fixedText(g_mod.last_city_info.name, sizeof(g_mod.last_city_info.name));
-        req.live_world_snapshot.is_night = npc::CityNav::isNight(g_mod.last_city_info);
+        req.live_world_snapshot.is_night = g_mod.has_last_city_clock
+                                               ? g_mod.last_city_clock.is_night
+                                               : npc::CityNav::isNight(g_mod.last_city_info);
     }
 
     npc::ActorRoutineSnapshot snap;
@@ -913,6 +938,8 @@ void maybeResetState() {
     g_mod.walker_mode = OSM_WALKERS_OFF;
     g_mod.applied_walker_mode = UINT32_MAX;
     g_mod.last_option_poll_s = -100.0;
+    g_mod.last_room_cond_poll_s = -100.0;
+    g_mod.last_power_bits = UINT32_MAX;
     g_mod.last_ship_time_s = 0.0;
     g_mod.last_sim_time_s = 0.0;
     g_mod.last_chatter_step_s = -100.0;
@@ -926,6 +953,8 @@ void maybeResetState() {
     g_mod.has_last_ship_state = false;
     g_mod.last_city_info = OsmCityInfo{};
     g_mod.has_last_city_info = false;
+    g_mod.last_city_clock = npc::LocalClock{};
+    g_mod.has_last_city_clock = false;
     g_mod.prompt_actor_id = 0;
 }
 
@@ -1046,6 +1075,14 @@ void osm_ship_draw(OsmShip ship, double seconds) {
     const npc::ShipNavData* nav = g_mod.ship_nav.getOrBuild(ship, design_id, false, nullptr);
     if (!nav) return;
 
+    const uint32_t cur_power_bits = (st.on & (OSM_POWER_PLANT | OSM_LIFE_SUPPORT));
+    if (g_mod.last_ship != ship || cur_power_bits != g_mod.last_power_bits ||
+        (seconds - g_mod.last_room_cond_poll_s) >= 1.0) {
+        g_mod.ship_nav.refreshLiveRoomConditions(ship, design_id);
+        g_mod.last_power_bits = cur_power_bits;
+        g_mod.last_room_cond_poll_s = seconds;
+    }
+
     g_mod.last_ship = ship;
     g_mod.last_ship_state = st;
     g_mod.has_last_ship_state = true;
@@ -1146,7 +1183,7 @@ void osm_ship_draw(OsmShip ship, double seconds) {
         g_mod.soundscape.updateAmbientBed(OSM_FRAME_SHIP, ship, rclass, pv.pos, cloaked, is_quiet_room, false);
     }
 
-    drainPendingBanter(seconds, design_id, species_hint, st.empire_id,
+    drainPendingBanter(OSM_FRAME_SHIP, ship, seconds, design_id, species_hint, st.empire_id,
                        cloaked, is_night, is_quiet_room, nav, cur_room_name);
 
     if ((seconds - g_mod.last_chatter_step_s) >= 2.0 && !instances.empty()) {
@@ -1204,6 +1241,8 @@ void osm_world_tick(double seconds) {
         OsmWorldFrame wf = {};
         const bool has_wf = readWorldFrame(&wf);
         city_clk = g_mod.clock.updateCityClock(city_eid, seconds, city, has_wf ? &wf : nullptr);
+        g_mod.last_city_clock = city_clk;
+        g_mod.has_last_city_clock = true;
         g_mod.crowd.setCityClock(city_clk);
 
         const float fx = has_pv ? pv.pos[0] : 0.0f;
@@ -1246,7 +1285,11 @@ void osm_world_tick(double seconds) {
     }
 
     // Option 3: experimental takeover submits instanced draws matching each server walker's atom_id and pose.
-    buildTakeoverInstances(world_instances, world_gen);
+    if (g_mod.walker_mode == OSM_WALKERS_OFF) {
+        pruneServerWalkerRegistry();
+    } else {
+        buildTakeoverInstances(world_instances, world_gen);
+    }
     pruneWorldRegistry(world_gen);
 
     if (!world_instances.empty()) {
@@ -1254,7 +1297,7 @@ void osm_world_tick(double seconds) {
     }
 
     if (g_mod.city_npcs && has_city) {
-        drainPendingBanter(seconds, city_eid, city_sp, city_empire_id,
+        drainPendingBanter(OSM_FRAME_WORLD, 0u, seconds, city_eid, city_sp, city_empire_id,
                            false, city_clk.is_night, false, nullptr, city_name);
     }
 
@@ -1283,7 +1326,11 @@ void osm_building_draw(OsmBuilding building, double seconds) {
     g_mod.crowd.setDialogueActiveActor(g_mod.dialogue.isCardOpen() ? g_mod.dialogue.activeActorId() : 0u);
 
     const npc::ShipNavData* interior_nav = g_mod.city_nav.getOrBuildInteriorNav(building);
-    if (!interior_nav) return;
+    if (!interior_nav) {
+        g_mod.crowd.setActiveBuildingInterior(0u, nullptr, seconds);
+        pruneInactiveBuildingRegistries(0u);
+        return;
+    }
 
     g_mod.crowd.setActiveBuildingInterior(building, interior_nav, seconds);
     pruneInactiveBuildingRegistries(building);

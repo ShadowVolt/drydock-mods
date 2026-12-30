@@ -1046,15 +1046,29 @@ void testServerCityWalkersModesAndTakeoverParity() {
     CHECK(g_env.live_archetypes.empty());
     CHECK(g_env.liveVoiceCount() == 0u);
 
-    // 3b. Switching takeover -> off while running prunes stale server walker from registry.
+    // 3b. Switching takeover -> off while running prunes stale server walkers across ALL frames (including non-world).
+    OsmServerActor bld_walker = {};
+    bld_walker.atom_id = 9002u;
+    bld_walker.parent_kind = OSM_FRAME_BUILDING;
+    bld_walker.parent_handle = 77u;
+    bld_walker.pos[0] = 4.0f; bld_walker.pos[1] = 4.0f; bld_walker.pos[2] = 0.0f;
+    bld_walker.flags = OSM_SA_IS_ALIVE | OSM_SA_AMBIENT_WALKER;
+    copyText(bld_walker.species_key, sizeof(bld_walker.species_key), "human");
+    g_env.server_actors.push_back(bld_walker);
+
     g_env.options["server-city-walkers"] = "takeover";
     CHECK(g_env.mod.start() == 1);
     g_env.mod.world_tick(0.5);
     g_env.options["server-city-walkers"] = "off";
-    g_env.mod.world_tick(2.0); // past kOptionRefreshS -> mode=0 and pruneCityRegistry removes 9001
+    g_env.mod.world_tick(2.0); // past kOptionRefreshS -> mode=0 and pruneServerWalkerRegistry removes 9001 & 9002
     CHECK(g_env.walker_mode == OSM_WALKERS_OFF);
     g_env.mod.event(0u, &interact);
     CHECK(!g_env.card_open);
+    OsmEvent interact_bld = interact;
+    interact_bld.contact = bld_walker.atom_id;
+    g_env.mod.event(0u, &interact_bld);
+    CHECK(!g_env.card_open);
+    g_env.server_actors.pop_back();
     g_env.mod.stop();
 
     // 4. "hide" -> mode 2, zero takeover instance matching atom_id 9001.

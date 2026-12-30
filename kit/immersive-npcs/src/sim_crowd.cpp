@@ -226,7 +226,7 @@ uint32_t pickNonPrivateRoom(const ShipNavData& nav, uint32_t seed, uint32_t avoi
     std::vector<uint32_t> candidates;
     candidates.reserve(nav.rooms.size());
     for (const auto& r : nav.rooms) {
-        if (ShipNav::roomAllowsAmbient(nav, r.room_id) && r.room_id != avoid_room_id && r.air >= 0.35f) {
+        if (ShipNav::roomAllowsAmbient(nav, r.room_id) && r.room_id != avoid_room_id && r.air >= 0.25f) {
             candidates.push_back(r.room_id);
         }
     }
@@ -286,6 +286,73 @@ uint8_t currentWatchIndex(const LocalClock& clk) {
     return static_cast<uint8_t>(static_cast<uint32_t>(std::floor(h / 8.0f)) % 3u);
 }
 
+bool holdsSeatSpot(const ShipNavData& nav, uint32_t spot_idx) {
+    if (spot_idx >= nav.spots.size()) return false;
+    const uint32_t kind = nav.spots[spot_idx].spot_kind;
+    return kind == kSpotSeat || kind == kSpotGameTable;
+}
+
+bool containsCaseInsensitive(const std::string& hay, const char* needle) {
+    if (!needle || !*needle) return false;
+    const size_t nlen = std::strlen(needle);
+    if (hay.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            unsigned char a = static_cast<unsigned char>(hay[i + j]);
+            unsigned char b = static_cast<unsigned char>(needle[j]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+            if (a != b) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+uint32_t pickInteriorExitRoom(const ShipNavData& inav) {
+    if (inav.rooms.empty()) return UINT32_MAX;
+    uint32_t best_pref = UINT32_MAX;
+    int best_pref_rank = -1;
+    float best_pref_z = 1.0e30f;
+
+    uint32_t best_any = UINT32_MAX;
+    float best_any_z = 1.0e30f;
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(inav.rooms.size()); ++i) {
+        const ShipRoomNode& r = inav.rooms[i];
+        if (!ShipNav::roomAllowsAmbient(inav, r.room_id)) continue;
+        const float rz = r.bbox_min[2];
+        if (best_any == UINT32_MAX || rz < best_any_z - 0.1f) {
+            best_any = i;
+            best_any_z = rz;
+        }
+        int rank = -1;
+        if (r.room_class == RoomClass::Airlock) {
+            rank = 3;
+        } else if (containsCaseInsensitive(r.name, "lobby") ||
+                   containsCaseInsensitive(r.name, "entry") ||
+                   containsCaseInsensitive(r.name, "entrance") ||
+                   containsCaseInsensitive(r.name, "foyer")) {
+            rank = 2;
+        } else if (r.room_class == RoomClass::Corridor || containsCaseInsensitive(r.name, "hall")) {
+            rank = 1;
+        }
+        if (rank >= 0) {
+            if (best_pref == UINT32_MAX ||
+                rz < best_pref_z - 0.5f ||
+                (std::fabs(rz - best_pref_z) <= 0.5f && rank > best_pref_rank)) {
+                best_pref = i;
+                best_pref_rank = rank;
+                best_pref_z = rz;
+            }
+        }
+    }
+    if (best_pref != UINT32_MAX) return best_pref;
+    if (best_any != UINT32_MAX) return best_any;
+    return 0u;
+}
+
 void releaseSpotReservation(std::unordered_map<uint32_t, uint32_t>& table,
                             CrowdSoA& s, uint32_t idx) {
     if (idx >= s.reserved_spot.size()) return;
@@ -297,11 +364,15 @@ void releaseSpotReservation(std::unordered_map<uint32_t, uint32_t>& table,
         }
         s.reserved_spot[idx] = UINT32_MAX;
     }
+    if (idx < s.reserved_spot_id.size()) {
+        s.reserved_spot_id[idx] = 0u;
+    }
     s.spot_idx[idx] = UINT32_MAX;
 }
 
 bool tryReserveSpot(std::unordered_map<uint32_t, uint32_t>& table,
-                    CrowdSoA& s, uint32_t idx, uint32_t spot_idx) {
+                    CrowdSoA& s, uint32_t idx, uint32_t spot_idx,
+                    uint32_t spot_id) {
     if (spot_idx == UINT32_MAX || idx >= s.reserved_spot.size()) return false;
     const auto it = table.find(spot_idx);
     if (it != table.end() && it->second != s.actor_id[idx]) {
@@ -312,6 +383,9 @@ bool tryReserveSpot(std::unordered_map<uint32_t, uint32_t>& table,
     }
     table[spot_idx] = s.actor_id[idx];
     s.reserved_spot[idx] = spot_idx;
+    if (idx < s.reserved_spot_id.size()) {
+        s.reserved_spot_id[idx] = spot_id;
+    }
     s.spot_idx[idx] = spot_idx;
     return true;
 }
@@ -337,7 +411,7 @@ NpcState stateForShipSpot(const ShipSpotNode& sp, NpcRole role, RoomClass rclass
     if (sp.spot_kind == kSpotBerth) {
         return NpcState::Sleep;
     }
-    if (sp.spot_kind == kSpotSeat || sp.spot_kind == kSpotGameTable || sp.posture == 1u) {
+    if (sp.spot_kind == kSpotSeat || sp.spot_kind == kSpotGameTable) {
         if (sp.activity == "eat" || ((rclass == RoomClass::Mess || rclass == RoomClass::Bar) && (seed & 1u) != 0u)) {
             return NpcState::Eat;
         }
@@ -365,14 +439,24 @@ NpcState stateForShipSpot(const ShipSpotNode& sp, NpcRole role, RoomClass rclass
     return NpcState::Idle;
 }
 
-NpcState stateForPackageFallback(PackageKind pkg, NpcRole role, uint32_t seed, bool has_berth) {
+NpcState stateForPackageFallback(PackageKind pkg, NpcRole role, uint32_t seed,
+                                 bool has_berth, bool has_seat = false) {
     switch (pkg) {
         case PackageKind::Sleep:
-            return has_berth ? NpcState::Sleep : NpcState::Sit;
+            if (has_berth) return NpcState::Sleep;
+            return has_seat ? NpcState::Sit : NpcState::Idle;
         case PackageKind::Meal:
-            return ((seed & 1u) != 0u) ? NpcState::Eat : NpcState::Sit;
+            if (has_seat) {
+                return ((seed & 1u) != 0u) ? NpcState::Eat : NpcState::Sit;
+            }
+            return ((seed % 3u) == 0u) ? NpcState::TalkNod
+                                       : (((seed % 3u) == 1u) ? NpcState::TalkGesture : NpcState::Idle);
         case PackageKind::Leisure:
-            return ((seed % 3u) == 0u) ? NpcState::Sit : NpcState::Idle;
+            if (has_seat) {
+                return ((seed % 3u) == 0u) ? NpcState::Sit : NpcState::Idle;
+            }
+            return ((seed % 3u) == 0u) ? NpcState::TalkGesture
+                                       : (((seed % 3u) == 1u) ? NpcState::TalkNod : NpcState::Idle);
         case PackageKind::Work:
         case PackageKind::Charging:
             if (isTechRole(role)) {
@@ -389,7 +473,10 @@ NpcState stateForPackageFallback(PackageKind pkg, NpcRole role, uint32_t seed, b
             if (isTechRole(role) || role == NpcRole::Security) {
                 return ((seed & 1u) != 0u) ? NpcState::WorkKneel : NpcState::WorkConsole;
             }
-            return ((seed & 1u) != 0u) ? NpcState::Sit : NpcState::TalkGesture;
+            if (has_seat) {
+                return ((seed & 1u) != 0u) ? NpcState::Sit : NpcState::TalkGesture;
+            }
+            return ((seed & 1u) != 0u) ? NpcState::TalkNod : NpcState::TalkGesture;
         case PackageKind::Errand:
             return ((seed & 1u) != 0u) ? NpcState::Idle : NpcState::WorkConsole;
         case PackageKind::DirectInteraction:
@@ -408,7 +495,7 @@ NpcState variedFallbackState(NpcRole role, uint32_t seed) {
         case NpcRole::Crew:
         case NpcRole::Shopkeeper: {
             static constexpr NpcState kSeq[4] = {
-                NpcState::WorkConsole, NpcState::Idle, NpcState::WorkConsole, NpcState::Sit
+                NpcState::WorkConsole, NpcState::Idle, NpcState::WorkConsole, NpcState::TalkNod
             };
             return kSeq[seed % 4u];
         }
@@ -429,7 +516,7 @@ NpcState variedFallbackState(NpcRole role, uint32_t seed) {
         case NpcRole::Passenger:
         case NpcRole::MooredVisitor: {
             static constexpr NpcState kSeq[4] = {
-                NpcState::Idle, NpcState::Sit, NpcState::Eat, NpcState::Idle
+                NpcState::Idle, NpcState::TalkGesture, NpcState::TalkNod, NpcState::Idle
             };
             return kSeq[seed % 4u];
         }
@@ -583,7 +670,7 @@ struct SelectedRoomSpot {
 
 // Stage B spot selector inside a target ShipNavData room (used by ships and loaded building interiors).
 // Exclusively reserves fixed spots, biases Meal/Leisure toward social ties, falls back to Stage B
-// open-floor rings / perimeter work spots, and guarantees berth-less Sleep -> NpcState::Sit.
+// open-floor rings / perimeter work spots, and never air-sits without a real seat spot.
 bool selectSpotInNavRoom(const ShipNavData& nav,
                          OsmShip snap_ship,
                          std::unordered_map<uint32_t, uint32_t>& reservations,
@@ -595,6 +682,7 @@ bool selectSpotInNavRoom(const ShipNavData& nav,
                          const RoutineProfile* prof,
                          uint32_t seed,
                          uint32_t avoid_spot_idx,
+                         std::vector<float>& scratch_occupied_xyz,
                          SelectedRoomSpot& out) {
     const uint32_t ridx = findRoomIndex(nav, room_id);
     if (ridx == UINT32_MAX) return false;
@@ -710,35 +798,40 @@ bool selectSpotInNavRoom(const ShipNavData& nav,
 
     if (best_si != UINT32_MAX) {
         const ShipSpotNode& sp = nav.spots[best_si];
+        const bool is_seat = holdsSeatSpot(nav, best_si);
         NpcState st = stateForShipSpot(sp, role, room.room_class, seed);
         if (pkg == PackageKind::Sleep) {
-            st = best_is_berth ? NpcState::Sleep : NpcState::Sit;
+            st = best_is_berth ? NpcState::Sleep : (is_seat ? NpcState::Sit : NpcState::Idle);
         } else if (pkg == PackageKind::Meal) {
-            st = ((seed & 1u) != 0u) ? NpcState::Eat : NpcState::Sit;
+            st = is_seat ? (((seed & 1u) != 0u) ? NpcState::Eat : NpcState::Sit)
+                         : (((seed & 1u) != 0u) ? NpcState::TalkNod : NpcState::Idle);
+        } else if (pkg == PackageKind::Leisure) {
+            st = is_seat ? (((seed % 3u) == 0u) ? NpcState::Sit : NpcState::Idle)
+                         : (((seed & 1u) != 0u) ? NpcState::TalkGesture : NpcState::Idle);
         } else if (pkg == PackageKind::PostEventRecovery && !isTechRole(role) && role != NpcRole::Security) {
-            st = ((seed & 1u) != 0u) ? NpcState::Sit : NpcState::TalkGesture;
+            st = is_seat ? (((seed & 1u) != 0u) ? NpcState::Sit : NpcState::TalkGesture)
+                         : (((seed & 1u) != 0u) ? NpcState::TalkNod : NpcState::TalkGesture);
         }
         if (tryClaimFixed(best_si, st, best_is_berth)) return true;
     }
 
     // 3. No free fixed spot -> Stage B open-floor gather ring/browser or work perimeter sampler.
-    std::vector<float> occupied_xyz;
-    occupied_xyz.reserve(32u * 3u);
+    scratch_occupied_xyz.clear();
     for (size_t j = 0; j < soa.size(); ++j) {
         if (j == actor_idx) continue;
         if (soa.room_id[j] != room_id || soa.lift_phase[j] == 2u) continue;
-        occupied_xyz.push_back(soa.px[j]);
-        occupied_xyz.push_back(soa.py[j]);
-        occupied_xyz.push_back(soa.pz[j]);
+        scratch_occupied_xyz.push_back(soa.px[j]);
+        scratch_occupied_xyz.push_back(soa.py[j]);
+        scratch_occupied_xyz.push_back(soa.pz[j]);
     }
 
     OpenFloorSpot ofs;
     bool got_stage_b = false;
     if (pkg == PackageKind::Work || pkg == PackageKind::Charging ||
         (pkg == PackageKind::PostEventRecovery && (isTechRole(role) || role == NpcRole::Security))) {
-        got_stage_b = ShipNav::sampleWorkPerimeterSpot(nav, room_id, seed, occupied_xyz, ofs);
+        got_stage_b = ShipNav::sampleWorkPerimeterSpot(nav, room_id, seed, scratch_occupied_xyz, ofs);
     } else {
-        got_stage_b = ShipNav::sampleOpenFloorGatherSpot(nav, room_id, seed, occupied_xyz,
+        got_stage_b = ShipNav::sampleOpenFloorGatherSpot(nav, room_id, seed, scratch_occupied_xyz,
                                                          has_tie_pos ? tie_pos : nullptr, ofs);
     }
 
@@ -820,6 +913,15 @@ uint32_t findTieRoomOnShip(const CrowdSoA& s, const SocialGraph& social, uint32_
         const uint32_t peer = ties.peer_slot[t];
         if (peer < s.size() && peer != idx && s.room_id[peer] != 0u &&
             ShipNav::roomAllowsAmbient(nav, s.room_id[peer])) {
+            const PackageKind ppkg = static_cast<PackageKind>(s.active_package[peer]);
+            if (ppkg != PackageKind::Meal && ppkg != PackageKind::Leisure &&
+                ppkg != PackageKind::PostEventRecovery) {
+                continue;
+            }
+            const uint32_t pridx = findRoomIndex(nav, s.room_id[peer]);
+            if (pridx != UINT32_MAX && nav.rooms[pridx].room_class == RoomClass::Corridor) {
+                continue;
+            }
             return s.room_id[peer];
         }
     }
@@ -866,7 +968,8 @@ void CrowdSoA::reserve(size_t cap) {
     lift_phase.reserve(cap); lift_timer.reserve(cap); lift_hold_retries.reserve(cap);
     active_package.reserve(cap); city_loc.reserve(cap); bound_building.reserve(cap);
     doorway_timer.reserve(cap); offgrid_commute.reserve(cap); virtual_accum.reserve(cap);
-    subtask_timer.reserve(cap); reserved_spot.reserve(cap); order_timer.reserve(cap);
+    subtask_timer.reserve(cap); reserved_spot.reserve(cap); reserved_spot_id.reserve(cap);
+    dialogue_paused_state.reserve(cap); order_timer.reserve(cap);
     order_start_watch.reserve(cap);
 }
 
@@ -907,6 +1010,8 @@ void CrowdSoA::resize(size_t n) {
     virtual_accum.resize(n, 0.0f);
     subtask_timer.resize(n, 0.0f);
     reserved_spot.resize(n, UINT32_MAX);
+    reserved_spot_id.resize(n, 0u);
+    dialogue_paused_state.resize(n, 0xFFu);
     order_timer.resize(n, 0.0f);
     order_start_watch.resize(n, 0u);
 }
@@ -1089,18 +1194,30 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
     std::unordered_map<uint64_t, uint32_t> berth_watch_claims;
     uint32_t role_ordinals[16] = {};
     const uint32_t surviving = std::min(old_count, target_count);
+    bool any_anchor_rebound = false;
 
+    // Rebuild spot_reservations for surviving actors validating spot_id (prevents vector-index drift
+    // aliasing kSpotStation or another spot after nav.spots changes across nav_revision).
+    batch.spot_reservations.clear();
     for (uint32_t i = 0; i < surviving; ++i) {
         const uint8_t r_u8 = s.role[i];
         const uint32_t ord = (r_u8 < 16u) ? role_ordinals[r_u8]++ : 0u;
-        // Re-bind anchor in place ONLY if an anchored room disappeared on nav revision update.
+        // Re-bind anchor in place ONLY if an anchored room or anchored spot disappeared on nav revision update.
         bool anchor_invalid = (i >= batch.routines.size());
         if (!anchor_invalid) {
             const RoutineProfile& rp = batch.routines[i];
             if ((rp.home_room_id != 0u && !roomExistsAndAllowsAmbient(batch.nav, rp.home_room_id)) ||
                 (rp.work_room_id != 0u && !roomExistsAndAllowsAmbient(batch.nav, rp.work_room_id)) ||
                 (rp.meal_room_id != 0u && !roomExistsAndAllowsAmbient(batch.nav, rp.meal_room_id)) ||
-                (rp.leisure_room_id != 0u && !roomExistsAndAllowsAmbient(batch.nav, rp.leisure_room_id))) {
+                (rp.leisure_room_id != 0u && !roomExistsAndAllowsAmbient(batch.nav, rp.leisure_room_id)) ||
+                (rp.home_spot_idx != UINT32_MAX &&
+                 (rp.home_spot_idx >= batch.nav.spots.size() ||
+                  batch.nav.spots[rp.home_spot_idx].spot_kind != kSpotBerth ||
+                  batch.nav.spots[rp.home_spot_idx].room_id != rp.home_room_id)) ||
+                (rp.work_spot_idx != UINT32_MAX &&
+                 (rp.work_spot_idx >= batch.nav.spots.size() ||
+                  batch.nav.spots[rp.work_spot_idx].spot_kind == kSpotStation ||
+                  batch.nav.spots[rp.work_spot_idx].room_id != rp.work_room_id))) {
                 anchor_invalid = true;
             }
         }
@@ -1108,6 +1225,7 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
             if (batch.routines.size() <= i) batch.routines.resize(i + 1u);
             batch.routines[i] = RoutinePlanner::assignShipProfile(
                 entity_id, i, static_cast<NpcRole>(r_u8), ord, batch.nav, berth_watch_claims);
+            any_anchor_rebound = true;
         } else {
             const RoutineProfile& rp = batch.routines[i];
             if (rp.home_spot_idx != UINT32_MAX && rp.home_spot_idx < batch.nav.spots.size() &&
@@ -1116,8 +1234,37 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
                 berth_watch_claims[claim_key] = i;
             }
         }
-        if (s.reserved_spot[i] != UINT32_MAX && s.reserved_spot[i] >= batch.nav.spots.size()) {
-            releaseSpotReservation(batch.spot_reservations, s, i);
+        const uint32_t old_sp = s.reserved_spot[i];
+        const uint32_t old_sp_id = s.reserved_spot_id[i];
+        s.reserved_spot[i] = UINT32_MAX;
+        s.reserved_spot_id[i] = 0u;
+        s.spot_idx[i] = UINT32_MAX;
+        if (old_sp != UINT32_MAX) {
+            bool rebound = false;
+            if (old_sp < batch.nav.spots.size()) {
+                const ShipSpotNode& sp = batch.nav.spots[old_sp];
+                if (sp.spot_kind != kSpotStation && !sp.occupied &&
+                    (old_sp_id == 0u || sp.spot_id == old_sp_id)) {
+                    rebound = tryReserveSpot(batch.spot_reservations, s, i, old_sp, sp.spot_id);
+                }
+            }
+            if (!rebound && old_sp_id != 0u) {
+                for (uint32_t si = 0; si < static_cast<uint32_t>(batch.nav.spots.size()); ++si) {
+                    const ShipSpotNode& sp = batch.nav.spots[si];
+                    if (sp.spot_id == old_sp_id && sp.spot_kind != kSpotStation && !sp.occupied) {
+                        rebound = tryReserveSpot(batch.spot_reservations, s, i, si, sp.spot_id);
+                        break;
+                    }
+                }
+            }
+            if (!rebound) {
+                const NpcState cur_st = static_cast<NpcState>(s.state[i]);
+                if (cur_st == NpcState::Sit || cur_st == NpcState::Eat || cur_st == NpcState::Sleep) {
+                    s.state[i] = static_cast<uint8_t>(NpcState::Idle);
+                    s.duty_state[i] = static_cast<uint8_t>(NpcState::Idle);
+                    s.clip_a[i] = OSM_CLIP_IDLE;
+                }
+            }
         }
     }
 
@@ -1182,8 +1329,7 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
         }
         batch.social.build(entity_id, members);
 
-        std::unordered_map<uint32_t, uint32_t> room_occ;
-        buildRoomOccupancyMap(s, room_occ);
+        buildRoomOccupancyMap(s, m_scratchRoomOcc);
 
         for (uint32_t i = old_count; i < target_count; ++i) {
             const NpcRole role = static_cast<NpcRole>(s.role[i]);
@@ -1211,7 +1357,7 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
             uint32_t target_room = eval.target_room_id;
             if (!roomExistsAndAllowsAmbient(batch.nav, target_room) || tie_room != 0u) {
                 const uint32_t best_r = ShipNav::pickBestRoomForGoal(
-                    batch.nav, eval.space_goal, i * 37u + 13u, &room_occ, tie_room, 0u);
+                    batch.nav, eval.space_goal, i * 37u + 13u, &m_scratchRoomOcc, tie_room, 0u);
                 if (roomExistsAndAllowsAmbient(batch.nav, best_r)) {
                     target_room = best_r;
                 }
@@ -1231,7 +1377,8 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
                 const float frac = RoutinePlanner::commuteWindowFraction(prof, batch.clock.hour_24, false);
                 if (frac >= 0.0f && frac <= 1.0f &&
                     selectSpotInNavRoom(batch.nav, batch.ship, batch.spot_reservations, s, &batch.social,
-                                        i, target_room, eval.package, &prof, seed, UINT32_MAX, chosen)) {
+                                        i, target_room, eval.package, &prof, seed, UINT32_MAX,
+                                        m_scratchOccupiedXyz, chosen)) {
                     const uint32_t prev_ridx = findRoomIndex(batch.nav, eval.prev_room_id);
                     float prev_pos[3] = { 0.0f, 0.0f, 0.0f };
                     if (prev_ridx != UINT32_MAX) {
@@ -1277,8 +1424,9 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
                         }
                         float spos[3] = { sx, sy, sz };
                         ShipNav::snapToShipFloor(batch.ship, spos, sup, 2.5f, 8.0f);
-                        if (chosen.spot_idx != UINT32_MAX) {
-                            tryReserveSpot(batch.spot_reservations, s, i, chosen.spot_idx);
+                        if (chosen.spot_idx != UINT32_MAX && chosen.spot_idx < batch.nav.spots.size()) {
+                            tryReserveSpot(batch.spot_reservations, s, i, chosen.spot_idx,
+                                           batch.nav.spots[chosen.spot_idx].spot_id);
                         }
                         s.room_id[i] = cur_room;
                         s.target_room_id[i] = target_room;
@@ -1300,7 +1448,7 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
                         s.clip_b[i] = OSM_CLIP_WALK;
                         s.subtask_timer[i] = s.arrival_dwell[i];
                         s.state_timer[i] = s.arrival_dwell[i];
-                        ++room_occ[target_room];
+                        ++m_scratchRoomOcc[target_room];
                         placed_in_commute = true;
                     }
                 }
@@ -1308,15 +1456,17 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
 
             if (!placed_in_commute) {
                 if (!selectSpotInNavRoom(batch.nav, batch.ship, batch.spot_reservations, s, &batch.social,
-                                         i, target_room, eval.package, &prof, seed, UINT32_MAX, chosen)) {
+                                         i, target_room, eval.package, &prof, seed, UINT32_MAX,
+                                         m_scratchOccupiedXyz, chosen)) {
                     const uint32_t ridx = findRoomIndex(batch.nav, target_room);
                     if (ridx != UINT32_MAX) {
                         ShipNav::roomFloorAnchor(batch.nav.rooms[ridx], chosen.pos);
                     }
                     chosen.state = stateForPackageFallback(eval.package, role, seed, false);
                 }
-                if (chosen.spot_idx != UINT32_MAX) {
-                    tryReserveSpot(batch.spot_reservations, s, i, chosen.spot_idx);
+                if (chosen.spot_idx != UINT32_MAX && chosen.spot_idx < batch.nav.spots.size()) {
+                    tryReserveSpot(batch.spot_reservations, s, i, chosen.spot_idx,
+                                   batch.nav.spots[chosen.spot_idx].spot_id);
                 }
                 const uint32_t ridx = findRoomIndex(batch.nav, target_room);
                 if (ridx != UINT32_MAX) {
@@ -1326,9 +1476,10 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
                     s.uz[i] = r.gravity_up[2];
                     s.in_zero_g[i] = (r.gravity_type == static_cast<uint32_t>(GravityType::Zero)) ? 1u : 0u;
                 }
+                // Stagger initial awake subtask_timer to 6..24s so crews visibly come alive right after boarding.
                 const float init_subtask = isPatrolRole(role)
-                    ? (10.0f + static_cast<float>((i * 7u) % 13u))
-                    : (30.0f + static_cast<float>((i * 19u + 7u) % 56u)) * traitSubtaskScale(tr);
+                    ? (6.0f + static_cast<float>((i * 5u) % 11u))
+                    : (6.0f + static_cast<float>((i * 7u + 3u) % 19u));
                 s.room_id[i] = target_room;
                 s.target_room_id[i] = target_room;
                 s.home_room_id[i] = (prof.home_room_id != 0u) ? prof.home_room_id : target_room;
@@ -1347,7 +1498,7 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
                 s.state_timer[i] = init_subtask;
                 s.subtask_timer[i] = init_subtask;
                 s.activity_timer[i] = 10.0f + static_cast<float>((i * 11u + 3u) % 13u);
-                ++room_occ[target_room];
+                ++m_scratchRoomOcc[target_room];
             }
 
             updateActorProp(m_propCache, s, i);
@@ -1363,8 +1514,8 @@ void CrowdSim::populateShipActors(ShipBatch& batch,
         batch.cluster_refresh_timer = 4.0f;
         rebuildClusters(batch.soa, batch.clusters, OSM_FRAME_SHIP, batch.ship,
                         !ShipNav::isCloaked(batch.state), &batch.nav);
-    } else if (target_count < old_count) {
-        // Rebuild deterministic symmetric SocialGraph after trimming tail slots.
+    } else if (target_count < old_count || any_anchor_rebound) {
+        // Rebuild deterministic symmetric SocialGraph after trimming tail slots or rebinding anchors on nav_changed.
         std::vector<SocialMemberSeed> members;
         members.reserve(target_count);
         for (uint32_t i = 0; i < target_count; ++i) {
@@ -1463,7 +1614,7 @@ void CrowdSim::assignShipNextTask(const ShipBatch& batch, CrowdSoA& s, uint32_t 
         if (same_room_only && sp.room_id != cur_rid) continue;
         if (!ShipNav::roomAllowsAmbient(batch.nav, sp.room_id)) continue;
         const uint32_t sp_ridx = findRoomIndex(batch.nav, sp.room_id);
-        if (sp_ridx == UINT32_MAX || batch.nav.rooms[sp_ridx].air < 0.35f) continue;
+        if (sp_ridx == UINT32_MAX || batch.nav.rooms[sp_ridx].air < 0.25f) continue;
         if (vecDist3(s.px[idx], s.py[idx], s.pz[idx], sp.pos[0], sp.pos[1], sp.pos[2]) < 3.5f) continue;
         if (isSpotReservedByOther(batch.spot_reservations, si, s.actor_id[idx])) continue;
 
@@ -1507,7 +1658,7 @@ void CrowdSim::assignShipNextTask(const ShipBatch& batch, CrowdSoA& s, uint32_t 
         const NpcState move_st = carry_crate ? NpcState::Carry : NpcState::Walk;
 
         if (mut_batch) {
-            tryReserveSpot(mut_batch->spot_reservations, s, idx, si);
+            tryReserveSpot(mut_batch->spot_reservations, s, idx, si, sp.spot_id);
         } else {
             s.spot_idx[idx] = si;
         }
@@ -1519,6 +1670,7 @@ void CrowdSim::assignShipNextTask(const ShipBatch& batch, CrowdSoA& s, uint32_t 
 
         assignPathFromShipWaypoints(s, idx, wps);
         s.state[idx] = static_cast<uint8_t>(move_st);
+        s.duty_state[idx] = static_cast<uint8_t>(move_st);
         s.clip_a[idx] = clipForState(move_st);
         s.state_timer[idx] = dwell;
         s.subtask_timer[idx] = dwell;
@@ -1583,6 +1735,7 @@ void CrowdSim::assignShipRoamTarget(const ShipBatch& batch, CrowdSoA& s, uint32_
     if (ShipNav::findPath(batch.nav, cur_rid, start, dst_rid, anchor, wps, true)) {
         assignPathFromShipWaypoints(s, idx, wps);
         s.state[idx] = static_cast<uint8_t>(move_st);
+        s.duty_state[idx] = static_cast<uint8_t>(move_st);
         s.clip_a[idx] = clipForState(move_st);
     }
     s.state_timer[idx] = dwell;
@@ -1598,6 +1751,7 @@ void CrowdSim::updateShipReactivity(ShipBatch& batch) {
     const bool ftl_brace = (st.has & OSM_HAS_FTL) != 0u &&
                            (st.ftl_state == OSM_FTL_CHARGING || st.ftl_state == OSM_FTL_ENGAGED);
     const bool power_off_in_space = (st.has & OSM_HAS_ON) != 0u &&
+                                    (st.fitted & OSM_POWER_PLANT) != 0u &&
                                     (st.on & OSM_POWER_PLANT) == 0u &&
                                     (st.on & OSM_LANDED) == 0u;
     const bool landed = (st.has & OSM_HAS_ON) != 0u && (st.on & OSM_LANDED) != 0u;
@@ -1626,10 +1780,13 @@ void CrowdSim::updateShipReactivity(ShipBatch& batch) {
         const auto oit = batch.room_air_override.find(rid);
         if (oit != batch.room_air_override.end()) room_air = std::min(room_air, oit->second);
 
-        // Tier 1 Emergency: Decompression -> human vacsuit swap + evacuate + release spot reservation.
-        const bool depressurized = (room_air < 0.35f);
+        // Tier 1 Emergency: Decompression (< 0.25; Preview encodes 100% air as 0.50) ->
+        // unconditionally release spot reservation + vacsuit swap & evacuate for organics.
+        const bool depressurized = (room_air < 0.25f);
         if (depressurized) {
             s.active_package[i] = static_cast<uint8_t>(PackageKind::Emergency);
+            s.dialogue_paused_state[i] = 0xFFu;
+            releaseSpotReservation(batch.spot_reservations, s, i);
             if (!s.is_droid[i]) {
                 s.outfit[i] = OSM_OUTFIT_VACSUIT;
                 if (s.target_room_id[i] == rid || s.paths[i].empty()) {
@@ -1647,6 +1804,7 @@ void CrowdSim::updateShipReactivity(ShipBatch& batch) {
         auto fit = batch.room_fire_timer.find(rid);
         if (fit != batch.room_fire_timer.end() && fit->second > 0.0f) {
             s.active_package[i] = static_cast<uint8_t>(PackageKind::Emergency);
+            s.dialogue_paused_state[i] = 0xFFu;
             releaseSpotReservation(batch.spot_reservations, s, i);
             if (i % 2u == 0u) {
                 s.state[i] = static_cast<uint8_t>(NpcState::Cower);
@@ -1659,10 +1817,31 @@ void CrowdSim::updateShipReactivity(ShipBatch& batch) {
             continue;
         }
 
-        // Tier 1 Emergency: Red alert / FTL brace / combat hit / Zero-G -> brace & release reservation!
-        if (red_alert || ftl_brace || batch.combat_brace_timer > 0.0f || room_zero_g) {
+        // Tier 1 Emergency: Red alert / FTL brace / combat hit / power loss in space -> Emergency + Brace!
+        if (red_alert || ftl_brace || batch.combat_brace_timer > 0.0f || power_off_in_space) {
             s.active_package[i] = static_cast<uint8_t>(PackageKind::Emergency);
+            s.dialogue_paused_state[i] = 0xFFu;
             releaseSpotReservation(batch.spot_reservations, s, i);
+            s.state[i] = static_cast<uint8_t>(NpcState::Brace);
+            s.clip_a[i] = OSM_CLIP_BRACE;
+            s.flags[i] &= ~OSM_ACTOR_TALKING;
+            updateActorProp(m_propCache, s, i);
+            continue;
+        }
+
+        // Calm zero-G room on green alert: visually brace in zero-G without overwriting active_package to Emergency.
+        if (room_zero_g) {
+            if (s.active_package[i] == static_cast<uint8_t>(PackageKind::Emergency)) {
+                if (i < batch.routines.size()) {
+                    RoutineInputs rin;
+                    rin.clock = batch.clock;
+                    rin.role = static_cast<NpcRole>(s.role[i]);
+                    rin.is_city = false;
+                    s.active_package[i] = static_cast<uint8_t>(RoutinePlanner::evaluate(batch.routines[i], rin).package);
+                } else {
+                    s.active_package[i] = static_cast<uint8_t>(PackageKind::FallbackIdle);
+                }
+            }
             s.state[i] = static_cast<uint8_t>(NpcState::Brace);
             s.clip_a[i] = OSM_CLIP_BRACE;
             s.flags[i] &= ~OSM_ACTOR_TALKING;
@@ -1674,25 +1853,52 @@ void CrowdSim::updateShipReactivity(ShipBatch& batch) {
         if (s.state[i] == static_cast<uint8_t>(NpcState::Brace) ||
             s.state[i] == static_cast<uint8_t>(NpcState::Cower) ||
             s.active_package[i] == static_cast<uint8_t>(PackageKind::Emergency)) {
+            const NpcRole role = static_cast<NpcRole>(s.role[i]);
             if (batch.post_event_timer > 0.0f && i < batch.routines.size()) {
-                const NpcRole role = static_cast<NpcRole>(s.role[i]);
                 s.active_package[i] = static_cast<uint8_t>(PackageKind::PostEventRecovery);
-                const NpcState rec_st = stateForPackageFallback(PackageKind::PostEventRecovery, role, i * 17u + 3u, false);
+                const NpcState rec_st = stateForPackageFallback(
+                    PackageKind::PostEventRecovery, role, i * 17u + 3u, false,
+                    holdsSeatSpot(batch.nav, s.reserved_spot[i]));
                 s.state[i] = static_cast<uint8_t>(rec_st);
                 s.duty_state[i] = static_cast<uint8_t>(rec_st);
                 s.clip_a[i] = clipForState(rec_st);
             } else {
-                s.state[i] = s.duty_state[i];
-                s.clip_a[i] = clipForState(static_cast<NpcState>(s.state[i]));
+                NpcState restored = static_cast<NpcState>(s.duty_state[i]);
+                if (isMovingState(restored) &&
+                    (s.paths[i].empty() || s.path_cursor[i] >= s.paths[i].size())) {
+                    restored = NpcState::Idle;
+                }
+                if ((restored == NpcState::Sit || restored == NpcState::Eat) &&
+                    !holdsSeatSpot(batch.nav, s.reserved_spot[i])) {
+                    restored = NpcState::Idle;
+                }
+                if (restored == NpcState::Sleep) {
+                    const bool holds_berth = (s.reserved_spot[i] != UINT32_MAX &&
+                                              s.reserved_spot[i] < batch.nav.spots.size() &&
+                                              batch.nav.spots[s.reserved_spot[i]].spot_kind == kSpotBerth);
+                    if (!holds_berth) {
+                        restored = holdsSeatSpot(batch.nav, s.reserved_spot[i]) ? NpcState::Sit : NpcState::Idle;
+                    }
+                }
+                s.state[i] = static_cast<uint8_t>(restored);
+                s.clip_a[i] = clipForState(restored);
                 if (i < batch.routines.size()) {
                     RoutineInputs rin;
                     rin.clock = batch.clock;
-                    rin.role = static_cast<NpcRole>(s.role[i]);
+                    rin.role = role;
                     rin.is_city = false;
                     s.active_package[i] = static_cast<uint8_t>(RoutinePlanner::evaluate(batch.routines[i], rin).package);
+                } else {
+                    s.active_package[i] = static_cast<uint8_t>(PackageKind::FallbackIdle);
                 }
             }
             updateActorProp(m_propCache, s, i);
+            // Re-issue patrol tasks for patrolling roles so emergency recovery never pins them stationary.
+            const PackageKind rec_pkg = static_cast<PackageKind>(s.active_package[i]);
+            if (isPatrolRole(role) && !isMovingState(static_cast<NpcState>(s.state[i])) &&
+                rec_pkg != PackageKind::Sleep && rec_pkg != PackageKind::Charging) {
+                assignShipNextTask(batch, s, i, s.slot_idx[i] * 53u + s.task_seq[i] * 17u + 11u);
+            }
         }
 
         // Tier 2 DirectInteraction: ShipOrder ClearRoom / StandAtEase.
@@ -1723,13 +1929,14 @@ void CrowdSim::updateShipReactivity(ShipBatch& batch) {
             continue;
         }
 
-        // Legacy night override: respect berth-less sleep -> Sit rule.
+        // Legacy night override: respect berth-less sleep -> seat-gated Sit or calm Idle.
         if (m_shipNightOverride && quarters_room != 0u &&
             s.role[i] == static_cast<uint8_t>(NpcRole::Passenger) && rid == quarters_room) {
             const bool holds_berth = (s.reserved_spot[i] != UINT32_MAX &&
                                       s.reserved_spot[i] < batch.nav.spots.size() &&
                                       batch.nav.spots[s.reserved_spot[i]].spot_kind == kSpotBerth);
-            const NpcState nst = holds_berth ? NpcState::Sleep : NpcState::Sit;
+            const bool holds_seat = holdsSeatSpot(batch.nav, s.reserved_spot[i]);
+            const NpcState nst = holds_berth ? NpcState::Sleep : (holds_seat ? NpcState::Sit : NpcState::Idle);
             s.state[i] = static_cast<uint8_t>(nst);
             s.clip_a[i] = clipForState(nst);
             updateActorProp(m_propCache, s, i);
@@ -1776,57 +1983,50 @@ void CrowdSim::syncShip(OsmShip ship,
     const bool nav_changed = (!batch.initialized || design_changed || batch.nav_revision != nav.revision);
     batch.ship = ship;
 
-    // Detect Red Alert -> Green and OSM_LANDED transitions for PostEventRecovery.
+    // Detect Red Alert (-> Yellow) -> Green and OSM_LANDED transitions for PostEventRecovery.
     const uint32_t cur_alert = (state.has & OSM_HAS_ALERT) ? state.alert : static_cast<uint32_t>(OSM_GREEN);
     const bool cur_landed = (state.has & OSM_HAS_ON) != 0u && (state.on & OSM_LANDED) != 0u;
     if (batch.initialized && !design_changed) {
-        if (batch.prev_alert == OSM_RED && cur_alert == OSM_GREEN) {
+        if (cur_alert == OSM_RED) {
+            batch.was_red_alert = true;
+        } else if (cur_alert == OSM_GREEN && (batch.prev_alert == OSM_RED || batch.was_red_alert)) {
             batch.post_event_timer = kPostEventDurationS;
             batch.post_event_note = "red alert just stood down";
+            batch.was_red_alert = false;
         } else if (cur_landed != batch.was_landed) {
             batch.post_event_timer = kPostEventDurationS;
             batch.post_event_note = cur_landed ? "ship just touched down" : "ship just lifted off";
         }
+    } else {
+        batch.was_red_alert = (cur_alert == OSM_RED);
     }
     batch.prev_alert = cur_alert;
     batch.was_landed = cur_landed;
 
-    if (nav_changed) {
-        const bool air_changed = (!batch.initialized || design_changed || batch.air_revision != nav.air_revision);
-        batch.nav = nav;
-        batch.nav_revision = nav.revision;
-        batch.air_revision = nav.air_revision;
+    auto reconcileAirOverrides = [&](const ShipAirOverrideKey& ov_key) {
         auto& rev_table = overrideAirRevTable();
-        const ShipAirOverrideKey ov_key{ this, ship };
-        if (!batch.initialized || design_changed) {
-            batch.room_air_override.clear();
-            batch.room_fire_timer.clear();
-            batch.spot_reservations.clear();
-            rev_table.erase(ov_key);
-        } else if (air_changed) {
-            auto rit_map = rev_table.find(ov_key);
-            for (auto it = batch.room_air_override.begin(); it != batch.room_air_override.end(); ) {
-                const uint32_t room_id = it->first;
-                const uint32_t cur_rev = getRoomAirRevision(batch.nav.design_id, room_id);
-                uint32_t saved_rev = 0u;
-                if (rit_map != rev_table.end()) {
-                    const auto sit = rit_map->second.find(room_id);
-                    if (sit != rit_map->second.end()) saved_rev = sit->second;
-                }
-                const uint32_t ridx = findRoomIndex(batch.nav, room_id);
-                if (cur_rev != saved_rev && ridx != UINT32_MAX && batch.nav.rooms[ridx].air >= 0.35f) {
-                    if (rit_map != rev_table.end()) rit_map->second.erase(room_id);
-                    it = batch.room_air_override.erase(it);
-                } else {
-                    if (cur_rev != saved_rev && rit_map != rev_table.end()) {
-                        rit_map->second[room_id] = cur_rev;
-                    }
-                    ++it;
-                }
+        auto rit_map = rev_table.find(ov_key);
+        for (auto it = batch.room_air_override.begin(); it != batch.room_air_override.end(); ) {
+            const uint32_t room_id = it->first;
+            const uint32_t cur_rev = getRoomAirRevision(batch.nav.design_id, room_id);
+            uint32_t saved_rev = 0u;
+            if (rit_map != rev_table.end()) {
+                const auto sit = rit_map->second.find(room_id);
+                if (sit != rit_map->second.end()) saved_rev = sit->second;
             }
-            if (rit_map != rev_table.end() && rit_map->second.empty()) {
-                rev_table.erase(rit_map);
+            const uint32_t ridx = findRoomIndex(batch.nav, room_id);
+            if (cur_rev != saved_rev && ridx != UINT32_MAX && batch.nav.rooms[ridx].air >= 0.25f) {
+                if (rit_map != rev_table.end()) rit_map->second.erase(room_id);
+                it = batch.room_air_override.erase(it);
+            } else {
+                if (cur_rev != saved_rev && rit_map != rev_table.end()) {
+                    rit_map->second[room_id] = cur_rev;
+                }
+                ++it;
             }
+        }
+        if (rit_map != rev_table.end() && rit_map->second.empty()) {
+            rev_table.erase(rit_map);
         }
         for (const auto& ov : batch.room_air_override) {
             const uint32_t ridx = findRoomIndex(batch.nav, ov.first);
@@ -1834,6 +2034,44 @@ void CrowdSim::syncShip(OsmShip ship,
                 batch.nav.rooms[ridx].air = std::min(batch.nav.rooms[ridx].air, ov.second);
             }
         }
+    };
+
+    if (nav_changed) {
+        const bool air_changed = (!batch.initialized || design_changed || batch.air_revision != nav.air_revision);
+        batch.nav = nav;
+        batch.nav_revision = nav.revision;
+        batch.air_revision = nav.air_revision;
+        const ShipAirOverrideKey ov_key{ this, ship };
+        if (!batch.initialized || design_changed) {
+            batch.room_air_override.clear();
+            batch.room_fire_timer.clear();
+            batch.spot_reservations.clear();
+            overrideAirRevTable().erase(ov_key);
+        } else if (air_changed) {
+            reconcileAirOverrides(ov_key);
+        } else {
+            for (const auto& ov : batch.room_air_override) {
+                const uint32_t ridx = findRoomIndex(batch.nav, ov.first);
+                if (ridx != UINT32_MAX) {
+                    batch.nav.rooms[ridx].air = std::min(batch.nav.rooms[ridx].air, ov.second);
+                }
+            }
+        }
+    } else if (batch.initialized && !design_changed && batch.air_revision != nav.air_revision) {
+        // Live room condition update (air, gravity, lights) without full nav topology rebuild.
+        for (const auto& src_r : nav.rooms) {
+            const uint32_t ridx = findRoomIndex(batch.nav, src_r.room_id);
+            if (ridx == UINT32_MAX) continue;
+            ShipRoomNode& dst_r = batch.nav.rooms[ridx];
+            dst_r.air = src_r.air;
+            dst_r.gravity_type = src_r.gravity_type;
+            dst_r.gravity_up[0] = src_r.gravity_up[0];
+            dst_r.gravity_up[1] = src_r.gravity_up[1];
+            dst_r.gravity_up[2] = src_r.gravity_up[2];
+            dst_r.light_state = src_r.light_state;
+        }
+        batch.air_revision = nav.air_revision;
+        reconcileAirOverrides(ShipAirOverrideKey{ this, ship });
     }
     batch.state = state;
     batch.nearby_moored = nearby_moored_or_docked;
@@ -1914,6 +2152,12 @@ void CrowdSim::populateWorldActors(WorldBatch& batch,
         batch.building_dom_idx.push_back(di);
     }
 
+    // Demote active loaded building interior immediately if its handle vanished from cached_buildings.
+    if (m_activeInteriorBuilding != 0u &&
+        batch.building_idx_by_handle.find(m_activeInteriorBuilding) == batch.building_idx_by_handle.end()) {
+        setActiveBuildingInterior(0u, nullptr, m_activeInteriorLastSeenS);
+    }
+
     if (target_count == 0u || domains.empty()) {
         for (uint32_t i = 0; i < old_count; ++i) {
             releaseSpotReservation(batch.spot_reservations, s, i);
@@ -1949,6 +2193,7 @@ void CrowdSim::populateWorldActors(WorldBatch& batch,
 
     const uint64_t city_entity_id = 0xC1710000ull + static_cast<uint64_t>(batch.city.capitol_id);
     const uint32_t surviving = std::min(old_count, target_count);
+    bool any_anchor_rebound = false;
 
     // Reconcile surviving slots in place (preserve actor_id, position, path, routine unless anchor vanished).
     for (uint32_t i = 0; i < surviving; ++i) {
@@ -1984,6 +2229,7 @@ void CrowdSim::populateWorldActors(WorldBatch& batch,
             batch.routines[i] = RoutinePlanner::assignCityProfile(
                 city_entity_id, i, static_cast<NpcRole>(s.role[i]),
                 domains[di].key, batch.cached_buildings, domain_plazas[di]);
+            any_anchor_rebound = true;
             if (s.bound_building[i] != 0u &&
                 !findBuildingState(batch.cached_buildings, batch.building_idx_by_handle, s.bound_building[i])) {
                 if (s.city_loc[i] == static_cast<uint8_t>(CityLocationMode::InsideLoadedBuilding)) {
@@ -2125,10 +2371,9 @@ void CrowdSim::populateWorldActors(WorldBatch& batch,
                         s.tx[i] = s.px[i]; s.ty[i] = s.py[i]; s.tz[i] = s.pz[i];
                         batch.needs_path[i] = 0u;
                         // Promote immediately right below via common interior helper.
-                        std::unordered_map<uint32_t, uint32_t> iocc;
-                        buildRoomOccupancyMap(s, iocc, true, m_activeInteriorBuilding);
+                        buildRoomOccupancyMap(s, m_scratchRoomOcc, true, m_activeInteriorBuilding);
                         uint32_t iroom = ShipNav::pickBestRoomForGoal(
-                            *m_activeInteriorNav, eval.space_goal, i * 37u + 11u, &iocc, 0u, 0u);
+                            *m_activeInteriorNav, eval.space_goal, i * 37u + 11u, &m_scratchRoomOcc, 0u, 0u);
                         if (!roomExistsAndAllowsAmbient(*m_activeInteriorNav, iroom)) {
                             iroom = pickNonPrivateRoom(*m_activeInteriorNav, i);
                         }
@@ -2138,9 +2383,10 @@ void CrowdSim::populateWorldActors(WorldBatch& batch,
                         SelectedRoomSpot ispot;
                         selectSpotInNavRoom(*m_activeInteriorNav, 0u, m_interiorSpotReservations, s,
                                             &batch.social, i, iroom, eval.package, nullptr,
-                                            i * 43u + 7u, UINT32_MAX, ispot);
-                        if (ispot.spot_idx != UINT32_MAX) {
-                            tryReserveSpot(m_interiorSpotReservations, s, i, ispot.spot_idx);
+                                            i * 43u + 7u, UINT32_MAX, m_scratchOccupiedXyz, ispot);
+                        if (ispot.spot_idx != UINT32_MAX && ispot.spot_idx < m_activeInteriorNav->spots.size()) {
+                            tryReserveSpot(m_interiorSpotReservations, s, i, ispot.spot_idx,
+                                           m_activeInteriorNav->spots[ispot.spot_idx].spot_id);
                         }
                         const uint32_t iridx = findRoomIndex(*m_activeInteriorNav, iroom);
                         if (iridx != UINT32_MAX) {
@@ -2263,8 +2509,8 @@ void CrowdSim::populateWorldActors(WorldBatch& batch,
         }
     }
 
-    // Rebuild deterministic symmetric SocialGraph when slot count changes.
-    if (target_count != old_count) {
+    // Rebuild deterministic symmetric SocialGraph when slot count changes or any anchor was rebound.
+    if (target_count != old_count || any_anchor_rebound) {
         std::vector<SocialMemberSeed> members;
         members.reserve(target_count);
         for (uint32_t i = 0; i < target_count; ++i) {
@@ -2352,6 +2598,18 @@ void CrowdSim::updateWorldReactivity(WorldBatch& batch, const CityNav& city_nav)
         for (uint32_t i = 0; i < static_cast<uint32_t>(s.size()); ++i) {
             if (s.city_loc[i] != static_cast<uint8_t>(CityLocationMode::Outdoors)) {
                 s.sheltered[i] = 0u;
+                if (s.active_package[i] == static_cast<uint8_t>(PackageKind::Emergency)) {
+                    if (batch.has_clock && i < batch.routines.size()) {
+                        RoutineInputs rin;
+                        rin.clock = batch.clock;
+                        rin.role = static_cast<NpcRole>(s.role[i]);
+                        rin.is_city = true;
+                        s.active_package[i] = static_cast<uint8_t>(RoutinePlanner::evaluate(batch.routines[i], rin).package);
+                    } else {
+                        s.active_package[i] = static_cast<uint8_t>(PackageKind::FallbackIdle);
+                    }
+                    updateActorProp(m_propCache, s, i);
+                }
                 continue;
             }
             if (hazard_changed) {
@@ -2360,8 +2618,20 @@ void CrowdSim::updateWorldReactivity(WorldBatch& batch, const CityNav& city_nav)
             }
             if (s.sheltered[i] ||
                 s.state[i] == static_cast<uint8_t>(NpcState::Cower) ||
+                s.active_package[i] == static_cast<uint8_t>(PackageKind::Emergency) ||
                 (hazard_changed && s.state[i] == static_cast<uint8_t>(NpcState::Run))) {
                 s.sheltered[i] = 0u;
+                if (s.active_package[i] == static_cast<uint8_t>(PackageKind::Emergency)) {
+                    if (batch.has_clock && i < batch.routines.size()) {
+                        RoutineInputs rin;
+                        rin.clock = batch.clock;
+                        rin.role = static_cast<NpcRole>(s.role[i]);
+                        rin.is_city = true;
+                        s.active_package[i] = static_cast<uint8_t>(RoutinePlanner::evaluate(batch.routines[i], rin).package);
+                    } else {
+                        s.active_package[i] = static_cast<uint8_t>(PackageKind::FallbackIdle);
+                    }
+                }
                 if (s.duty_state[i] == static_cast<uint8_t>(NpcState::Walk) && s.paths[i].empty()) {
                     s.state[i] = static_cast<uint8_t>(NpcState::Idle);
                     s.clip_a[i] = OSM_CLIP_IDLE;
@@ -2411,7 +2681,7 @@ void CrowdSim::syncWorld(const CityNav& city_nav,
 void CrowdSim::clearWorld() {
     m_interiorSpotReservations.clear();
     m_activeInteriorBuilding = 0u;
-    m_activeInteriorNav = nullptr;
+    m_activeInteriorNav.reset();
     m_activeInteriorLastSeenS = 0.0;
     m_activeInteriorStaleTimer = 0.0f;
     m_world = WorldBatch{};
@@ -2424,7 +2694,7 @@ void CrowdSim::setActiveBuildingInterior(OsmBuilding building, const ShipNavData
         if (m_activeInteriorBuilding == 0u || !m_world.initialized) {
             m_interiorSpotReservations.clear();
             m_activeInteriorBuilding = 0u;
-            m_activeInteriorNav = nullptr;
+            m_activeInteriorNav.reset();
             m_activeInteriorStaleTimer = 0.0f;
             return;
         }
@@ -2435,6 +2705,7 @@ void CrowdSim::setActiveBuildingInterior(OsmBuilding building, const ShipNavData
             if (s.city_loc[i] == static_cast<uint8_t>(CityLocationMode::InsideLoadedBuilding) &&
                 s.bound_building[i] == m_activeInteriorBuilding) {
                 releaseSpotReservation(m_interiorSpotReservations, s, i);
+                s.dialogue_paused_state[i] = 0xFFu;
                 s.city_loc[i] = static_cast<uint8_t>(CityLocationMode::IndoorsHidden);
                 s.paths[i].clear();
                 s.path_cursor[i] = 0u;
@@ -2452,7 +2723,7 @@ void CrowdSim::setActiveBuildingInterior(OsmBuilding building, const ShipNavData
         }
         m_interiorSpotReservations.clear();
         m_activeInteriorBuilding = 0u;
-        m_activeInteriorNav = nullptr;
+        m_activeInteriorNav.reset();
         m_activeInteriorStaleTimer = 0.0f;
     };
 
@@ -2466,12 +2737,22 @@ void CrowdSim::setActiveBuildingInterior(OsmBuilding building, const ShipNavData
         demoteCurrent();
     }
 
+    const bool need_copy = (m_activeInteriorNav.get() != interior_nav) &&
+                           (!m_activeInteriorNav ||
+                            m_activeInteriorBuilding != building ||
+                            m_activeInteriorNav->design_id != interior_nav->design_id ||
+                            m_activeInteriorNav->revision != interior_nav->revision ||
+                            m_activeInteriorNav->rooms.size() != interior_nav->rooms.size() ||
+                            m_activeInteriorNav->spots.size() != interior_nav->spots.size());
+    if (need_copy) {
+        m_activeInteriorNav = std::make_shared<ShipNavData>(*interior_nav);
+    }
     m_activeInteriorBuilding = building;
-    m_activeInteriorNav = interior_nav;
     m_activeInteriorLastSeenS = now_s;
     m_activeInteriorStaleTimer = 0.0f;
 
-    if (!m_world.initialized) return;
+    if (!m_world.initialized || !m_activeInteriorNav) return;
+    const ShipNavData& owned_nav = *m_activeInteriorNav;
 
     CrowdSoA& s = m_world.soa;
     uint32_t inside_count = 0u;
@@ -2483,8 +2764,7 @@ void CrowdSim::setActiveBuildingInterior(OsmBuilding building, const ShipNavData
     }
     if (inside_count >= kMaxInteriorActorsPerBuilding) return;
 
-    std::unordered_map<uint32_t, uint32_t> room_occ;
-    buildRoomOccupancyMap(s, room_occ, true, building);
+    buildRoomOccupancyMap(s, m_scratchRoomOcc, true, building);
 
     for (uint32_t i = 0; i < static_cast<uint32_t>(s.size()) && inside_count < kMaxInteriorActorsPerBuilding; ++i) {
         if (s.city_loc[i] != static_cast<uint8_t>(CityLocationMode::IndoorsHidden)) continue;
@@ -2504,32 +2784,34 @@ void CrowdSim::setActiveBuildingInterior(OsmBuilding building, const ShipNavData
         }
 
         const uint32_t seed = s.slot_idx[i] * 47u + 13u;
-        uint32_t iroom = ShipNav::pickBestRoomForGoal(*interior_nav, goal, seed, &room_occ, 0u, 0u);
-        if (!roomExistsAndAllowsAmbient(*interior_nav, iroom)) {
-            iroom = pickNonPrivateRoom(*interior_nav, i);
+        uint32_t iroom = ShipNav::pickBestRoomForGoal(owned_nav, goal, seed, &m_scratchRoomOcc, 0u, 0u);
+        if (!roomExistsAndAllowsAmbient(owned_nav, iroom)) {
+            iroom = pickNonPrivateRoom(owned_nav, i);
         }
-        if (iroom == 0u && !interior_nav->rooms.empty()) {
-            iroom = interior_nav->rooms[0].room_id;
+        if (iroom == 0u && !owned_nav.rooms.empty()) {
+            iroom = owned_nav.rooms[0].room_id;
         }
 
         SelectedRoomSpot ispot;
-        if (!selectSpotInNavRoom(*interior_nav, 0u, m_interiorSpotReservations, s,
-                                 &m_world.social, i, iroom, pkg, nullptr, seed, UINT32_MAX, ispot)) {
-            const uint32_t ridx = findRoomIndex(*interior_nav, iroom);
+        if (!selectSpotInNavRoom(owned_nav, 0u, m_interiorSpotReservations, s,
+                                 &m_world.social, i, iroom, pkg, nullptr, seed, UINT32_MAX,
+                                 m_scratchOccupiedXyz, ispot)) {
+            const uint32_t ridx = findRoomIndex(owned_nav, iroom);
             if (ridx != UINT32_MAX) {
-                ShipNav::roomFloorAnchor(interior_nav->rooms[ridx], ispot.pos);
+                ShipNav::roomFloorAnchor(owned_nav.rooms[ridx], ispot.pos);
             }
             ispot.state = stateForPackageFallback(pkg, static_cast<NpcRole>(s.role[i]), seed, false);
         }
-        if (ispot.spot_idx != UINT32_MAX) {
-            tryReserveSpot(m_interiorSpotReservations, s, i, ispot.spot_idx);
+        if (ispot.spot_idx != UINT32_MAX && ispot.spot_idx < owned_nav.spots.size()) {
+            tryReserveSpot(m_interiorSpotReservations, s, i, ispot.spot_idx,
+                           owned_nav.spots[ispot.spot_idx].spot_id);
         }
 
-        const uint32_t iridx = findRoomIndex(*interior_nav, iroom);
+        const uint32_t iridx = findRoomIndex(owned_nav, iroom);
         if (iridx != UINT32_MAX) {
-            s.ux[i] = interior_nav->rooms[iridx].gravity_up[0];
-            s.uy[i] = interior_nav->rooms[iridx].gravity_up[1];
-            s.uz[i] = interior_nav->rooms[iridx].gravity_up[2];
+            s.ux[i] = owned_nav.rooms[iridx].gravity_up[0];
+            s.uy[i] = owned_nav.rooms[iridx].gravity_up[1];
+            s.uz[i] = owned_nav.rooms[iridx].gravity_up[2];
         } else {
             s.ux[i] = 0.0f; s.uy[i] = 0.0f; s.uz[i] = 1.0f;
         }
@@ -2555,7 +2837,7 @@ void CrowdSim::setActiveBuildingInterior(OsmBuilding building, const ShipNavData
         s.subtask_timer[i] = nextSubtaskDuration(static_cast<NpcRole>(s.role[i]), tr, seed);
         updateActorProp(m_propCache, s, i);
 
-        ++room_occ[iroom];
+        ++m_scratchRoomOcc[iroom];
         ++inside_count;
     }
 }
@@ -2651,9 +2933,12 @@ void CrowdSim::onShipEvent(OsmShip ship, const OsmEvent& ev) {
         updateShipReactivity(b);
     } else if (ev.kind == OSM_EVENT_ALERT) {
         const uint32_t new_alert = static_cast<uint32_t>(ev.value);
-        if (b.prev_alert == OSM_RED && new_alert == OSM_GREEN) {
+        if (new_alert == OSM_RED) {
+            b.was_red_alert = true;
+        } else if (new_alert == OSM_GREEN && (b.prev_alert == OSM_RED || b.was_red_alert)) {
             b.post_event_timer = kPostEventDurationS;
             b.post_event_note = "red alert just stood down";
+            b.was_red_alert = false;
         }
         b.prev_alert = new_alert;
         b.state.has |= OSM_HAS_ALERT;
@@ -2678,6 +2963,7 @@ void CrowdSim::onShipEvent(OsmShip ship, const OsmEvent& ev) {
         updateShipReactivity(b);
     } else if (ev.kind == OSM_EVENT_POWER_LOST) {
         b.state.has |= OSM_HAS_ON;
+        b.state.fitted |= OSM_POWER_PLANT;
         b.state.on &= ~OSM_POWER_PLANT;
         updateShipReactivity(b);
     }
@@ -2695,11 +2981,12 @@ void CrowdSim::applyShipOrder(OsmShip ship, uint32_t slot_idx, ShipOrder order, 
         s.order_room_id[i] = room_id;
         if (order == ShipOrder::ClearRoom || order == ShipOrder::StandAtEase) {
             s.order_timer[i] = kShipOrderDurationS;
-            s.order_start_watch[i] = cur_watch;
+            s.order_start_watch[i] = b.has_clock ? cur_watch : 0xFFu;
             s.active_package[i] = static_cast<uint8_t>(PackageKind::DirectInteraction);
             releaseSpotReservation(b.spot_reservations, s, i);
         } else {
             s.order_timer[i] = 0.0f;
+            s.order_start_watch[i] = 0xFFu;
         }
         if (s.lift_phase[i] == 2u) break;
         if (order == ShipOrder::ClearRoom) {
@@ -3095,6 +3382,13 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                     soa.vx[i] = soa.vy[i] = soa.vz[i] = 0.0f;
                     continue;
                 }
+                if (soa.bound_building[i] == 0u && rem <= 1.0f) {
+                    soa.vx[i] = soa.vy[i] = soa.vz[i] = 0.0f;
+                    soa.state[i] = static_cast<uint8_t>(NpcState::Idle);
+                    soa.clip_a[i] = OSM_CLIP_IDLE;
+                    updateActorProp(m_propCache, soa, static_cast<uint32_t>(i));
+                    continue;
+                }
                 const uint32_t di = soa.domain_idx[i];
                 if (di < world_ctx->grids.size() && isPointInGrid(world_ctx->grids[di], soa.px[i], soa.py[i])) {
                     const float cur_p[3] = { soa.px[i], soa.py[i], soa.pz[i] };
@@ -3196,6 +3490,7 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                     soa.flags[i] &= ~OSM_ACTOR_NO_COLLIDE;
                     const uint32_t dridx = findRoomIndex(ship_ctx->nav, dst.room_id);
                     const bool power_off_space = (ship_ctx->state.has & OSM_HAS_ON) != 0u &&
+                                                 (ship_ctx->state.fitted & OSM_POWER_PLANT) != 0u &&
                                                  (ship_ctx->state.on & OSM_POWER_PLANT) == 0u &&
                                                  (ship_ctx->state.on & OSM_LANDED) == 0u;
                     soa.in_zero_g[i] = ((dridx != UINT32_MAX &&
@@ -3270,12 +3565,15 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
             continue;
         }
 
-        // Tier 2 DirectInteraction: dialogue card open with this actor -> pause walk & turn smoothly toward player!
+        // Tier 2 DirectInteraction: dialogue card open with this actor -> pause walk & turn smoothly toward player
+        // WITHOUT overwriting active_package so closing the card never evicts or drops a paused walk!
         const bool in_emergency_st = (static_cast<NpcState>(soa.state[i]) == NpcState::Brace ||
                                       static_cast<NpcState>(soa.state[i]) == NpcState::Cower ||
                                       soa.active_package[i] == static_cast<uint8_t>(PackageKind::Emergency));
         if (m_dialogueActiveActor != 0u && soa.actor_id[i] == m_dialogueActiveActor && !in_emergency_st) {
-            soa.active_package[i] = static_cast<uint8_t>(PackageKind::DirectInteraction);
+            if (soa.dialogue_paused_state[i] == 0xFFu) {
+                soa.dialogue_paused_state[i] = soa.state[i];
+            }
             soa.vx[i] = soa.vy[i] = soa.vz[i] = 0.0f;
             if (isMovingState(static_cast<NpcState>(soa.state[i]))) {
                 soa.state[i] = static_cast<uint8_t>(NpcState::Idle);
@@ -3297,6 +3595,16 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
             updateActorProp(m_propCache, soa, static_cast<uint32_t>(i));
             advanceAnimPhase(soa, i, dt_s);
             continue;
+        } else if (soa.dialogue_paused_state[i] != 0xFFu) {
+            const uint8_t saved = soa.dialogue_paused_state[i];
+            soa.dialogue_paused_state[i] = 0xFFu;
+            if (!in_emergency_st && isMovingState(static_cast<NpcState>(saved)) &&
+                (!soa.paths[i].empty() ||
+                 vecDist3(soa.px[i], soa.py[i], soa.pz[i], soa.tx[i], soa.ty[i], soa.tz[i]) > 0.6f)) {
+                soa.state[i] = saved;
+                soa.clip_a[i] = clipForState(static_cast<NpcState>(saved));
+                updateActorProp(m_propCache, soa, static_cast<uint32_t>(i));
+            }
         }
 
         // City doorway entrance pause (0.8..1.4s facing building entrance -> enter building).
@@ -3322,7 +3630,7 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                     // Enter active loaded building interior directly without resetting external draw staleness.
                     const float prev_stale = m_activeInteriorStaleTimer;
                     soa.city_loc[i] = static_cast<uint8_t>(CityLocationMode::IndoorsHidden);
-                    setActiveBuildingInterior(tb, m_activeInteriorNav, m_activeInteriorLastSeenS);
+                    setActiveBuildingInterior(tb, m_activeInteriorNav.get(), m_activeInteriorLastSeenS);
                     m_activeInteriorStaleTimer = prev_stale;
                 } else if (tb != 0u) {
                     soa.city_loc[i] = static_cast<uint8_t>(CityLocationMode::IndoorsHidden);
@@ -3369,8 +3677,7 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                 soa.active_package[i] = static_cast<uint8_t>(eval.package);
 
                 // Social meetup bias & soft-capacity selection for Meal / Leisure / PostEventRecovery.
-                std::unordered_map<uint32_t, uint32_t> room_occ;
-                buildRoomOccupancyMap(soa, room_occ);
+                buildRoomOccupancyMap(soa, m_scratchRoomOcc);
                 uint32_t tie_room = 0u;
                 if (eval.package == PackageKind::Meal || eval.package == PackageKind::Leisure ||
                     eval.package == PackageKind::PostEventRecovery) {
@@ -3379,7 +3686,7 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                 const uint32_t seed = soa.slot_idx[i] * 59u + soa.task_seq[i] * 31u + 23u;
                 if (!roomExistsAndAllowsAmbient(mut_ship->nav, wanted_room) || tie_room != 0u) {
                     const uint32_t best_r = ShipNav::pickBestRoomForGoal(
-                        mut_ship->nav, eval.space_goal, seed, &room_occ, tie_room, 0u);
+                        mut_ship->nav, eval.space_goal, seed, &m_scratchRoomOcc, tie_room, 0u);
                     if (roomExistsAndAllowsAmbient(mut_ship->nav, best_r)) {
                         wanted_room = best_r;
                     }
@@ -3393,10 +3700,8 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                     SelectedRoomSpot dst_spot;
                     if (selectSpotInNavRoom(mut_ship->nav, mut_ship->ship, mut_ship->spot_reservations,
                                             soa, &mut_ship->social, static_cast<uint32_t>(i), wanted_room,
-                                            eval.package, &mut_ship->routines[i], seed, UINT32_MAX, dst_spot)) {
-                        if (dst_spot.spot_idx != UINT32_MAX) {
-                            tryReserveSpot(mut_ship->spot_reservations, soa, static_cast<uint32_t>(i), dst_spot.spot_idx);
-                        }
+                                            eval.package, &mut_ship->routines[i], seed, UINT32_MAX,
+                                            m_scratchOccupiedXyz, dst_spot)) {
                         const Trait tr = (i < mut_ship->traits.size()) ? static_cast<Trait>(mut_ship->traits[i]) : Trait::Stoic;
                         const float dwell = nextSubtaskDuration(static_cast<NpcRole>(soa.role[i]), tr, seed);
                         soa.arrival_state[i] = static_cast<uint8_t>(dst_spot.state);
@@ -3412,6 +3717,10 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                         const float d_to_dst = vecDist3(soa.px[i], soa.py[i], soa.pz[i],
                                                         dst_spot.pos[0], dst_spot.pos[1], dst_spot.pos[2]);
                         if (wanted_room == soa.room_id[i] && d_to_dst <= 1.5f) {
+                            if (dst_spot.spot_idx != UINT32_MAX && dst_spot.spot_idx < mut_ship->nav.spots.size()) {
+                                tryReserveSpot(mut_ship->spot_reservations, soa, static_cast<uint32_t>(i),
+                                               dst_spot.spot_idx, mut_ship->nav.spots[dst_spot.spot_idx].spot_id);
+                            }
                             soa.paths[i].clear();
                             soa.path_cursor[i] = 0u;
                             soa.state[i] = static_cast<uint8_t>(dst_spot.state);
@@ -3421,13 +3730,17 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                             const float start[3] = { soa.px[i], soa.py[i], soa.pz[i] };
                             std::vector<ShipWaypoint> wps;
                             if (ShipNav::findPath(mut_ship->nav, soa.room_id[i], start, wanted_room, dst_spot.pos, wps, true)) {
+                                if (dst_spot.spot_idx != UINT32_MAX && dst_spot.spot_idx < mut_ship->nav.spots.size()) {
+                                    tryReserveSpot(mut_ship->spot_reservations, soa, static_cast<uint32_t>(i),
+                                                   dst_spot.spot_idx, mut_ship->nav.spots[dst_spot.spot_idx].spot_id);
+                                }
                                 assignPathFromShipWaypoints(soa, static_cast<uint32_t>(i), wps);
                                 soa.lift_phase[i] = 0u;
                                 soa.lift_timer[i] = 0.0f;
                                 soa.lift_hold_retries[i] = 0u;
                                 soa.state[i] = static_cast<uint8_t>(NpcState::Walk);
                             } else {
-                                // Unreachable room: settle in place without teleporting.
+                                // Unreachable room: settle in place without teleporting or leaking a spot reservation.
                                 soa.paths[i].clear();
                                 soa.path_cursor[i] = 0u;
                                 soa.target_room_id[i] = soa.room_id[i];
@@ -3883,12 +4196,15 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                 }
             } else if (is_ship && ship_ctx) {
                 NpcState arr = static_cast<NpcState>(soa.arrival_state[i]);
-                // Enforce berth-less sleep -> Sit invariant on arrival.
+                const bool holds_seat = holdsSeatSpot(ship_ctx->nav, soa.reserved_spot[i]);
+                // Enforce berth-less sleep and seat-gated Sit/Eat invariants on arrival.
                 if (arr == NpcState::Sleep) {
                     const bool holds_berth = (soa.reserved_spot[i] != UINT32_MAX &&
                                               soa.reserved_spot[i] < ship_ctx->nav.spots.size() &&
                                               ship_ctx->nav.spots[soa.reserved_spot[i]].spot_kind == kSpotBerth);
-                    if (!holds_berth) arr = NpcState::Sit;
+                    if (!holds_berth) arr = holds_seat ? NpcState::Sit : NpcState::Idle;
+                } else if ((arr == NpcState::Sit || arr == NpcState::Eat) && !holds_seat) {
+                    arr = NpcState::Idle;
                 }
                 soa.state[i] = static_cast<uint8_t>(arr);
                 soa.duty_state[i] = static_cast<uint8_t>(arr);
@@ -3916,7 +4232,7 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                 }
             }
 
-            // Hold steady during Sleep (including berth-less seated rest).
+            // Hold steady during Sleep (including berth-less rest).
             const PackageKind pkg = static_cast<PackageKind>(soa.active_package[i]);
             if (pkg != PackageKind::Sleep) {
                 soa.subtask_timer[i] -= step_dt;
@@ -3930,8 +4246,13 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                         const NpcRole role = static_cast<NpcRole>(soa.role[i]);
                         if (pkg == PackageKind::Meal || pkg == PackageKind::Leisure ||
                             (pkg == PackageKind::PostEventRecovery && !isTechRole(role) && role != NpcRole::Security)) {
-                            static constexpr NpcState kSocSeq[3] = { NpcState::Eat, NpcState::Sit, NpcState::TalkGesture };
-                            soa.state[i] = static_cast<uint8_t>(kSocSeq[(static_cast<size_t>(st) + aseed) % 3u]);
+                            if (holdsSeatSpot(mut_ship->nav, soa.reserved_spot[i])) {
+                                static constexpr NpcState kSocSeq[3] = { NpcState::Eat, NpcState::Sit, NpcState::TalkGesture };
+                                soa.state[i] = static_cast<uint8_t>(kSocSeq[(static_cast<size_t>(st) + aseed) % 3u]);
+                            } else {
+                                static constexpr NpcState kStandSocSeq[3] = { NpcState::Idle, NpcState::TalkGesture, NpcState::TalkNod };
+                                soa.state[i] = static_cast<uint8_t>(kStandSocSeq[(static_cast<size_t>(st) + aseed) % 3u]);
+                            }
                         } else if (isTechRole(role) || role == NpcRole::Worker) {
                             static constexpr NpcState kEngSeq[3] = { NpcState::WorkConsole, NpcState::WorkKneel, NpcState::Idle };
                             soa.state[i] = static_cast<uint8_t>(kEngSeq[(static_cast<size_t>(st) + aseed) % 3u]);
@@ -3981,18 +4302,20 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                         }
 
                         const uint32_t prev_spot = soa.reserved_spot[i];
-                        releaseSpotReservation(mut_ship->spot_reservations, soa, static_cast<uint32_t>(i));
                         SelectedRoomSpot next_sp;
                         const RoutineProfile* prof_ptr = (i < mut_ship->routines.size()) ? &mut_ship->routines[i] : nullptr;
                         if (selectSpotInNavRoom(mut_ship->nav, mut_ship->ship, mut_ship->spot_reservations,
                                                 soa, &mut_ship->social, static_cast<uint32_t>(i),
-                                                sub_room, pkg, prof_ptr, seed, prev_spot, next_sp)) {
-                            if (next_sp.spot_idx != UINT32_MAX) {
-                                tryReserveSpot(mut_ship->spot_reservations, soa, static_cast<uint32_t>(i), next_sp.spot_idx);
-                            }
+                                                sub_room, pkg, prof_ptr, seed, prev_spot,
+                                                m_scratchOccupiedXyz, next_sp)) {
                             const float start[3] = { soa.px[i], soa.py[i], soa.pz[i] };
                             std::vector<ShipWaypoint> wps;
                             if (ShipNav::findPath(mut_ship->nav, soa.room_id[i], start, sub_room, next_sp.pos, wps, true)) {
+                                releaseSpotReservation(mut_ship->spot_reservations, soa, static_cast<uint32_t>(i));
+                                if (next_sp.spot_idx != UINT32_MAX && next_sp.spot_idx < mut_ship->nav.spots.size()) {
+                                    tryReserveSpot(mut_ship->spot_reservations, soa, static_cast<uint32_t>(i),
+                                                   next_sp.spot_idx, mut_ship->nav.spots[next_sp.spot_idx].spot_id);
+                                }
                                 assignPathFromShipWaypoints(soa, static_cast<uint32_t>(i), wps);
                                 soa.target_room_id[i] = sub_room;
                                 soa.tx[i] = next_sp.pos[0]; soa.ty[i] = next_sp.pos[1]; soa.tz[i] = next_sp.pos[2];
@@ -4003,6 +4326,7 @@ void CrowdSim::stepBatch(CrowdSoA& soa,
                                 soa.arrival_dwell[i] = next_dur;
                                 const NpcState move_st = do_crate_run ? NpcState::Carry : NpcState::Walk;
                                 soa.state[i] = static_cast<uint8_t>(move_st);
+                                soa.duty_state[i] = static_cast<uint8_t>(move_st);
                                 soa.clip_a[i] = clipForState(move_st);
                                 soa.subtask_timer[i] = next_dur;
                                 soa.state_timer[i] = next_dur;
@@ -4226,11 +4550,16 @@ void CrowdSim::tick(float dt_s) {
         CrowdSoA& s = b.soa;
         for (uint32_t i = 0; i < static_cast<uint32_t>(s.size()); ++i) {
             if (s.ship_order[i] == static_cast<uint32_t>(ShipOrder::CarryOn)) continue;
+            if (b.has_clock && s.order_start_watch[i] == 0xFFu) {
+                s.order_start_watch[i] = cur_watch;
+            }
             s.order_timer[i] = std::max(0.0f, s.order_timer[i] - clamped);
-            if (s.order_timer[i] <= 0.0f || (b.has_clock && cur_watch != s.order_start_watch[i])) {
+            if (s.order_timer[i] <= 0.0f ||
+                (b.has_clock && s.order_start_watch[i] != 0xFFu && cur_watch != s.order_start_watch[i])) {
                 s.ship_order[i] = static_cast<uint32_t>(ShipOrder::CarryOn);
                 s.order_room_id[i] = 0u;
                 s.order_timer[i] = 0.0f;
+                s.order_start_watch[i] = 0xFFu;
                 expired = true;
             }
         }
@@ -4271,9 +4600,50 @@ void CrowdSim::tick(float dt_s) {
                 const bool player_in_bld = m_hasPlayer &&
                                            m_player.parent_kind == OSM_FRAME_BUILDING &&
                                            m_player.parent_handle == m_activeInteriorBuilding;
-                const uint32_t exit_room_id = inav.rooms[0].room_id;
+                const uint32_t exit_ridx = pickInteriorExitRoom(inav);
+                const uint32_t exit_room_id = (exit_ridx != UINT32_MAX) ? inav.rooms[exit_ridx].room_id : inav.rooms[0].room_id;
                 float exit_pos[3] = { 0.0f, 0.0f, 0.0f };
-                ShipNav::roomFloorAnchor(inav.rooms[0], exit_pos);
+                ShipNav::roomFloorAnchor((exit_ridx != UINT32_MAX) ? inav.rooms[exit_ridx] : inav.rooms[0], exit_pos);
+
+                auto transitionInteriorActorOutdoors = [&](uint32_t idx, const RoutineEval& ev) {
+                    releaseSpotReservation(m_interiorSpotReservations, s, idx);
+                    s.dialogue_paused_state[idx] = 0xFFu;
+                    const CityBuildingState* bld = findBuildingState(
+                        m_world.cached_buildings, m_world.building_idx_by_handle, m_activeInteriorBuilding);
+                    float ex = 0.0f, ey = 0.0f, ez = 0.0f;
+                    if (bld) {
+                        ex = bld->entrance_xyz[0]; ey = bld->entrance_xyz[1]; ez = bld->entrance_xyz[2];
+                    }
+                    s.city_loc[idx] = static_cast<uint8_t>(CityLocationMode::Outdoors);
+                    s.bound_building[idx] = ev.prefer_indoors ? ev.target_building : 0u;
+                    s.room_id[idx] = 0u; s.target_room_id[idx] = 0u;
+                    s.ux[idx] = 0.0f; s.uy[idx] = 0.0f; s.uz[idx] = 1.0f;
+                    s.px[idx] = ex; s.py[idx] = ey; s.pz[idx] = ez;
+                    s.last_prog_x[idx] = ex; s.last_prog_y[idx] = ey; s.last_prog_z[idx] = ez;
+                    s.paths[idx].clear(); s.path_cursor[idx] = 0u;
+                    if (ev.prefer_indoors && ev.target_building != 0u) {
+                        const CityBuildingState* tb = findBuildingState(
+                            m_world.cached_buildings, m_world.building_idx_by_handle, ev.target_building);
+                        if (tb) {
+                            s.tx[idx] = tb->entrance_xyz[0]; s.ty[idx] = tb->entrance_xyz[1]; s.tz[idx] = tb->entrance_xyz[2];
+                        }
+                    } else if (idx < m_world.routines.size() && m_world.routines[idx].has_plaza) {
+                        s.tx[idx] = m_world.routines[idx].plaza_pos[0];
+                        s.ty[idx] = m_world.routines[idx].plaza_pos[1];
+                        s.tz[idx] = m_world.routines[idx].plaza_pos[2];
+                    }
+                    const uint32_t di = s.domain_idx[idx];
+                    if (di < m_world.grids.size() && isPointInGrid(m_world.grids[di], ex, ey)) {
+                        s.offgrid_commute[idx] = 0u;
+                        if (idx < m_world.needs_path.size()) m_world.needs_path[idx] = 1u;
+                    } else {
+                        s.offgrid_commute[idx] = 1u;
+                        s.virtual_accum[idx] = 0.0f;
+                    }
+                    s.state[idx] = static_cast<uint8_t>(NpcState::Walk);
+                    s.clip_a[idx] = OSM_CLIP_WALK;
+                    updateActorProp(m_propCache, s, idx);
+                };
 
                 for (uint32_t i = 0; i < static_cast<uint32_t>(s.size()); ++i) {
                     if (s.city_loc[i] != static_cast<uint8_t>(CityLocationMode::InsideLoadedBuilding)) continue;
@@ -4289,9 +4659,11 @@ void CrowdSim::tick(float dt_s) {
                     }
                     s.flags[i] = (s.flags[i] & ~(OSM_ACTOR_LOD_NEAR | OSM_ACTOR_LOD_MID | OSM_ACTOR_LOD_FAR)) | lodFlag(s.lod[i]);
 
-                    // Tier 2 DirectInteraction: dialogue open with this interior actor.
+                    // Tier 2 DirectInteraction: dialogue open with this interior actor -> pause without overwriting active_package.
                     if (m_dialogueActiveActor != 0u && s.actor_id[i] == m_dialogueActiveActor) {
-                        s.active_package[i] = static_cast<uint8_t>(PackageKind::DirectInteraction);
+                        if (s.dialogue_paused_state[i] == 0xFFu) {
+                            s.dialogue_paused_state[i] = s.state[i];
+                        }
                         s.vx[i] = s.vy[i] = s.vz[i] = 0.0f;
                         if (isMovingState(static_cast<NpcState>(s.state[i]))) {
                             s.state[i] = static_cast<uint8_t>(NpcState::Idle);
@@ -4308,8 +4680,19 @@ void CrowdSim::tick(float dt_s) {
                             s.clip_b[i] = s.clip_a[i]; s.phase_b[i] = s.phase_a[i];
                             s.clip_a[i] = dclip; s.blend[i] = 1.0f;
                         }
+                        updateActorProp(m_propCache, s, i);
                         advanceAnimPhase(s, i, clamped);
                         continue;
+                    } else if (s.dialogue_paused_state[i] != 0xFFu) {
+                        const uint8_t saved = s.dialogue_paused_state[i];
+                        s.dialogue_paused_state[i] = 0xFFu;
+                        if (isMovingState(static_cast<NpcState>(saved)) &&
+                            (!s.paths[i].empty() ||
+                             vecDist3(s.px[i], s.py[i], s.pz[i], s.tx[i], s.ty[i], s.tz[i]) > 0.6f)) {
+                            s.state[i] = saved;
+                            s.clip_a[i] = clipForState(static_cast<NpcState>(saved));
+                            updateActorProp(m_propCache, s, i);
+                        }
                     }
 
                     // Check if schedule shifted outdoors or to another building.
@@ -4329,43 +4712,7 @@ void CrowdSim::tick(float dt_s) {
                     if (wants_exit) {
                         const float d_exit = vecDist3(s.px[i], s.py[i], s.pz[i], exit_pos[0], exit_pos[1], exit_pos[2]);
                         if (s.room_id[i] == exit_room_id && d_exit <= 2.5f) {
-                            // Transition cleanly outdoors at building entrance_xyz!
-                            releaseSpotReservation(m_interiorSpotReservations, s, i);
-                            const CityBuildingState* bld = findBuildingState(
-                                m_world.cached_buildings, m_world.building_idx_by_handle, m_activeInteriorBuilding);
-                            float ex = 0.0f, ey = 0.0f, ez = 0.0f;
-                            if (bld) {
-                                ex = bld->entrance_xyz[0]; ey = bld->entrance_xyz[1]; ez = bld->entrance_xyz[2];
-                            }
-                            s.city_loc[i] = static_cast<uint8_t>(CityLocationMode::Outdoors);
-                            s.bound_building[i] = eval.prefer_indoors ? eval.target_building : 0u;
-                            s.room_id[i] = 0u; s.target_room_id[i] = 0u;
-                            s.ux[i] = 0.0f; s.uy[i] = 0.0f; s.uz[i] = 1.0f;
-                            s.px[i] = ex; s.py[i] = ey; s.pz[i] = ez;
-                            s.last_prog_x[i] = ex; s.last_prog_y[i] = ey; s.last_prog_z[i] = ez;
-                            s.paths[i].clear(); s.path_cursor[i] = 0u;
-                            if (eval.prefer_indoors && eval.target_building != 0u) {
-                                const CityBuildingState* tb = findBuildingState(
-                                    m_world.cached_buildings, m_world.building_idx_by_handle, eval.target_building);
-                                if (tb) {
-                                    s.tx[i] = tb->entrance_xyz[0]; s.ty[i] = tb->entrance_xyz[1]; s.tz[i] = tb->entrance_xyz[2];
-                                }
-                            } else if (i < m_world.routines.size() && m_world.routines[i].has_plaza) {
-                                s.tx[i] = m_world.routines[i].plaza_pos[0];
-                                s.ty[i] = m_world.routines[i].plaza_pos[1];
-                                s.tz[i] = m_world.routines[i].plaza_pos[2];
-                            }
-                            const uint32_t di = s.domain_idx[i];
-                            if (di < m_world.grids.size() && isPointInGrid(m_world.grids[di], ex, ey)) {
-                                s.offgrid_commute[i] = 0u;
-                                if (i < m_world.needs_path.size()) m_world.needs_path[i] = 1u;
-                            } else {
-                                s.offgrid_commute[i] = 1u;
-                                s.virtual_accum[i] = 0.0f;
-                            }
-                            s.state[i] = static_cast<uint8_t>(NpcState::Walk);
-                            s.clip_a[i] = OSM_CLIP_WALK;
-                            updateActorProp(m_propCache, s, i);
+                            transitionInteriorActorOutdoors(i, eval);
                             continue;
                         }
                         if (!isMovingState(static_cast<NpcState>(s.state[i])) || s.target_room_id[i] != exit_room_id) {
@@ -4374,14 +4721,16 @@ void CrowdSim::tick(float dt_s) {
                             std::vector<ShipWaypoint> wps;
                             if (ShipNav::findPath(inav, s.room_id[i], start, exit_room_id, exit_pos, wps, true)) {
                                 assignPathFromShipWaypoints(s, i, wps);
+                                s.target_room_id[i] = exit_room_id;
+                                s.tx[i] = exit_pos[0]; s.ty[i] = exit_pos[1]; s.tz[i] = exit_pos[2];
+                                s.state[i] = static_cast<uint8_t>(NpcState::Walk);
+                                s.clip_a[i] = OSM_CLIP_WALK;
+                                updateActorProp(m_propCache, s, i);
                             } else {
-                                s.paths[i].clear(); s.path_cursor[i] = 0u;
+                                // Unreachable exit room: transition cleanly outdoors at entrance_xyz instead of trapping!
+                                transitionInteriorActorOutdoors(i, eval);
+                                continue;
                             }
-                            s.target_room_id[i] = exit_room_id;
-                            s.tx[i] = exit_pos[0]; s.ty[i] = exit_pos[1]; s.tz[i] = exit_pos[2];
-                            s.state[i] = static_cast<uint8_t>(NpcState::Walk);
-                            s.clip_a[i] = OSM_CLIP_WALK;
-                            updateActorProp(m_propCache, s, i);
                         }
                     }
 
@@ -4428,11 +4777,14 @@ void CrowdSim::tick(float dt_s) {
                             turnTowardTangent(s.fx[i], s.fy[i], s.fz[i], tdx, tdy, tdz, ux, uy, uz, 5.0f * clamped);
                         } else if (!wants_exit) {
                             NpcState arr = static_cast<NpcState>(s.arrival_state[i]);
+                            const bool holds_seat = holdsSeatSpot(inav, s.reserved_spot[i]);
                             if (arr == NpcState::Sleep) {
                                 const bool holds_berth = (s.reserved_spot[i] != UINT32_MAX &&
                                                           s.reserved_spot[i] < inav.spots.size() &&
                                                           inav.spots[s.reserved_spot[i]].spot_kind == kSpotBerth);
-                                if (!holds_berth) arr = NpcState::Sit;
+                                if (!holds_berth) arr = holds_seat ? NpcState::Sit : NpcState::Idle;
+                            } else if ((arr == NpcState::Sit || arr == NpcState::Eat) && !holds_seat) {
+                                arr = NpcState::Idle;
                             }
                             s.state[i] = static_cast<uint8_t>(arr);
                             s.vx[i] = s.vy[i] = s.vz[i] = 0.0f;
@@ -4447,17 +4799,18 @@ void CrowdSim::tick(float dt_s) {
                             const Trait tr = (i < m_world.traits.size()) ? static_cast<Trait>(m_world.traits[i]) : Trait::Stoic;
                             s.subtask_timer[i] = nextSubtaskDuration(static_cast<NpcRole>(s.role[i]), tr, seed);
                             const uint32_t prev_sp = s.reserved_spot[i];
-                            releaseSpotReservation(m_interiorSpotReservations, s, i);
                             SelectedRoomSpot nsp;
                             if (selectSpotInNavRoom(inav, 0u, m_interiorSpotReservations, s, &m_world.social,
                                                     i, s.room_id[i], static_cast<PackageKind>(s.active_package[i]),
-                                                    nullptr, seed, prev_sp, nsp)) {
-                                if (nsp.spot_idx != UINT32_MAX) {
-                                    tryReserveSpot(m_interiorSpotReservations, s, i, nsp.spot_idx);
-                                }
+                                                    nullptr, seed, prev_sp, m_scratchOccupiedXyz, nsp)) {
                                 const float start[3] = { s.px[i], s.py[i], s.pz[i] };
                                 std::vector<ShipWaypoint> wps;
                                 if (ShipNav::findPath(inav, s.room_id[i], start, s.room_id[i], nsp.pos, wps, true)) {
+                                    releaseSpotReservation(m_interiorSpotReservations, s, i);
+                                    if (nsp.spot_idx != UINT32_MAX && nsp.spot_idx < inav.spots.size()) {
+                                        tryReserveSpot(m_interiorSpotReservations, s, i, nsp.spot_idx,
+                                                       inav.spots[nsp.spot_idx].spot_id);
+                                    }
                                     assignPathFromShipWaypoints(s, i, wps);
                                     s.tx[i] = nsp.pos[0]; s.ty[i] = nsp.pos[1]; s.tz[i] = nsp.pos[2];
                                     s.arrival_state[i] = static_cast<uint8_t>(nsp.state);
@@ -4493,6 +4846,7 @@ void CrowdSim::tick(float dt_s) {
                     if (new_clip != s.clip_a[i]) {
                         s.clip_b[i] = s.clip_a[i]; s.phase_b[i] = s.phase_a[i];
                         s.clip_a[i] = new_clip; s.blend[i] = 1.0f;
+                        updateActorProp(m_propCache, s, i);
                     }
                     advanceAnimPhase(s, i, clamped);
                 }
@@ -4741,6 +5095,18 @@ bool CrowdSim::popPendingBanter(BanterEvent& out) {
     out = std::move(m_pendingBanter.front());
     m_pendingBanter.erase(m_pendingBanter.begin());
     return true;
+}
+
+bool CrowdSim::popPendingBanterForFrame(uint32_t frame_kind, uint32_t frame_handle, BanterEvent& out) {
+    for (auto it = m_pendingBanter.begin(); it != m_pendingBanter.end(); ++it) {
+        if (it->frame_kind == frame_kind && it->frame_handle == frame_handle) {
+            out = std::move(*it);
+            m_pendingBanter.erase(it);
+            return true;
+        }
+    }
+    out = BanterEvent{};
+    return false;
 }
 
 // ---------------------------------------------------------------- Debug helpers

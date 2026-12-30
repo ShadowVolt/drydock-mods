@@ -1505,7 +1505,7 @@ void testShipInstantCatchUpAndNoMidRolloverTeleport() {
 
 void testSmallShipHotBunkAndSeatedSleepFallback() {
     g_env.reset();
-    // Review Focus #2: zero berths, Bridge + Lounge + Transporter only.
+    // Review Focus #2 + Major #4: zero berths, chairless Bridge + Lounge + Transporter only.
     const OsmShip ship = 11u;
     std::vector<OsmWalkRoom> rooms = {
         makeRoom(1u, "Bridge",      72u,  0.0f, 0.0f, 18.0f, 18.0f),
@@ -1521,7 +1521,8 @@ void testSmallShipHotBunkAndSeatedSleepFallback() {
     npc::IdentityStore ids;
     npc::CrowdSim sim;
 
-    for (float hr : { 2.0f, 10.0f, 18.0f }) {
+    uint32_t chairless_sleep_idle = 0u;
+    for (float hr : { 2.0f, 7.5f, 10.0f, 12.5f, 18.0f, 20.5f }) {
         npc::LocalClock clk;
         clk.hour_24 = hr;
         sim.setShipClock(ship, clk);
@@ -1532,13 +1533,48 @@ void testSmallShipHotBunkAndSeatedSleepFallback() {
         for (uint32_t i = 0; i < n; ++i) {
             npc::ActorDebugState dbg;
             CHECK(sim.debugGetShipActor(ship, i, dbg));
-            // Without berths, never lie flat on floor in NpcState::Sleep, never camp in Transporter.
+            // Without berths or seats: never lie flat in Sleep, NEVER air-sit or air-eat, never camp in Transporter.
             CHECK(dbg.state != npc::NpcState::Sleep);
+            CHECK(dbg.state != npc::NpcState::Sit);
+            CHECK(dbg.state != npc::NpcState::Eat);
+            CHECK(dbg.clip_a != OSM_CLIP_SIT);
+            CHECK(dbg.clip_a != OSM_CLIP_SIT_EAT);
+            if (dbg.active_package == npc::PackageKind::Sleep &&
+                dbg.state != npc::NpcState::Walk && dbg.state != npc::NpcState::Run) {
+                CHECK(dbg.state == npc::NpcState::Idle);
+                ++chairless_sleep_idle;
+            }
             if (dbg.state != npc::NpcState::Walk && dbg.state != npc::NpcState::Run) {
                 CHECK(dbg.room_id != 3u);
             }
         }
     }
+    CHECK(chairless_sleep_idle >= 1u);
+
+    // With actual kSpotSeat spots present (still zero berths), sleeping crew CAN reserve a seat and sit!
+    const OsmShip seated_ship = 13u;
+    std::vector<OsmWalkSpot> seats = {
+        makeSpot(1u, OSM_SPOT_SEAT, 2u, 22.0f,  6.0f),
+        makeSpot(2u, OSM_SPOT_SEAT, 2u, 28.0f,  6.0f),
+        makeSpot(3u, OSM_SPOT_SEAT, 2u, 22.0f, 12.0f),
+        makeSpot(4u, OSM_SPOT_SEAT, 2u, 28.0f, 12.0f)
+    };
+    const npc::ShipNavData seated_nav = npc::ShipNav::buildFromRaw(503ull, seated_ship, rooms, edges, seats, {});
+    npc::LocalClock sleep_clk;
+    sleep_clk.hour_24 = 2.0f;
+    sim.setShipClock(seated_ship, sleep_clk);
+    sim.syncShip(seated_ship, seated_nav, st, {}, ids, npc::Density::High, 0u);
+    for (int t = 0; t < 10; ++t) sim.tick(0.1f);
+    uint32_t seated_sleepers = 0u;
+    for (uint32_t i = 0; i < sim.shipActorCount(seated_ship); ++i) {
+        npc::ActorDebugState dbg;
+        CHECK(sim.debugGetShipActor(seated_ship, i, dbg));
+        CHECK(dbg.state != npc::NpcState::Sleep);
+        if (dbg.active_package == npc::PackageKind::Sleep && dbg.state == npc::NpcState::Sit) {
+            ++seated_sleepers;
+        }
+    }
+    CHECK(seated_sleepers >= 1u);
 }
 
 void testPostEventRecoveryWindow() {
@@ -1606,8 +1642,123 @@ void testPostEventRecoveryWindow() {
     }
     CHECK(still_recovery == 0u);
 
+    // Step-down OSM_RED -> OSM_YELLOW -> OSM_GREEN also fires PostEventRecovery on reaching OSM_GREEN!
+    sim.onShipEvent(ship, red);
+    sim.tick(0.1f);
+    OsmEvent yellow = {};
+    yellow.size = sizeof(yellow);
+    yellow.kind = OSM_EVENT_ALERT;
+    yellow.value = static_cast<float>(OSM_YELLOW);
+    sim.onShipEvent(ship, yellow);
+    sim.tick(0.1f);
+    sim.onShipEvent(ship, green);
+    for (int i = 0; i < 10; ++i) sim.tick(0.1f);
+    uint32_t stepped_recovery = 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        npc::ActorDebugState dbg;
+        CHECK(sim.debugGetShipActor(ship, i, dbg));
+        if (dbg.active_package == npc::PackageKind::PostEventRecovery) ++stepped_recovery;
+    }
+    CHECK(stepped_recovery >= 1u);
+
     sim.setPropCache(nullptr);
     props.shutdown();
+}
+
+void testUnfittedPowerPlantDialoguePreservationAndBareFloorNoAirSit() {
+    g_env.reset();
+    const OsmShip ship = 18u;
+    std::vector<OsmWalkRoom> rooms = {
+        makeRoom(1u, "Bridge", 72u,  0.0f, 0.0f, 20.0f, 20.0f),
+        makeRoom(2u, "Mess",   72u, 20.0f, 0.0f, 40.0f, 20.0f)
+    };
+    // Preview encodes 68% air as 0.34f — must NOT trigger decompression (< 0.25f).
+    rooms[0].air = 0.34f;
+    rooms[1].air = 0.34f;
+    std::vector<OsmWalkEdge> edges = { makeDoor(1u, 1u, 2u, 20.0f, 10.0f) };
+    std::vector<OsmWalkSpot> spots = {
+        makeSpot(1u, OSM_SPOT_SEAT, 2u, 26.0f, 10.0f),
+        makeSpot(2u, OSM_SPOT_WORK, 1u, 10.0f, 10.0f)
+    };
+    const npc::ShipNavData nav = npc::ShipNav::buildFromRaw(518ull, ship, rooms, edges, spots, {});
+
+    // (a) Green-alert ship with NO OSM_POWER_PLANT fitted (and on == 0) must NEVER enter Emergency.
+    OsmShipState st = makeShipState("ISV Unfitted", 8u, OSM_GREEN);
+    st.fitted = OSM_LIFE_SUPPORT; // no OSM_POWER_PLANT fitted
+    st.on = OSM_LIFE_SUPPORT;
+
+    npc::IdentityStore ids;
+    npc::CrowdSim sim;
+    npc::LocalClock clk;
+    clk.hour_24 = 12.5f;
+    sim.setShipClock(ship, clk);
+    sim.syncShip(ship, nav, st, {}, ids, npc::Density::High, 0u);
+    for (int t = 0; t < 10; ++t) sim.tick(0.1f);
+
+    const uint32_t n = sim.shipActorCount(ship);
+    CHECK(n >= 2u);
+    for (uint32_t i = 0; i < n; ++i) {
+        npc::ActorDebugState dbg;
+        CHECK(sim.debugGetShipActor(ship, i, dbg));
+        CHECK(dbg.active_package != npc::PackageKind::Emergency);
+        CHECK(dbg.state != npc::NpcState::Brace);
+        CHECK(dbg.outfit != OSM_OUTFIT_VACSUIT);
+    }
+
+    // (b) Opening and closing dialogue preserves the actor's reserved spot, package, and position (no eviction).
+    npc::ActorDebugState target_before;
+    CHECK(sim.debugGetShipActor(ship, 0u, target_before));
+    const npc::PackageKind pkg_before = target_before.active_package;
+    const uint32_t room_before = target_before.room_id;
+    const float px_before = target_before.px;
+    const float py_before = target_before.py;
+
+    OsmPlayerView pv = {};
+    pv.parent_kind = OSM_FRAME_SHIP;
+    pv.parent_handle = ship;
+    pv.pos[0] = px_before + 3.0f; pv.pos[1] = py_before; pv.pos[2] = target_before.pz;
+    sim.setPlayerView(pv);
+
+    sim.setDialogueActiveActor(target_before.actor_id);
+    for (int t = 0; t < 5; ++t) sim.tick(0.1f);
+    npc::ActorDebugState target_during;
+    CHECK(sim.debugGetShipActor(ship, 0u, target_during));
+    CHECK(target_during.active_package == pkg_before);
+
+    sim.setDialogueActiveActor(0u);
+    for (int t = 0; t < 5; ++t) sim.tick(0.1f);
+    npc::ActorDebugState target_after;
+    CHECK(sim.debugGetShipActor(ship, 0u, target_after));
+    CHECK(target_after.active_package == pkg_before);
+    CHECK(target_after.room_id == room_before);
+    CHECK(target_after.target_room_id == target_before.target_room_id);
+
+    // (d) Bare-floor Meal/Leisure/Sleep ship with zero seat spots never plays OSM_CLIP_SIT / OSM_CLIP_SIT_EAT.
+    const OsmShip bare_ship = 19u;
+    std::vector<OsmWalkRoom> bare_rooms = {
+        makeRoom(1u, "Bridge", 72u,  0.0f, 0.0f, 20.0f, 20.0f),
+        makeRoom(2u, "Mess",   72u, 20.0f, 0.0f, 40.0f, 20.0f),
+        makeRoom(3u, "Lounge", 72u, 40.0f, 0.0f, 60.0f, 20.0f)
+    };
+    std::vector<OsmWalkEdge> bare_edges = {
+        makeDoor(1u, 1u, 2u, 20.0f, 10.0f),
+        makeDoor(2u, 2u, 3u, 40.0f, 10.0f)
+    };
+    const npc::ShipNavData bare_nav = npc::ShipNav::buildFromRaw(519ull, bare_ship, bare_rooms, bare_edges, {}, {});
+    OsmShipState bare_st = makeShipState("ISV Bare", 8u, OSM_GREEN);
+    for (float hr : { 2.0f, 7.5f, 12.5f, 19.0f, 21.0f }) {
+        npc::LocalClock bclk;
+        bclk.hour_24 = hr;
+        sim.setShipClock(bare_ship, bclk);
+        sim.syncShip(bare_ship, bare_nav, bare_st, {}, ids, npc::Density::High, 0u);
+        for (int t = 0; t < 25; ++t) sim.tick(0.2f);
+        for (uint32_t i = 0; i < sim.shipActorCount(bare_ship); ++i) {
+            npc::ActorDebugState dbg;
+            CHECK(sim.debugGetShipActor(bare_ship, i, dbg));
+            CHECK(dbg.clip_a != OSM_CLIP_SIT);
+            CHECK(dbg.clip_a != OSM_CLIP_SIT_EAT);
+        }
+    }
 }
 
 void testCityStable24hRosterVirtualCommuteAndDoorwayStagger() {
@@ -2050,6 +2201,7 @@ int main() {
     testShipInstantCatchUpAndNoMidRolloverTeleport();
     testSmallShipHotBunkAndSeatedSleepFallback();
     testPostEventRecoveryWindow();
+    testUnfittedPowerPlantDialoguePreservationAndBareFloorNoAirSit();
     testCityStable24hRosterVirtualCommuteAndDoorwayStagger();
     testIncrementalReconcileAndReservationRelease();
     testBuildingInteriorPromotionCapAndDemotion();
