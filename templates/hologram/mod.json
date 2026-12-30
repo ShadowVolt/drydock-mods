@@ -1,0 +1,36 @@
+{
+  "id": "{{MOD_ID}}",
+  "name": "{{MOD_NAME}}",
+  "description": "Projects a 3D wireframe hologram above tagged level faces.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "mod",
+  "displays": [
+    { "kind": "holo", "hologram": true }
+  ],
+  "objects": [
+    {
+      "id": "holo",
+      "name": "{{MOD_NAME}}",
+      "description": "Floor- or table-mounted 3D hologram emitter.",
+      "category": "displays",
+      "icon": "hologram",
+      "placement": "floor",
+      "default_size_ft": [2.0, 2.0, 0.2],
+      "fallback": "hologram",
+      "gizmo": { "kind": "hologram" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-{{MOD_ID}}-holo",
+        "format": "#osm1-{{MOD_ID}}-holo"
+      }
+    }
+  ],
+  "uses": ["ship", "holograms"],
+  "native": "{{MOD_FILE}}.dll",
+  "native_linux": "{{MOD_FILE}}.so",
+  "preview": "{{MOD_FILE}}.wasm",
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

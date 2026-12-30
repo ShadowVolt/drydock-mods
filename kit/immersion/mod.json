@@ -1,0 +1,75 @@
+{
+  "id": "immersion",
+  "name": "Combat Immersion",
+  "description": "Interior and hull combat immersion: light flickers, alert tinting, console and hull explosions, and shipboard and hull plasma fires.",
+  "version": "1.0.0",
+  "api": [1, 1],
+  "kind": "mod",
+  "displays": [],
+  "uses": ["ship", "shape", "events", "effects", "lights", "audio"],
+  "native": "immersion.dll",
+  "native_linux": "immersion.so",
+  "preview": "immersion.wasm",
+  "options": [
+    {
+      "id": "flickers",
+      "name": "Hit Light Flickers",
+      "default": "on",
+      "choices": [
+        { "value": "on", "name": "On" },
+        { "value": "off", "name": "Off" }
+      ]
+    },
+    {
+      "id": "alert-tint",
+      "name": "Alert Lighting Tint",
+      "default": "subtle",
+      "choices": [
+        { "value": "off", "name": "Off" },
+        { "value": "subtle", "name": "Subtle" },
+        { "value": "strong", "name": "Strong" }
+      ]
+    },
+    {
+      "id": "console-explosions",
+      "name": "Console Explosions",
+      "default": "on",
+      "choices": [
+        { "value": "on", "name": "On" },
+        { "value": "off", "name": "Off" }
+      ]
+    },
+    {
+      "id": "plasma-fires",
+      "name": "Plasma Fires",
+      "default": "on",
+      "choices": [
+        { "value": "on", "name": "On" },
+        { "value": "off", "name": "Off" }
+      ]
+    },
+    {
+      "id": "hull-effects",
+      "name": "Hull Damage Effects",
+      "default": "on",
+      "choices": [
+        { "value": "on", "name": "On" },
+        { "value": "off", "name": "Off" }
+      ]
+    },
+    {
+      "id": "sfx-volume",
+      "name": "SFX Volume",
+      "default": "75",
+      "choices": [
+        { "value": "0", "name": "0%" },
+        { "value": "25", "name": "25%" },
+        { "value": "50", "name": "50%" },
+        { "value": "75", "name": "75%" },
+        { "value": "100", "name": "100%" }
+      ]
+    }
+  ],
+  "mixins": [],
+  "files": {}
+}

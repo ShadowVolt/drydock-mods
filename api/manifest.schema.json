@@ -1,0 +1,410 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "mod.json",
+  "description": "What a mod or asset pack is, for the hook and for Drydock (API 1.2). api/manifest.md explains each field.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "description", "version", "api", "displays", "uses", "native", "preview", "options", "mixins", "files"],
+  "properties": {
+    "id": {
+      "$ref": "#/$defs/id",
+      "not": { "const": "sys" }
+    },
+    "tag_id": { "$ref": "#/$defs/tagId" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+    "description": { "type": "string", "minLength": 1, "maxLength": 400 },
+    "version": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$" },
+    "api": {
+      "type": "array",
+      "prefixItems": [{ "type": "integer", "minimum": 1, "maximum": 65535 }, { "type": "integer", "minimum": 0, "maximum": 65535 }],
+      "items": false,
+      "minItems": 2
+    },
+    "kind": { "enum": ["mod", "assets"] },
+    "pack_type": { "enum": ["voice", "klaxon", "models", "displays"] },
+    "displays": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "hologram"],
+        "properties": {
+          "kind": { "type": "string", "pattern": "^[a-z]{1,31}$" },
+          "hologram": { "type": "boolean" }
+        }
+      }
+    },
+    "objects": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/modObject" }
+    },
+    "behaviors": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/modBehavior" }
+    },
+    "uses": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["ship", "shape", "contacts", "events", "panels", "holograms", "mixins", "audio", "effects", "lights", "parts", "packs", "view", "starmap", "combat", "music", "files"] }
+    },
+    "native": { "anyOf": [{ "$ref": "#/$defs/file" }, { "type": "null" }] },
+    "native_linux": { "anyOf": [{ "$ref": "#/$defs/file" }, { "type": "null" }] },
+    "preview": { "anyOf": [{ "$ref": "#/$defs/file" }, { "type": "null" }] },
+    "options": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "name", "default", "choices"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+              "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+              "type": { "const": "choice" },
+              "default": { "$ref": "#/$defs/value" },
+              "choices": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 32,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["value", "name"],
+                  "properties": { "value": { "$ref": "#/$defs/value" }, "name": { "type": "string", "minLength": 1, "maxLength": 60 } }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "name", "type"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+              "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+              "type": { "const": "folder" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "name", "type", "pack_type"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+              "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+              "type": { "const": "pack-ref" },
+              "pack_type": { "enum": ["voice", "klaxon", "models", "displays"] },
+              "default": { "$ref": "#/$defs/id" }
+            }
+          }
+        ]
+      }
+    },
+    "mixins": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["function", "fingerprints", "order", "alone"],
+        "properties": {
+          "function": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.$]*$", "maxLength": 1000 },
+          "fingerprints": { "type": "array", "items": { "$ref": "#/$defs/sha256" }, "uniqueItems": true },
+          "order": { "type": "integer", "minimum": 0, "maximum": 1000 },
+          "alone": { "type": "boolean" }
+        }
+      }
+    },
+    "files": {
+      "type": "object",
+      "maxProperties": 256,
+      "propertyNames": { "$ref": "#/$defs/file" },
+      "additionalProperties": { "$ref": "#/$defs/sha256" }
+    }
+  },
+  "if": {
+    "properties": { "kind": { "const": "assets" } },
+    "required": ["kind"]
+  },
+  "then": {
+    "properties": {
+      "objects": { "maxItems": 0 },
+      "behaviors": { "maxItems": 0 }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,39}$" },
+    "modelPackId": { "type": "string", "pattern": "^[a-z][a-z0-9]{1,39}$" },
+    "tagId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]{1,15}$",
+      "not": { "$ref": "#/$defs/reservedDisplayPackIds" }
+    },
+    "displayPackId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]{1,39}$",
+      "not": { "$ref": "#/$defs/reservedDisplayPackIds" }
+    },
+    "reservedDisplayPackIds": { "enum": ["anim", "light", "model", "x", "sys"] },
+    "value": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,31}$" },
+    "file": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "hex6": { "type": "string", "pattern": "^[0-9a-fA-F]{6}$" },
+    "vec3Size": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number", "minimum": 0.1, "maximum": 100 },
+        { "type": "number", "minimum": 0.1, "maximum": 100 },
+        { "type": "number", "minimum": 0.1, "maximum": 100 }
+      ],
+      "items": false,
+      "minItems": 3
+    },
+    "modItemId": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+    "modParamId": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,23}$" },
+    "modCategory": { "enum": ["displays", "motion", "lights", "models", "audio", "effects", "utility"] },
+    "modIcon": { "enum": ["display", "hologram", "motion", "light", "model", "audio", "particle", "flame", "trigger", "marker", "zone", "wrench"] },
+    "modFallback": { "enum": ["panel", "hologram", "box", "fixture", "model-bounds"] },
+    "modGizmo": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "enum": ["panel", "hologram", "motion", "light", "model"] } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "sphere" },
+            "color": { "$ref": "#/$defs/hex6" },
+            "range_param": { "$ref": "#/$defs/modParamId" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "cone" },
+            "color": { "$ref": "#/$defs/hex6" },
+            "range_param": { "$ref": "#/$defs/modParamId" },
+            "angle_deg": { "type": "number", "minimum": 1, "maximum": 89 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "pin" },
+            "color": { "$ref": "#/$defs/hex6" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "box" },
+            "color": { "$ref": "#/$defs/hex6" },
+            "size_param": { "$ref": "#/$defs/modParamId" }
+          }
+        }
+      ]
+    },
+    "modTag": {
+      "description": "For family 'custom', prefix and format must start with '#osm1-x-<mod.id>-'. Validators also enforce that <mod.id> matches the manifest's own id.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["family", "prefix", "format"],
+          "properties": {
+            "family": { "const": "custom" },
+            "prefix": { "type": "string", "minLength": 1, "maxLength": 127, "pattern": "^#osm1-x-[a-z][a-z0-9-]{1,39}-[a-z0-9_-]+$" },
+            "format": { "type": "string", "minLength": 1, "maxLength": 127, "pattern": "^#osm1-x-[a-z][a-z0-9-]{1,39}-\\S+$" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["family", "prefix", "format"],
+          "properties": {
+            "family": { "enum": ["display", "anim", "light", "model"] },
+            "prefix": { "type": "string", "minLength": 1, "maxLength": 127, "pattern": "^#os(?:d[12]|m1)-[a-z0-9_-]+$" },
+            "format": { "type": "string", "minLength": 1, "maxLength": 127, "pattern": "^#os(?:d[12]|m1)-\\S+$" }
+          }
+        }
+      ]
+    },
+    "modParam": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "type", "choices", "default"],
+          "properties": {
+            "id": { "$ref": "#/$defs/modParamId" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "type": { "const": "choice" },
+            "default": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,31}$" },
+            "choices": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["value", "name"],
+                "properties": {
+                  "value": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,31}$" },
+                  "name": { "type": "string", "minLength": 1, "maxLength": 60 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "type", "min", "max", "step", "default"],
+          "properties": {
+            "id": { "$ref": "#/$defs/modParamId" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "type": { "enum": ["number", "range"] },
+            "min": { "type": "number" },
+            "max": { "type": "number" },
+            "step": { "type": "number", "exclusiveMinimum": 0 },
+            "default": { "type": "number" },
+            "unit": { "enum": ["ft", "deg", "deg/s", "Hz", "%", "s"] },
+            "scale": { "type": "integer", "minimum": 1, "maximum": 1000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "type", "default"],
+          "properties": {
+            "id": { "$ref": "#/$defs/modParamId" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "type": { "const": "color" },
+            "default": { "$ref": "#/$defs/hex6" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "type", "default"],
+          "properties": {
+            "id": { "$ref": "#/$defs/modParamId" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "type": { "const": "toggle" },
+            "default": { "type": "boolean" },
+            "on_token": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^\\S+$" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "type", "default"],
+          "properties": {
+            "id": { "$ref": "#/$defs/modParamId" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "type": { "const": "axis" },
+            "default": { "enum": ["x", "y", "z"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "type", "default"],
+          "properties": {
+            "id": { "$ref": "#/$defs/modParamId" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "type": { "const": "trigger" },
+            "default": { "enum": ["always", "pwr", "ftl", "alert", "gear", "seat", "dmg"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "type", "default"],
+          "properties": {
+            "id": { "$ref": "#/$defs/modParamId" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "type": { "const": "text" },
+            "default": { "type": "string", "maxLength": 32, "pattern": "^\\S*$" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "type", "pack_type"],
+          "properties": {
+            "id": { "$ref": "#/$defs/modParamId" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "type": { "const": "pack-ref" },
+            "pack_type": { "enum": ["voice", "klaxon", "models", "displays"] },
+            "default": { "$ref": "#/$defs/id" }
+          }
+        }
+      ]
+    },
+    "modObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "description", "category", "icon", "placement", "gizmo", "tag"],
+      "properties": {
+        "id": { "$ref": "#/$defs/modItemId" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "category": { "$ref": "#/$defs/modCategory" },
+        "icon": { "$ref": "#/$defs/modIcon" },
+        "placement": { "enum": ["wall", "floor", "surface", "point"] },
+        "default_size_ft": { "$ref": "#/$defs/vec3Size" },
+        "fallback": { "$ref": "#/$defs/modFallback" },
+        "gizmo": { "$ref": "#/$defs/modGizmo" },
+        "tag": { "$ref": "#/$defs/modTag" },
+        "params": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/modParam" } }
+      }
+    },
+    "modBehavior": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "description", "category", "icon", "gizmo", "tag"],
+      "properties": {
+        "id": { "$ref": "#/$defs/modItemId" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "category": { "$ref": "#/$defs/modCategory" },
+        "icon": { "$ref": "#/$defs/modIcon" },
+        "placement": { "enum": ["wall", "floor", "surface", "point"] },
+        "attach_filter": { "enum": ["any", "flat-quad", "level-quad"] },
+        "default_size_ft": { "$ref": "#/$defs/vec3Size" },
+        "fallback": { "$ref": "#/$defs/modFallback" },
+        "gizmo": { "$ref": "#/$defs/modGizmo" },
+        "tag": { "$ref": "#/$defs/modTag" },
+        "params": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/modParam" } }
+      }
+    }
+  }
+}

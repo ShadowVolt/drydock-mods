@@ -1,0 +1,23 @@
+{
+  "id": "{{MOD_ID}}",
+  "name": "{{MOD_NAME}}",
+  "description": "Writes a line into the log each time a ship's alert is set.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "mod",
+  "displays": [],
+  "uses": ["ship", "mixins"],
+  "native": "{{MOD_FILE}}.dll",
+  "native_linux": "{{MOD_FILE}}.so",
+  "preview": "{{MOD_FILE}}.wasm",
+  "options": [],
+  "mixins": [
+    {
+      "function": "_ZN4DaSc17SetAlertConditionEN5AuDef15ALERT_CONDITIONE",
+      "fingerprints": ["5214773ea3927bc8a2727595400f1b6d95ae4bea0e372ceaaf10159ff7fc2cd2"],
+      "order": 100,
+      "alone": false
+    }
+  ],
+  "files": {}
+}

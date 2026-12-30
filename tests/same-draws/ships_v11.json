@@ -1,0 +1,244 @@
+{
+  "about": "API 1.1 display test cases for tactical, nav, ftl, and navmap. Covers aboard/!aboard, seated/unseated -up rising plates, missing OSM_HAS_* bits, OSM_TARGET_HAS_SHIELD = 0, and sensors off.",
+  "seconds": [0, 0.1, 0.5, 2],
+  "displays": [
+    { "at": [0, 88, 5], "width_ft": 8, "height_ft": 4, "px_w": 1024, "px_h": 512, "hologram": 0, "look": 0, "high": 0, "scale_100": 100, "kind": "tactical", "options": "", "eye": [1.5, 0.5, 11] },
+    { "at": [0, 73, 1], "width_ft": 3, "height_ft": 1.5, "px_w": 1024, "px_h": 512, "hologram": 0, "look": 0, "high": 0, "scale_100": 100, "kind": "tactical", "options": "up", "eye": [0, -3.5, 4] },
+    { "at": [0, 88, 5], "width_ft": 8, "height_ft": 4, "px_w": 1024, "px_h": 512, "hologram": 0, "look": 0, "high": 0, "scale_100": 100, "kind": "nav", "options": "", "eye": [1.5, 0.5, 11] },
+    { "at": [0, 73, 1], "width_ft": 3, "height_ft": 1.5, "px_w": 1024, "px_h": 512, "hologram": 0, "look": 0, "high": 0, "scale_100": 100, "kind": "nav", "options": "up", "eye": [0, -3.5, 4] },
+    { "at": [0, 88, 5], "width_ft": 8, "height_ft": 4, "px_w": 1024, "px_h": 512, "hologram": 0, "look": 0, "high": 0, "scale_100": 100, "kind": "ftl", "options": "", "eye": [1.5, 0.5, 11] },
+    { "at": [0, 73, 1], "width_ft": 3, "height_ft": 1.5, "px_w": 1024, "px_h": 512, "hologram": 0, "look": 0, "high": 0, "scale_100": 100, "kind": "ftl", "options": "up", "eye": [0, -3.5, 4] },
+    { "at": [0, 60, 1], "width_ft": 6, "height_ft": 6, "px_w": 1024, "px_h": 1024, "hologram": 1, "look": 0, "high": 0, "scale_100": 100, "kind": "navmap", "options": "", "eye": [2.5, -8, 3.5] },
+    { "at": [0, 73, 1], "width_ft": 3, "height_ft": 3, "px_w": 1024, "px_h": 1024, "hologram": 1, "look": 0, "high": 0, "scale_100": 100, "kind": "navmap", "options": "up", "eye": [0, -3.5, 4] }
+  ],
+  "ships": [
+    {
+      "name": "whole seated",
+      "aboard": true,
+      "source": 1,
+      "state": {
+        "has": 262143,
+        "alert": 0,
+        "on": 15,
+        "fitted": 159,
+        "structure": 1.0,
+        "worst_system": 0.96,
+        "fuel": 0.82,
+        "capacitor": 0.92,
+        "shields": [1, 1, 1, 1, 1, 1],
+        "sensor_range_ft": 1640420,
+        "speed_fps": 2150.5,
+        "name": "Meridian",
+        "design": "Meridian class",
+        "forward": [0.342, 0.906, 0.259],
+        "up": [0.089, -0.250, 0.964],
+        "velocity_fps": [420.0, 2080.0, -145.5],
+        "altitude_ft": 48200.0,
+        "gravity_fps2": 24.5,
+        "in_atmosphere": 1,
+        "ftl_state": 2,
+        "ftl_charge": 1.0,
+        "ftl_power_need": 0.65,
+        "ftl_dest": "Tolland Gate",
+        "target_id": 510,
+        "target_range_ft": 12450.0,
+        "target_shield_avg": 0.68,
+        "target_stance": 4,
+        "bays_total": 4,
+        "bays_ready": 3,
+        "turrets_total": 6,
+        "turrets_ready": 6,
+        "incoming_missiles": 0
+      },
+      "systems": [
+        { "kind": 1, "part": 12, "placed": 1, "left": 1, "at": [0, 70, 3] },
+        { "kind": 3, "part": 0, "placed": 1, "left": 1, "at": [0, -90, 0] },
+        { "kind": 8, "part": 0, "placed": 1, "left": 1, "at": [0, -60, -2] },
+        { "kind": 9, "part": 0, "placed": 1, "left": 1, "at": [0, 80, 1] },
+        { "kind": 15, "part": 60, "placed": 1, "left": 1, "at": [0, -75, 4] }
+      ],
+      "stations": [
+        { "part": 12, "kind": 1, "who": 3, "at": [0, 70, 3] },
+        { "part": 13, "kind": 2, "who": 1, "at": [-4, 76, 2] }
+      ],
+      "contacts": [
+        { "id": 510, "kind": 1, "stance": 4, "flags": 2, "at": [3800, 11900, 1500], "name": "Black Tern", "line": "Tern class" },
+        { "id": 601, "kind": 2, "stance": 2, "flags": 2, "at": [42000, -61000, 9000], "name": "Harbor Nine", "line": "Harbor class" },
+        { "id": 901, "kind": 8, "stance": 0, "flags": 0, "at": [2100000, 31000000, -5400000], "name": "Tolland III", "line": "" },
+        { "id": 903, "kind": 8, "stance": 0, "flags": 0, "at": [2900000, 34000000, -3200000], "name": "Tolland IIIb", "line": "" },
+        { "id": 902, "kind": 9, "stance": 0, "flags": 0, "at": [-350000000000, 210000000000, 12000000000], "name": "Tolland", "line": "" }
+      ]
+    },
+    {
+      "name": "combat unshielded target unseated",
+      "aboard": true,
+      "source": 2,
+      "state": {
+        "has": 131071,
+        "alert": 2,
+        "on": 15,
+        "fitted": 159,
+        "structure": 0.44,
+        "worst_system": 0.22,
+        "fuel": 0.19,
+        "capacitor": 0.34,
+        "shields": [0.12, 0.55, 0.25, 0.80, 0.5, 0.1],
+        "sensor_range_ft": 984252,
+        "speed_fps": 620.0,
+        "name": "Meridian",
+        "design": "Meridian class",
+        "forward": [-0.500, 0.866, 0.0],
+        "up": [0.0, 0.0, 1.0],
+        "velocity_fps": [-310.0, 536.0, 0.0],
+        "altitude_ft": 820000.0,
+        "gravity_fps2": 1.2,
+        "in_atmosphere": 0,
+        "ftl_state": 1,
+        "ftl_charge": 0.42,
+        "ftl_power_need": 0.72,
+        "ftl_dest": "Vespera",
+        "target_id": 511,
+        "target_range_ft": 18400.0,
+        "target_shield_avg": -1.0,
+        "target_stance": 4,
+        "bays_total": 4,
+        "bays_ready": 1,
+        "turrets_total": 6,
+        "turrets_ready": 2,
+        "incoming_missiles": 2
+      },
+      "systems": [
+        { "kind": 1, "part": 12, "placed": 1, "left": 0.9, "at": [0, 70, 3] },
+        { "kind": 3, "part": 0, "placed": 1, "left": 0.22, "at": [0, -90, 0] },
+        { "kind": 15, "part": 60, "placed": 1, "left": 0.45, "at": [0, -75, 4] }
+      ],
+      "stations": [
+        { "part": 12, "kind": 1, "who": 1, "at": [0, 70, 3] }
+      ],
+      "contacts": [
+        { "id": 511, "kind": 1, "stance": 4, "flags": 0, "at": [-15800, -7400, -2200], "name": "Shrike", "line": "Shrike class" },
+        { "id": 811, "kind": 3, "stance": 4, "flags": 0, "at": [900, 2600, 140], "name": "Missile", "line": "" },
+        { "id": 602, "kind": 2, "stance": 4, "flags": 0, "at": [90000, 40000, -1000], "name": "Outpost K", "line": "" },
+        { "id": 902, "kind": 9, "stance": 0, "flags": 0, "at": [-350000000000, 210000000000, 12000000000], "name": "Tolland", "line": "" }
+      ]
+    },
+    {
+      "name": "missing has bits",
+      "aboard": true,
+      "source": 0,
+      "state": {
+        "has": 0,
+        "alert": 2,
+        "on": 0,
+        "fitted": 0,
+        "structure": 0,
+        "worst_system": 0,
+        "fuel": 0,
+        "capacitor": 0,
+        "shields": [0, 0, 0, 0, 0, 0],
+        "sensor_range_ft": 0,
+        "speed_fps": 0,
+        "name": "",
+        "design": "",
+        "forward": [0, 1, 0],
+        "up": [0, 0, 1],
+        "velocity_fps": [0, 0, 0],
+        "altitude_ft": 0,
+        "gravity_fps2": 0,
+        "in_atmosphere": 0,
+        "ftl_state": 0,
+        "ftl_charge": 0,
+        "ftl_power_need": 0,
+        "ftl_dest": "",
+        "target_id": 0,
+        "target_range_ft": 0,
+        "target_shield_avg": -1.0,
+        "target_stance": 0,
+        "bays_total": 0,
+        "bays_ready": 0,
+        "turrets_total": 0,
+        "turrets_ready": 0,
+        "incoming_missiles": 0
+      },
+      "systems": [],
+      "stations": [
+        { "part": 3, "kind": 1, "who": 0, "at": [0, 70, 3] }
+      ],
+      "contacts": []
+    },
+    {
+      "name": "sensors off",
+      "aboard": true,
+      "source": 0,
+      "state": {
+        "has": 1855,
+        "alert": 1,
+        "on": 1,
+        "fitted": 143,
+        "structure": 0.9,
+        "worst_system": 0.85,
+        "fuel": 0.7,
+        "capacitor": 0.6,
+        "shields": [0, 0, 0, 0, 0, 0],
+        "sensor_range_ft": 1640420,
+        "speed_fps": 0,
+        "name": "Tug 4",
+        "design": "Tug class"
+      },
+      "systems": [
+        { "kind": 1, "part": 3, "placed": 1, "left": 1, "at": [0, 70, 3] },
+        { "kind": 9, "part": 0, "placed": 1, "left": 0.85, "at": [0, 80, 1] }
+      ],
+      "stations": [
+        { "part": 3, "kind": 1, "who": 3, "at": [0, 70, 3] }
+      ],
+      "contacts": []
+    },
+    {
+      "name": "seen from outside",
+      "aboard": false,
+      "source": 2,
+      "state": {
+        "has": 262143,
+        "alert": 2,
+        "on": 15,
+        "fitted": 159,
+        "structure": 0.55,
+        "worst_system": 0.1,
+        "fuel": 0.4,
+        "capacitor": 0.7,
+        "shields": [0.3, 1, 0.8, 0.9, 1, 1],
+        "sensor_range_ft": 1640420,
+        "speed_fps": 800,
+        "name": "Meridian",
+        "design": "Meridian class",
+        "forward": [0, 1, 0],
+        "up": [0, 0, 1],
+        "velocity_fps": [0, 800, 0],
+        "altitude_ft": 12000,
+        "gravity_fps2": 32.17,
+        "in_atmosphere": 1,
+        "ftl_state": 3,
+        "ftl_charge": 1.0,
+        "ftl_power_need": 0.5,
+        "ftl_dest": "Secret Dest",
+        "target_id": 520,
+        "target_range_ft": 9800,
+        "target_shield_avg": 0.5,
+        "target_stance": 4,
+        "bays_total": 4,
+        "bays_ready": 4,
+        "turrets_total": 6,
+        "turrets_ready": 6,
+        "incoming_missiles": 3
+      },
+      "systems": [],
+      "stations": [
+        { "part": 12, "kind": 1, "who": 2, "at": [0, 70, 3] }
+      ],
+      "contacts": [
+        { "id": 901, "kind": 8, "stance": 0, "flags": 0, "at": [2100000, 31000000, -5400000], "name": "Tolland III", "line": "" }
+      ]
+    }
+  ]
+}

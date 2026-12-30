@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "index.json",
+  "description": "Curated mod, asset pack, and platform-keyed hook catalog verified with index.sig (ECDSA P-256).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "updated", "hooks", "entries"],
+  "properties": {
+    "version": { "type": "integer", "minimum": 1 },
+    "updated": { "type": "string", "minLength": 1, "maxLength": 40 },
+    "hooks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "win32": { "$ref": "#/$defs/hookReleaseWin32" },
+        "linux": { "$ref": "#/$defs/hookReleaseLinux" }
+      }
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "description", "kind", "version", "api", "sha256", "size", "url", "uses", "preview"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,39}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+          "description": { "type": "string", "minLength": 1, "maxLength": 400 },
+          "kind": { "enum": ["mod", "assets"] },
+          "pack_type": { "enum": ["voice", "klaxon", "models", "displays"] },
+          "category": { "enum": ["displays", "voice", "parts", "immersion", "utility"] },
+          "version": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$" },
+          "api": {
+            "type": "array",
+            "prefixItems": [{ "type": "integer", "minimum": 1, "maximum": 65535 }, { "type": "integer", "minimum": 0, "maximum": 65535 }],
+            "items": false,
+            "minItems": 2
+          },
+          "sha256": { "$ref": "#/$defs/sha256" },
+          "size": { "type": "integer", "minimum": 1, "maximum": 26214400 },
+          "url": { "type": "string", "pattern": "^https://" },
+          "uses": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "enum": ["ship", "shape", "contacts", "events", "panels", "holograms", "mixins", "audio", "effects", "lights", "parts", "packs", "view", "starmap", "combat", "music", "files"] }
+          },
+          "preview": { "type": "boolean" },
+          "icon_url": { "type": "string", "pattern": "^https://" },
+          "supported_builds": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "win32": { "type": "array", "items": { "$ref": "#/$defs/peStamp" } },
+              "linux": { "type": "array", "items": { "$ref": "#/$defs/elfBuildId" } }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "peStamp": { "type": "string", "pattern": "^0x[0-9a-fA-F]{8}$" },
+    "elfBuildId": { "type": "string", "pattern": "^[0-9a-f]{16,64}$" },
+    "hookReleaseWin32": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "sha256", "size", "url", "supported_builds"],
+      "properties": {
+        "version": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "size": { "type": "integer", "minimum": 1, "maximum": 52428800 },
+        "url": { "type": "string", "pattern": "^https://" },
+        "supported_builds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/peStamp" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "hookReleaseLinux": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "sha256", "size", "url", "supported_builds"],
+      "properties": {
+        "version": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "size": { "type": "integer", "minimum": 1, "maximum": 52428800 },
+        "url": { "type": "string", "pattern": "^https://" },
+        "supported_builds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/elfBuildId" },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}

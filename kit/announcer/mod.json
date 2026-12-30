@@ -1,0 +1,85 @@
+{
+  "id": "announcer",
+  "name": "Ship Announcer",
+  "description": "Bridge-wide prioritized computer voice callouts and configurable alert klaxons.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "mod",
+  "displays": [],
+  "uses": ["ship", "events", "contacts", "audio", "packs", "effects"],
+  "native": "announcer.dll",
+  "native_linux": "announcer.so",
+  "preview": "announcer.wasm",
+  "options": [
+    {
+      "id": "voice",
+      "name": "Voice Callouts",
+      "default": "on",
+      "choices": [
+        { "value": "on", "name": "On" },
+        { "value": "off", "name": "Off" }
+      ]
+    },
+    {
+      "id": "voice-volume",
+      "name": "Voice Volume",
+      "default": "80",
+      "choices": [
+        { "value": "0", "name": "0%" },
+        { "value": "25", "name": "25%" },
+        { "value": "50", "name": "50%" },
+        { "value": "80", "name": "80%" },
+        { "value": "100", "name": "100%" }
+      ]
+    },
+    {
+      "id": "voice-pack",
+      "name": "Voice Pack",
+      "type": "pack-ref",
+      "pack_type": "voice",
+      "default": "voice-default"
+    },
+    {
+      "id": "red-klaxon",
+      "name": "Red Alert Klaxon",
+      "default": "loop",
+      "choices": [
+        { "value": "off", "name": "Off" },
+        { "value": "single", "name": "Single" },
+        { "value": "pulse", "name": "Pulse" },
+        { "value": "loop", "name": "Loop" }
+      ]
+    },
+    {
+      "id": "yellow-klaxon",
+      "name": "Yellow Alert Klaxon",
+      "default": "chime",
+      "choices": [
+        { "value": "off", "name": "Off" },
+        { "value": "chime", "name": "Chime" },
+        { "value": "pulse", "name": "Pulse" }
+      ]
+    },
+    {
+      "id": "klaxon-volume",
+      "name": "Klaxon Volume",
+      "default": "70",
+      "choices": [
+        { "value": "0", "name": "0%" },
+        { "value": "25", "name": "25%" },
+        { "value": "50", "name": "50%" },
+        { "value": "70", "name": "70%" },
+        { "value": "100", "name": "100%" }
+      ]
+    },
+    {
+      "id": "klaxon-pack",
+      "name": "Klaxon Pack",
+      "type": "pack-ref",
+      "pack_type": "klaxon",
+      "default": "announcer"
+    }
+  ],
+  "mixins": [],
+  "files": {}
+}

@@ -1,0 +1,16 @@
+{
+  "id": "{{MOD_ID}}",
+  "name": "{{MOD_NAME}}",
+  "description": "Custom ship computer voice pack.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "assets",
+  "pack_type": "voice",
+  "displays": [],
+  "uses": [],
+  "native": null,
+  "preview": null,
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

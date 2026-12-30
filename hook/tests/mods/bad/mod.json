@@ -1,0 +1,14 @@
+{
+  "id": "bad",
+  "name": "Bad",
+  "description": "For the tests of the loader.",
+  "version": "1.0.0",
+  "api": [1, 0],
+  "displays": [{ "kind": "bad", "hologram": false }],
+  "uses": ["panels"],
+  "native": "bad.dll",
+  "preview": "bad.wasm",
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

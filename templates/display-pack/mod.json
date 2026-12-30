@@ -1,0 +1,16 @@
+{
+  "id": "{{MOD_ID}}",
+  "name": "{{MOD_NAME}}",
+  "description": "Declarative data-only display and hologram pack.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "assets",
+  "pack_type": "displays",
+  "displays": [],
+  "uses": [],
+  "native": null,
+  "preview": null,
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

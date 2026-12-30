@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT
+name: Build & Package Mod
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      WASI_SDK_VERSION: '25.0'
+      WASI_SDK: ${{ runner.temp }}/wasi-sdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install MinGW-w64 and GCC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ gcc g++-mingw-w64-x86-64 gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+
+      - name: Install wasi-sdk
+        run: |
+          mkdir -p "$WASI_SDK"
+          curl -sSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz" \
+            | tar -xz --strip-components=1 -C "$WASI_SDK"
+
+      - name: Fetch drydock-mods SDK headers & CLI
+        run: |
+          git clone --depth 1 https://github.com/ShadowVolt/drydock-mods.git "${{ runner.temp }}/drydock-mods"
+
+      - name: Build, validate, and pack mod
+        run: |
+          SDK="${{ runner.temp }}/drydock-mods/tools/osm-sdk.mjs"
+          node "$SDK" build .
+          node "$SDK" validate . --strict
+          node "$SDK" pack . --out dist/mod.zip
+
+      - name: Upload packaged mod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mod-package
+          path: dist/*.zip
+
+      - name: Attach .zip to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip

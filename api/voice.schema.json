@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "voice.json",
+  "description": "Maps canonical ship computer event IDs to arrays of WAV/OGG clip filenames inside a voice asset pack (max 2 MB/clip, 16 MB/pack).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "alert_red": { "$ref": "#/$defs/clips" },
+    "alert_yellow": { "$ref": "#/$defs/clips" },
+    "alert_green": { "$ref": "#/$defs/clips" },
+    "missile_incoming": { "$ref": "#/$defs/clips" },
+    "shields_half": { "$ref": "#/$defs/clips" },
+    "shields_low": { "$ref": "#/$defs/clips" },
+    "shields_down": { "$ref": "#/$defs/clips" },
+    "hull_75": { "$ref": "#/$defs/clips" },
+    "hull_50": { "$ref": "#/$defs/clips" },
+    "hull_25": { "$ref": "#/$defs/clips" },
+    "hull_10": { "$ref": "#/$defs/clips" },
+    "system_damaged": { "$ref": "#/$defs/clips" },
+    "system_lost": { "$ref": "#/$defs/clips" },
+    "power_low": { "$ref": "#/$defs/clips" },
+    "fuel_low": { "$ref": "#/$defs/clips" },
+    "life_support_low": { "$ref": "#/$defs/clips" },
+    "ftl_charging": { "$ref": "#/$defs/clips" },
+    "ftl_ready": { "$ref": "#/$defs/clips" },
+    "ftl_engaged": { "$ref": "#/$defs/clips" }
+  },
+  "$defs": {
+    "clips": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\\.(wav|ogg)$" }
+    }
+  }
+}

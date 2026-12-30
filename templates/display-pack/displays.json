@@ -1,0 +1,68 @@
+{
+  "displays": [
+    {
+      "kind": "ops_panel",
+      "name": "Operations Status",
+      "hologram": false,
+      "background": "08111f",
+      "looks": [
+        {
+          "id": 0,
+          "name": "Standard",
+          "bg": "08111f",
+          "primary": "44ccff",
+          "accent": "66ffaa",
+          "warn": "ffcc33",
+          "crit": "ff4433",
+          "text": "eef7ff",
+          "h": {
+            "bg": "000000",
+            "primary": "66e0ff",
+            "accent": "88ffbb",
+            "warn": "ffee55",
+            "crit": "ff5544",
+            "text": "ffffff"
+          }
+        }
+      ],
+      "widgets": [
+        { "type": "rect", "x": 0.02, "y": 0.02, "w": 0.96, "h": 0.96, "fill": "bg", "border": "primary", "radius": 0.02 },
+        { "type": "label", "x": 0.05, "y": 0.05, "w": 0.72, "h": 0.1, "text": "HULL {hull_pct}%  SHD {shield_pct}%  {alert}", "color": "text", "size": 0.05, "align": "left", "bold": true },
+        { "type": "image", "x": 0.82, "y": 0.05, "w": 0.12, "h": 0.12, "file": "badge.png", "opacity": 0.95, "fit": "contain" },
+        { "type": "alert_banner", "x": 0.05, "y": 0.18, "w": 0.9, "h": 0.08, "text_green": "ALL CLEAR", "text_yellow": "YELLOW ALERT", "text_red": "RED ALERT" },
+        { "type": "bar", "x": 0.05, "y": 0.30, "w": 0.42, "h": 0.06, "metric": "hull", "label": "HULL", "orientation": "horizontal", "color": "primary" },
+        { "type": "bar", "x": 0.05, "y": 0.39, "w": 0.42, "h": 0.06, "metric": "fuel", "label": "FUEL", "orientation": "horizontal", "color": "accent" },
+        { "type": "system_list", "x": 0.05, "y": 0.49, "w": 0.44, "h": 0.44, "max_rows": 8, "compact": false },
+        { "type": "shield_ring", "x": 0.54, "y": 0.32, "w": 0.4, "h": 0.56, "show_labels": true, "color": "accent" }
+      ]
+    },
+    {
+      "kind": "ops_holo",
+      "name": "Operations Hologram",
+      "hologram": true,
+      "background": "050b14",
+      "looks": [
+        {
+          "id": 0,
+          "name": "Cyan",
+          "bg": "050b14",
+          "primary": "33ddff",
+          "accent": "66ffdd",
+          "warn": "ffbb22",
+          "crit": "ff3344",
+          "text": "e8fbff"
+        }
+      ],
+      "widgets": [
+        { "type": "label", "x": 0.1, "y": 0.1, "w": 0.8, "h": 0.12, "text": "FTL {ftl}  PWR {power}", "color": "primary", "size": 0.06, "align": "center", "bold": true },
+        { "type": "shield_ring", "x": 0.2, "y": 0.28, "w": 0.6, "h": 0.6, "show_labels": true, "color": "accent" }
+      ],
+      "projection": {
+        "height_ft": 3.5,
+        "spin_dps": 12,
+        "opacity": 0.85,
+        "tilt_deg": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,579 @@
+// SPDX-License-Identifier: MIT AND LicenseRef-Shores-of-Hazeron
+// Portions ported from Shores of Hazeron, (c) Hazeron Freehold LLC, Shores of Hazeron License (see NOTICE):
+// function names and instruction bytes read from the shipped clients.
+#include "binding.h"
+#include "os/elf_symbols.h"
+#include "os/os.h"
+#include "patterns.h"
+
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QFile>
+#include <QVector>
+#include <cstring>
+
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__linux__)
+#include <elf.h>
+#include <link.h>
+#endif
+
+namespace game {
+const char* const kScTable = "_ZTV4DaSc";
+const char* const kRenderLast =
+    "_ZN4DaSc10RenderLastERK11AuMatrix4x4R16AuAtomRenderInfoR17AuModelMatrixHashPK8DaPersonR10DaAtomListSB_SB_SB_SB_SB_";
+const char* const kLockDesign = "_ZNK4DaSc10LockDesignEv";
+const char* const kUnlockDesign = "_ZNK4DaSc12UnlockDesignEv";
+const char* const kDesignId = "_ZNK4DaSc8DesignIdEv";
+const char* const kDesignParts = "_ZNK10AuScDesign5PartsEv";
+const char* const kPartPack = "_ZNK8AuScPart4PackEv";
+const char* const kPartWrite = "_ZNK8AuScPartrsER11QDataStream";
+const char* const kHighestPartId = "_ZNK9AuScParts13HighestPartIdEv";
+const char* const kMatrix = "_ZNK17AuModelMatrixHash6MatrixERK4AuId";
+const char* const kIdentity = "_ZN11AuMatrix4x414IdentityMatrixEv";
+const char* const kCloakLook = "_ZNK8DaVessel12CloakLookNowERfS0_";
+
+// API 1.1 engine hook targets.
+const char* const kInitializeGL = "_ZN11AuGLEffects12InitializeGLEj";
+const char* const kGetRenderLightsRecursive =
+    "_ZNK4DaSc24GetRenderLightsRecursiveERK8DaPersonRK11AuMatrix4x4R5QListI7AuGLSunERS6_I9AuGLLightE";
+const char* const kInteriorAmbientLight = "_ZNK4DaSc20InteriorAmbientLightERK7QStringRfS3_S3_Rb";
+const char* const kRenderAudioSources = "_ZN4DaSc18RenderAudioSourcesEPK8DaPersonRK11AuMatrix4x4P7AuSoundf";
+const char* const kCreateDeviceObjects = "_ZN4DaSc19CreateDeviceObjectsER16AuAtomRenderInfo";
+const char* const kDeleteDeviceObjects = "_ZN4DaSc19DeleteDeviceObjectsER16AuAtomRenderInfo";
+const char* const kRenderScShader = "_ZN4DaSc14RenderScShaderEP12AuGLSLScBaseR16AuAtomRenderInfoRK11AuMatrix4x4PK8DaPerson";
+const char* const kAppendGlLight = "_ZN5QListI9AuGLLightE6appendERKS0_";
+} // namespace game
+
+const char* const kNeeded[] = {
+    game::kScTable,     game::kRenderLast, game::kLockDesign, game::kUnlockDesign,  game::kDesignId, game::kDesignParts,
+    game::kPartPack,    game::kPartWrite,  game::kHighestPartId, game::kMatrix,     game::kIdentity, game::kCloakLook,
+};
+const int kNeededCount = int(sizeof kNeeded / sizeof kNeeded[0]);
+
+namespace {
+
+#ifdef _WIN32
+struct Pattern
+{
+    QByteArray bytes, mask;
+    explicit Pattern(const char* text)
+    {
+        for (const QByteArray& b : QByteArray(text).simplified().split(' ')) {
+            const bool any = b == "??";
+            bytes.append(any ? '\0' : char(b.toUInt(nullptr, 16)));
+            mask.append(any ? '?' : 'x');
+        }
+    }
+};
+
+QVector<int> find(const QByteArray& code, const char* pattern)
+{
+    const Pattern p(pattern);
+    return findMasked(code, p.bytes, p.mask);
+}
+
+qint32 int32At(const QByteArray& code, int at)
+{
+    qint32 v = 0;
+    std::memcpy(&v, code.constData() + at, 4);
+    return v;
+}
+#elif defined(__linux__)
+struct RangeQuery
+{
+    uintptr_t addr = 0;
+    size_t size = 0;
+    bool requireExec = false;
+    bool found = false;
+};
+
+int rangeCheckCallback(struct dl_phdr_info* info, size_t /*size*/, void* data)
+{
+    if (info->dlpi_name && info->dlpi_name[0] != '\0')
+        return 0;
+    auto* q = static_cast<RangeQuery*>(data);
+    for (Elf64_Half i = 0; i < info->dlpi_phnum; ++i) {
+        const Elf64_Phdr& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD)
+            continue;
+        if ((ph.p_flags & PF_R) == 0)
+            continue;
+        if (q->requireExec && (ph.p_flags & PF_X) == 0)
+            continue;
+        const uintptr_t segStart = static_cast<uintptr_t>(info->dlpi_addr + ph.p_vaddr);
+        const size_t segSize = static_cast<size_t>(ph.p_memsz);
+        if (q->addr < segStart)
+            continue;
+        const size_t off = q->addr - segStart;
+        if (q->size == 0) {
+            if (off < segSize) {
+                q->found = true;
+                return 1;
+            }
+        } else if (off <= segSize && q->size <= segSize - off) {
+            q->found = true;
+            return 1;
+        }
+    }
+    return 1;
+}
+
+bool isAddrInMainImage(uintptr_t addr, size_t size, bool requireExec)
+{
+    if (addr == 0)
+        return false;
+    RangeQuery q;
+    q.addr = addr;
+    q.size = size;
+    q.requireExec = requireExec;
+    dl_iterate_phdr(rangeCheckCallback, &q);
+    return q.found;
+}
+
+bool isSaneOffset(int offset)
+{
+    return offset > 0 && offset < 0x10000;
+}
+#endif
+
+} // namespace
+
+bool Binding::bindRunning(QString* why)
+{
+#ifdef _WIN32
+    wchar_t path[2 * MAX_PATH] = {};
+    const DWORD size = DWORD(sizeof path / sizeof path[0]);
+    const DWORD len = GetModuleFileNameW(nullptr, path, size);
+    QFile exe(QString::fromWCharArray(path, int(len)));
+    if (len == 0 || len >= size || !exe.open(QIODevice::ReadOnly)) {
+        *why = QStringLiteral("the running client's file can't be read");
+        return false;
+    }
+    return bindImage(exe.readAll(), reinterpret_cast<quintptr>(GetModuleHandleW(nullptr)), why);
+#else
+    m_build = nullptr;
+    m_base = 0;
+    m_at = {};
+    m_unknown.clear();
+    m_elfCache.clear();
+    m_isElf = false;
+
+    const QString exePath = QStringLiteral("/proc/self/exe");
+    QString md5, buildId;
+    if (!os::readBuildId(exePath, &md5, &buildId)) {
+        if (why)
+            *why = QStringLiteral("the running client's ELF build id can't be read");
+        return false;
+    }
+    const Build* known = findBuildById(md5, buildId);
+    if (!known) {
+        if (why)
+            *why = QStringLiteral("this Linux client build isn't known (build-id %1, md5 %2)").arg(buildId, md5);
+        return false;
+    }
+    m_base = static_cast<quintptr>(elf::mainExeBase());
+    m_build = known;
+    m_isElf = true;
+    for (int i = 0; i < kNeededCount; ++i) {
+        if (!fn(kNeeded[i])) {
+            if (why)
+                *why = QStringLiteral("the client has no %1").arg(QLatin1String(kNeeded[i]));
+            m_build = nullptr;
+            m_base = 0;
+            m_elfCache.clear();
+            m_isElf = false;
+            return false;
+        }
+    }
+    if (!check(why)) {
+        m_build = nullptr;
+        m_base = 0;
+        m_elfCache.clear();
+        m_isElf = false;
+        return false;
+    }
+    checkRest();
+    return true;
+#endif
+}
+
+bool Binding::bindImage(const QByteArray& exe, quintptr base, QString* why)
+{
+    m_build = nullptr;
+    m_base = 0;
+    m_at = {};
+    m_unknown.clear();
+    m_elfCache.clear();
+    m_isElf = false;
+#ifdef _WIN32
+    const QString md5 = QString::fromLatin1(QCryptographicHash::hash(exe, QCryptographicHash::Md5).toHex());
+    QString error;
+    if (!m_syms.load(exe, &error)) {
+        *why = QStringLiteral("the client's symbols can't be read: %1").arg(error);
+        return false;
+    }
+    const Build* known = findBuild(md5, m_syms.timestamp());
+    if (!known) {
+        *why = QStringLiteral("this client build isn't known (built %1, md5 %2)")
+                   .arg(QDateTime::fromSecsSinceEpoch(m_syms.timestamp(), Qt::UTC).toString(QStringLiteral("yyyy-MM-dd")), md5);
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + quintptr(dos->e_lfanew));
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->FileHeader.TimeDateStamp != m_syms.timestamp() || nt->OptionalHeader.SizeOfImage != m_syms.sizeOfImage()) {
+        *why = QStringLiteral("the client in memory isn't the one in its file");
+        return false;
+    }
+    for (int i = 0; i < kNeededCount; ++i)
+        if (!m_syms.rva(kNeeded[i])) {
+            *why = QStringLiteral("the client has no %1").arg(QLatin1String(kNeeded[i]));
+            return false;
+        }
+    m_base = base;
+    m_build = known;
+    if (!check(why)) {
+        m_base = 0;
+        m_build = nullptr;
+        return false;
+    }
+    checkRest();
+    return true;
+#else
+    Q_UNUSED(exe);
+    Q_UNUSED(base);
+    if (why)
+        *why = QStringLiteral("PE image binding is only supported on Windows");
+    return false;
+#endif
+}
+
+Binding::ElfEntry Binding::lookupElf(const char* mangled) const
+{
+    if (!m_build || !m_isElf || !mangled)
+        return {};
+    const QByteArray key(mangled);
+    const auto it = m_elfCache.constFind(key);
+    if (it != m_elfCache.constEnd())
+        return it.value();
+    elf::SymbolInfo info;
+    ElfEntry entry;
+    if (elf::findSymbolInfo(QStringLiteral("/proc/self/exe"), mangled, &info)) {
+        entry.addr = static_cast<quintptr>(info.addr);
+        entry.size = static_cast<quint64>(info.size);
+    }
+    m_elfCache.insert(key, entry);
+    return entry;
+}
+
+quintptr Binding::fn(const char* mangled) const
+{
+    if (!m_build || !mangled)
+        return 0;
+    if (m_isElf)
+        return lookupElf(mangled).addr;
+    const quint32 rva = m_syms.rva(mangled);
+    return rva ? m_base + rva : 0;
+}
+
+quintptr Binding::table(const char* vtable) const
+{
+    const quintptr at = fn(vtable);
+    return at ? at + 2 * sizeof(void*) : 0; // after offset-to-top and typeinfo
+}
+
+int Binding::slotOf(const char* vtable, const char* function) const
+{
+    if (!m_build || !vtable || !function)
+        return -1;
+    if (m_isElf) {
+        const ElfEntry vt = lookupElf(vtable);
+        const quintptr first = vt.addr ? vt.addr + 2 * sizeof(void*) : 0;
+        const quintptr wanted = lookupElf(function).addr;
+        if (!first || !wanted)
+            return -1;
+        const quintptr end = (vt.size > 2 * sizeof(void*)) ? vt.addr + quintptr(vt.size) : 0;
+        int slot = -1;
+        for (int i = 0; i < 256; ++i) {
+            const quintptr slotAddr = first + quintptr(i) * sizeof(void*);
+            if (end != 0 && slotAddr + sizeof(void*) > end)
+                break;
+#if defined(__linux__)
+            if (!isAddrInMainImage(static_cast<uintptr_t>(slotAddr), sizeof(void*), false))
+                break;
+#endif
+            if (*reinterpret_cast<const quintptr*>(slotAddr) == wanted) {
+                if (slot >= 0)
+                    return -1;
+                slot = i;
+            }
+        }
+        return slot;
+    }
+    const quintptr first = table(vtable), wanted = fn(function);
+    if (!first || !wanted)
+        return -1;
+    const quintptr end = m_base + m_syms.functionEnd(m_syms.rva(vtable));
+    int slot = -1;
+    for (int i = 0; first + quintptr(i + 1) * sizeof(void*) <= end; ++i)
+        if (reinterpret_cast<const quintptr*>(first)[i] == wanted) {
+            if (slot >= 0)
+                return -1;
+            slot = i;
+        }
+    return slot;
+}
+
+QByteArray Binding::code(const char* mangled) const
+{
+    if (!m_build || !mangled)
+        return QByteArray();
+    if (m_isElf) {
+#if defined(__linux__)
+        const ElfEntry sym = lookupElf(mangled);
+        if (!sym.addr || !sym.size || sym.size > 0x10000)
+            return QByteArray();
+        if (!isAddrInMainImage(static_cast<uintptr_t>(sym.addr), static_cast<size_t>(sym.size), false))
+            return QByteArray();
+        return QByteArray::fromRawData(reinterpret_cast<const char*>(sym.addr), int(sym.size));
+#else
+        return QByteArray();
+#endif
+    }
+    const quint32 rva = m_syms.rva(mangled);
+    const quint32 end = m_syms.functionEnd(rva);
+    if (!rva || end <= rva || end - rva > 0x10000)
+        return QByteArray();
+    return QByteArray::fromRawData(reinterpret_cast<const char*>(m_base + rva), int(end - rva));
+}
+
+bool Binding::check(QString* why) const
+{
+#ifdef _WIN32
+    const auto fail = [why](const char* what) {
+        *why = QStringLiteral("the client's code isn't as expected: %1").arg(QLatin1String(what));
+        return false;
+    };
+    const Offsets& at = m_build->at;
+
+    if (slotOf(game::kScTable, game::kRenderLast) < 0)
+        return fail("DaSc::RenderLast has no entry of its own in its class's table");
+
+    const QByteArray last = code(game::kRenderLast);
+    const quint32 lastRva = m_syms.rva(game::kRenderLast), cloakRva = m_syms.rva(game::kCloakLook);
+    const QVector<int> aboard = find(last.left(0x80), "44 0f b6 a9 ?? ?? ?? ??");
+    const QVector<int> cloak = find(last.left(0x100), "45 84 ed 75 ?? 48 8d 94 24 ?? ?? ?? ?? 4c 8d 84 24 ?? ?? ?? ?? e8 ?? ?? ?? ??");
+    if (aboard.size() != 1 || cloak.size() != 1 || int32At(last, aboard[0] + 4) != at.scIsAboard ||
+        countCallsTo(last, lastRva, cloakRva) != 1 ||
+        lastRva + quint32(cloak[0] + 26 + int32At(last, cloak[0] + 22)) != cloakRva)
+        return fail("DaSc::m_IsAboard");
+
+    const QVector<int> id = find(last, "45 8b 54 24 ?? 44 8b 41 24 31 d2 45 31 d0 44 89 c0 41 f7 f1");
+    if (id.size() != 1 || quint8(last.at(id[0] + 4)) != at.atomId)
+        return fail("DaAtom::m_Id");
+
+    const QByteArray write = code(game::kPartWrite);
+    const quint32 writeRva = m_syms.rva(game::kPartWrite);
+    const QVector<int> group = find(write, "48 8b 35 ?? ?? ?? ?? 48 8d 53 10 4c 89 e1 ff d6 48 8d 53 ?? 4c 89 e1 48 89 f0 "
+                                           "48 83 c4 20 5b 5e 41 5c 48 ff e0");
+    if (group.size() != 1 || quint8(write.at(group[0] + 19)) != at.partGroup ||
+        writeRva + quint32(group[0] + 7 + int32At(write, group[0] + 3)) != m_syms.rva("__imp__ZlsR11QDataStreamRK7QString"))
+        return fail("AuScPart::m_Group");
+
+    const QByteArray walk = code(game::kHighestPartId);
+    if (find(walk, "48 8b 11 48 8b 42 08 48 89 cb 8b 4a 20 85 c9").size() != 1 ||
+        find(walk, "0f b7 41 0c 66 41 39 c4 44 0f 42 e0 ff d6 48 89 c1 48 3b 03").size() != 1)
+        return fail("the list of a design's parts");
+    return true;
+#elif defined(__linux__)
+    const auto fail = [why](const QString& what) {
+        if (why)
+            *why = QStringLiteral("the client's code isn't as expected: %1").arg(what);
+        return false;
+    };
+    if (!m_build)
+        return fail(QStringLiteral("no build bound"));
+    const Offsets& at = m_build->at;
+    if (!isSaneOffset(at.atomId) || !isSaneOffset(at.scIsAboard) || !isSaneOffset(at.partGroup))
+        return fail(QStringLiteral("core object offsets are invalid"));
+
+    for (int i = 0; i < kNeededCount; ++i) {
+        const ElfEntry sym = lookupElf(kNeeded[i]);
+        if (!sym.addr)
+            return fail(QStringLiteral("missing symbol %1").arg(QLatin1String(kNeeded[i])));
+        const bool isVtable = std::strcmp(kNeeded[i], game::kScTable) == 0;
+        if (isVtable) {
+            if (!isAddrInMainImage(static_cast<uintptr_t>(sym.addr), 3 * sizeof(void*), false))
+                return fail(QStringLiteral("vtable %1 is outside the readable image").arg(QLatin1String(kNeeded[i])));
+        } else {
+            const size_t span = sym.size ? static_cast<size_t>(sym.size) : 1;
+            if (!isAddrInMainImage(static_cast<uintptr_t>(sym.addr), span, true))
+                return fail(QStringLiteral("function %1 is outside the executable image").arg(QLatin1String(kNeeded[i])));
+        }
+    }
+
+    if (slotOf(game::kScTable, game::kRenderLast) < 0)
+        return fail(QStringLiteral("DaSc::RenderLast has no unique entry in its class's vtable"));
+    return true;
+#else
+    Q_UNUSED(why);
+    return true;
+#endif
+}
+
+void Binding::checkRest()
+{
+#ifdef _WIN32
+    m_at = m_build->at;
+    const auto keep = [this](bool right, const char* name, std::initializer_list<int*> places) {
+        if (right)
+            return;
+        m_unknown << QLatin1String(name);
+        for (int* place : places)
+            *place = 0;
+    };
+    const auto calls = [this](const char* function, const QByteArray& code, int at, const char* callee) {
+        return m_syms.rva(function) + quint32(at + 5 + int32At(code, at + 1)) == m_syms.rva(callee);
+    };
+
+    const char* const bubble = "_ZN8DaVessel18RenderShieldBubbleERK11AuMatrix4x4S2_R16AuAtomRenderInfoPK8DaPerson";
+    const QByteArray shield = code(bubble);
+    const QVector<int> sides = find(shield, "f2 ?? 0f 10 ?? ?? ?? 00 00 ff d3");
+    bool six = sides.size() == 6;
+    for (int i = 0; six && i < 6; ++i)
+        six = int32At(shield, sides[i] + 5) == m_at.vesselShields + 8 * i;
+    keep(six, "DaVessel::m_ShieldCap", {&m_at.vesselShields});
+
+    const QByteArray cloak = code("_ZN8DaVessel14CloakDisengageEv");
+    keep(find(cloak.left(9), "80 b9 ?? ?? ?? ?? 00 75 ??") == QVector<int>{0} && int32At(cloak, 2) == m_at.vesselCloaked, "DaVessel::m_Cloaked", {&m_at.vesselCloaked});
+
+    const QByteArray moor = code("_ZN8DaVessel4MoorEv").left(0x60);
+    const QVector<int> moored = find(moor, "80 b9 ?? ?? ?? ?? 00 48 89 cb 75");
+    keep(moored.size() == 1 && int32At(moor, moored[0] + 2) == m_at.vesselMoored, "DaVessel::m_Moored", {&m_at.vesselMoored});
+
+    const char* const consoleType = "_ZNK10DaCreature11ConsoleTypeEv";
+    const QByteArray console = code(consoleType);
+    const QVector<int> asks = find(console, "48 83 b9 ?? ?? ?? ?? 00 48 89 cb 74 ?? 4c 8d a9 ?? ?? ?? ?? 41 bc ?? ?? ?? ?? 4c 89 e9 ff 15 ?? ?? ?? ?? 48 8b 8b ?? ?? ?? ?? 48 85 c9");
+    keep(asks.size() == 1 && int32At(console, asks[0] + 3) == m_at.console && int32At(console, asks[0] + 38) == m_at.console && int32At(console, asks[0] + 16) == m_at.consoleLock &&
+             m_syms.rva(consoleType) + quint32(asks[0] + 35 + int32At(console, asks[0] + 31)) == m_syms.rva("__imp__ZN14QReadWriteLock11lockForReadEv"),
+        "DaCreature::m_Console", {&m_at.console, &m_at.consoleLock});
+
+    const char* const stationCopy = "_ZN15DpStationSensorC1ERKS_";
+    const QByteArray station = code(stationCopy);
+    const QVector<int> takes = find(station, "4c 8d 6b ?? 4d 8d 7c 24 ??"), copies = find(station, "48 8d 53 ?? 4c 89 f9 e8 ?? ?? ?? ??");
+    keep(takes.size() == 1 && copies.size() == 1 && quint8(station.at(takes[0] + 3)) == m_at.stationLock && quint8(station.at(takes[0] + 8)) == m_at.stationBlips &&
+             quint8(station.at(copies[0] + 3)) == m_at.stationBlips && calls(stationCopy, station, copies[0] + 7, "_ZN16AuSensorBlipListaSERKS_"),
+        "DpStationSensor::m_SensorBlips", {&m_at.stationLock, &m_at.stationBlips});
+
+    const QByteArray blip = code("_ZN12AuSensorBlipC1ERK4AuIdRK7AuPoint"), list = code("_ZN16AuSensorBlipListC1ERKS_");
+    const QVector<int> puts = find(blip, "8b 02 0f 11 49 ?? 89 41 ?? f2 0f 11 41 ??");
+    keep(puts.size() == 1 && quint8(blip.at(puts[0] + 5)) == m_at.blipPlace && quint8(blip.at(puts[0] + 8)) == m_at.blipAtom && quint8(blip.at(puts[0] + 13)) == m_at.blipPlace + 16 &&
+             find(list, "4c 8d 61 08 48 8d 6a 08 48 89 01 48 89 cf 4c 89 61 08 48 8b 5a 08 4c 89 61 10 48 c7 41 18 00 00 00 00").size() == 1 &&
+             find(list, "48 8b 4b 10 48 8b 01 ff 50 20").size() == 1,
+        "AuSensorBlip", {&m_at.blipAtom, &m_at.blipPlace});
+
+    // API 1.1 optional live engine hook offsets.
+    const QByteArray partWrite = code(game::kPartWrite).left(0x40);
+    const QVector<int> pBits = find(partWrite, "0f b6 51 ??");
+    keep(pBits.size() == 1 && quint8(partWrite.at(pBits[0] + 3)) == m_at.partBits, "AuScPart::m_Bits", {&m_at.partBits});
+
+    const QByteArray audioCode = code(game::kRenderAudioSources);
+    const QVector<int> aSiren = find(audioCode, "41 8b 8f ?? ?? ?? ?? ba 10 10 00 00 0f 28 fe");
+    keep(aSiren.size() == 1 && int32At(audioCode, aSiren[0] + 3) == m_at.scAudioSiren, "DaSc::m_AudioShip[AS_Siren]", {&m_at.scAudioSiren});
+
+    const QVector<int> sirenFlag = find(audioCode, "41 8b 87 ?? ?? ?? ?? 83 f8 03");
+    keep(sirenFlag.size() == 1 && int32At(audioCode, sirenFlag[0] + 3) == m_at.scSiren, "DaSc::m_Siren", {&m_at.scSiren});
+
+    const QByteArray delDev = code(game::kDeleteDeviceObjects).left(0x60);
+    const QVector<int> vaos = find(delDev, "c6 83 ?? ?? ?? ?? 00");
+    keep(vaos.size() == 1 && int32At(delDev, vaos[0] + 2) == m_at.scVaosCreated, "DaSc::m_VAOsCreated", {&m_at.scVaosCreated});
+
+    const QByteArray renderSc = code(game::kRenderScShader);
+    const QVector<int> surfTex = find(renderSc, "49 8d 95 ?? ?? ?? ?? 4c 89 f9 ff 90 a0 00 00 00");
+    keep(surfTex.size() == 1 && int32At(renderSc, surfTex[0] + 3) == m_at.scSurfaceTex, "DaSc::m_SurfaceTex", {&m_at.scSurfaceTex});
+
+    const QVector<int> ambRgb = find(renderSc, "f3 41 0f 10 9d ?? ?? ?? ?? f3 41 0f 10 95 ?? ?? ?? ?? f3 41 0f 10 8d ?? ?? ?? ??");
+    keep(ambRgb.size() == 1 && int32At(renderSc, ambRgb[0] + 23) == m_at.scAmbientRgb &&
+             int32At(renderSc, ambRgb[0] + 14) == m_at.scAmbientRgb + 4 && int32At(renderSc, ambRgb[0] + 5) == m_at.scAmbientRgb + 8,
+        "DaSc::m_AmbientR", {&m_at.scAmbientRgb});
+
+    // API 1.1 DaAtom effect & attitude offsets.
+    const QByteArray hasVis = code("_ZN6DaAtom15HasVisualEffectEi").left(0x40);
+    const QVector<int> effPtr = find(hasVis, "48 83 79 ?? 00");
+    const QVector<int> effLock = find(hasVis, "4c 8d 69 ??");
+    keep(effPtr.size() == 1 && effLock.size() == 1 &&
+             quint8(hasVis.at(effPtr[0] + 3)) == m_at.atomEffects &&
+             quint8(hasVis.at(effLock[0] + 3)) == m_at.atomEffectsLock,
+        "DaAtom::m_Effects", {&m_at.atomEffects, &m_at.atomEffectsLock});
+
+    const QByteArray spd = code("_ZNK6DaAtom5SpeedEv").left(0x48);
+    const QVector<int> posLock = find(spd, "4c 8d a1 ?? ?? ?? ??");
+    const QVector<int> vecRead = find(spd, "f2 0f 10 83 ?? ?? ?? ?? f2 0f 10 93 ?? ?? ?? ?? f2 0f 10 8b ?? ?? ?? ??");
+    keep(posLock.size() == 1 && vecRead.size() == 1 &&
+             int32At(spd, posLock[0] + 3) == m_at.atomPosLock &&
+             int32At(spd, vecRead[0] + 4) == m_at.atomVector &&
+             int32At(spd, vecRead[0] + 12) == m_at.atomVector + 8 &&
+             int32At(spd, vecRead[0] + 20) == m_at.atomVector + 16,
+        "DaAtom::m_Vector", {&m_at.atomPosLock, &m_at.atomVector});
+
+    const QByteArray rot = code("_ZNK6DaAtom8RotationEv").left(0x70);
+    const QVector<int> rotCol = find(rot, "f2 0f 10 8b ?? ?? ?? ?? f2 0f 10 83 ?? ?? ?? ?? f2 0f 10 b3 ?? ?? ?? ??");
+    keep(rotCol.size() == 1 && int32At(rot, rotCol[0] + 4) == m_at.atomPosMatrix + 3 * 8 &&
+             int32At(rot, rotCol[0] + 12) == m_at.atomPosMatrix + 7 * 8 &&
+             int32At(rot, rotCol[0] + 20) == m_at.atomPosMatrix + 15 * 8,
+        "DaAtom::m_Pos.m_Transform", {&m_at.atomPosMatrix});
+
+    // API 1.2 live damage & per-room air offsets.
+    const QByteArray dmgCode = code("_ZNK8DaVessel20HitsDamageStructuralEv").left(0x40);
+    const QVector<int> dmgLock = find(dmgCode, "4c 8d a9 ?? ?? ?? ??");
+    const QVector<int> dmgObj = find(dmgCode, "48 8d 8b ?? ?? ?? ??");
+    keep(dmgLock.size() == 1 && dmgObj.size() == 1 &&
+             int32At(dmgCode, dmgLock[0] + 3) == m_at.vesselDamageLock &&
+             int32At(dmgCode, dmgObj[0] + 3) == m_at.vesselDamage,
+        "DaVessel::m_Damage", {&m_at.vesselDamageLock, &m_at.vesselDamage});
+
+    const QByteArray airCode = code("_ZNK4DaSc11AirPressureERK7QString").left(0x40);
+    const QVector<int> airLock = find(airCode, "4c 8d b1 ?? ?? ?? ??");
+    const QVector<int> airHash = find(airCode, "48 8b 9e ?? ?? ?? ??");
+    keep(airLock.size() == 1 && airHash.size() == 1 &&
+             int32At(airCode, airLock[0] + 3) == m_at.scAirLock &&
+             int32At(airCode, airHash[0] + 3) == m_at.scAirPressures,
+        "DaSc::m_AirPressures", {&m_at.scAirLock, &m_at.scAirPressures});
+#elif defined(__linux__)
+    if (!m_build)
+        return;
+    m_at = m_build->at;
+    const auto keep = [this](bool right, const char* name, std::initializer_list<int*> places) {
+        if (right)
+            return;
+        m_unknown << QLatin1String(name);
+        for (int* place : places)
+            *place = 0;
+    };
+
+    keep(isSaneOffset(m_at.vesselShields), "DaVessel::m_ShieldCap", {&m_at.vesselShields});
+    keep(isSaneOffset(m_at.vesselCloaked), "DaVessel::m_Cloaked", {&m_at.vesselCloaked});
+    keep(isSaneOffset(m_at.vesselMoored), "DaVessel::m_Moored", {&m_at.vesselMoored});
+    keep(isSaneOffset(m_at.console) && isSaneOffset(m_at.consoleLock), "DaCreature::m_Console", {&m_at.console, &m_at.consoleLock});
+    keep(isSaneOffset(m_at.stationLock) && isSaneOffset(m_at.stationBlips), "DpStationSensor::m_SensorBlips",
+         {&m_at.stationLock, &m_at.stationBlips});
+    keep(isSaneOffset(m_at.blipAtom) && isSaneOffset(m_at.blipPlace), "AuSensorBlip", {&m_at.blipAtom, &m_at.blipPlace});
+    keep(isSaneOffset(m_at.partBits), "AuScPart::m_Bits", {&m_at.partBits});
+    keep(isSaneOffset(m_at.scAudioSiren), "DaSc::m_AudioShip[AS_Siren]", {&m_at.scAudioSiren});
+    keep(isSaneOffset(m_at.scSiren), "DaSc::m_Siren", {&m_at.scSiren});
+    keep(isSaneOffset(m_at.scVaosCreated), "DaSc::m_VAOsCreated", {&m_at.scVaosCreated});
+    keep(isSaneOffset(m_at.scSurfaceTex), "DaSc::m_SurfaceTex", {&m_at.scSurfaceTex});
+    keep(isSaneOffset(m_at.scAmbientRgb), "DaSc::m_AmbientR", {&m_at.scAmbientRgb});
+    keep(isSaneOffset(m_at.atomEffects) && isSaneOffset(m_at.atomEffectsLock), "DaAtom::m_Effects",
+         {&m_at.atomEffects, &m_at.atomEffectsLock});
+    keep(isSaneOffset(m_at.atomPosLock) && isSaneOffset(m_at.atomVector), "DaAtom::m_Vector",
+         {&m_at.atomPosLock, &m_at.atomVector});
+    keep(isSaneOffset(m_at.atomPosMatrix), "DaAtom::m_Pos.m_Transform", {&m_at.atomPosMatrix});
+    keep(isSaneOffset(m_at.vesselDamageLock) && isSaneOffset(m_at.vesselDamage), "DaVessel::m_Damage",
+         {&m_at.vesselDamageLock, &m_at.vesselDamage});
+    keep(isSaneOffset(m_at.scAirLock) && isSaneOffset(m_at.scAirPressures), "DaSc::m_AirPressures",
+         {&m_at.scAirLock, &m_at.scAirPressures});
+#endif
+}

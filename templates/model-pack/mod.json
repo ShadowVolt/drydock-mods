@@ -1,0 +1,16 @@
+{
+  "id": "{{MOD_ID}}",
+  "name": "{{MOD_NAME}}",
+  "description": "Custom rigged 3D model pack using OSMM v1 meshes.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "assets",
+  "pack_type": "models",
+  "displays": [],
+  "uses": [],
+  "native": null,
+  "preview": null,
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

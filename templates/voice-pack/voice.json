@@ -1,0 +1,5 @@
+{
+  "alert_red": ["sample_alert.wav"],
+  "alert_yellow": ["sample_alert.wav"],
+  "alert_green": ["sample_alert.wav"]
+}

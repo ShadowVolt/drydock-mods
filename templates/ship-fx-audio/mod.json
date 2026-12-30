@@ -1,0 +1,16 @@
+{
+  "id": "{{MOD_ID}}",
+  "name": "{{MOD_NAME}}",
+  "description": "Emits ship-level particles and reacts to ship events with audio hooks.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "mod",
+  "displays": [],
+  "uses": ["ship", "events", "effects", "audio", "packs"],
+  "native": "{{MOD_FILE}}.dll",
+  "native_linux": "{{MOD_FILE}}.so",
+  "preview": "{{MOD_FILE}}.wasm",
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

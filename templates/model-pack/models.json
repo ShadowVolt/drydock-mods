@@ -1,0 +1,39 @@
+{
+  "rigs": [
+    {
+      "id": "beacon_rig",
+      "name": "Spinning Beacon",
+      "nodes": [
+        {
+          "name": "base",
+          "mesh": "part.osmm",
+          "texture": "tex.png",
+          "emissive": 0.2,
+          "double_sided": false,
+          "offset": [0, 0, 0],
+          "pivot": "c"
+        },
+        {
+          "name": "rotor",
+          "parent": "base",
+          "mesh": "part.osmm",
+          "texture": "tex.png",
+          "emissive": 0.8,
+          "offset": [0, 0, 0.8],
+          "pivot": "c",
+          "motion": {
+            "kind": "spin",
+            "axis": "z",
+            "speed": 45,
+            "trigger": "pwr"
+          },
+          "light": {
+            "color": "44ccff",
+            "range_ft": 16,
+            "behavior": "pulse"
+          }
+        }
+      ]
+    }
+  ]
+}

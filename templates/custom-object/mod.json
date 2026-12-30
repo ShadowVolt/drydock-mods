@@ -1,0 +1,38 @@
+{
+  "id": "{{MOD_ID}}",
+  "name": "{{MOD_NAME}}",
+  "description": "Custom placeable steam vent object using the reserved #osm1-x-{{MOD_ID}}- tag namespace.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "mod",
+  "displays": [],
+  "objects": [
+    {
+      "id": "steam-vent",
+      "name": "Steam Vent",
+      "description": "Emits periodic steam jets in engineering rooms.",
+      "category": "effects",
+      "icon": "flame",
+      "placement": "surface",
+      "default_size_ft": [1.0, 1.0, 0.25],
+      "fallback": "box",
+      "gizmo": { "kind": "cone", "color": "aaccee", "range_param": "reach", "angle_deg": 25 },
+      "tag": {
+        "family": "custom",
+        "prefix": "#osm1-x-{{MOD_ID}}-steam",
+        "format": "#osm1-x-{{MOD_ID}}-steam-r{reach}-t{trigger}"
+      },
+      "params": [
+        { "id": "reach", "name": "Jet Reach", "type": "range", "min": 1, "max": 30, "step": 1, "default": 8, "unit": "ft", "scale": 1 },
+        { "id": "trigger", "name": "Trigger", "type": "trigger", "default": "pwr" }
+      ]
+    }
+  ],
+  "uses": ["ship", "parts", "effects"],
+  "native": "{{MOD_FILE}}.dll",
+  "native_linux": "{{MOD_FILE}}.so",
+  "preview": "{{MOD_FILE}}.wasm",
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

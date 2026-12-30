@@ -1,0 +1,14 @@
+{
+  "id": "nopanels",
+  "name": "Without Panels",
+  "description": "For the tests of the loader.",
+  "version": "1.0.0",
+  "api": [1, 0],
+  "displays": [{ "kind": "nopanels", "hologram": false }],
+  "uses": ["ship"],
+  "native": "nopanels.dll",
+  "preview": "nopanels.wasm",
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

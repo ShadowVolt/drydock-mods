@@ -1,0 +1,351 @@
+{
+  "id": "displays",
+  "tag_id": "dd",
+  "name": "Ship Displays",
+  "description": "Bridge display panels and 3D holograms: Status, Tactical, Navigation, FTL, 3D Radar, 3D Damage Map, and 3D Navmap.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "mod",
+  "displays": [
+    { "kind": "status", "hologram": false },
+    { "kind": "tactical", "hologram": false },
+    { "kind": "nav", "hologram": false },
+    { "kind": "ftl", "hologram": false },
+    { "kind": "sensmap", "hologram": true },
+    { "kind": "damagemap", "hologram": true },
+    { "kind": "navmap", "hologram": true }
+  ],
+  "objects": [
+    {
+      "id": "status",
+      "name": "Status Display",
+      "description": "Wall panel showing alert, hull, shields, power, fuel, capacitor, and damaged systems.",
+      "category": "displays",
+      "icon": "display",
+      "placement": "wall",
+      "default_size_ft": [4, 2.5, 0.1],
+      "fallback": "panel",
+      "gizmo": { "kind": "panel" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-status",
+        "format": "#osm1-dd-status[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "tactical",
+      "name": "Tactical Display",
+      "description": "Wall panel showing target telemetry, weapon bay readiness, turret status, and incoming missiles.",
+      "category": "displays",
+      "icon": "display",
+      "placement": "wall",
+      "default_size_ft": [4, 2.5, 0.1],
+      "fallback": "panel",
+      "gizmo": { "kind": "panel" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-tactical",
+        "format": "#osm1-dd-tactical[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "nav",
+      "name": "Navigation Display",
+      "description": "Wall panel showing attitude, velocity, altitude, atmosphere, gravity, and FTL destination.",
+      "category": "displays",
+      "icon": "display",
+      "placement": "wall",
+      "default_size_ft": [4, 2.5, 0.1],
+      "fallback": "panel",
+      "gizmo": { "kind": "panel" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-nav",
+        "format": "#osm1-dd-nav[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "ftl",
+      "name": "FTL Display",
+      "description": "Wall panel showing FTL drive readiness, charge, power requirement, and cooldown state.",
+      "category": "displays",
+      "icon": "display",
+      "placement": "wall",
+      "default_size_ft": [4, 2.5, 0.1],
+      "fallback": "panel",
+      "gizmo": { "kind": "panel" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-ftl",
+        "format": "#osm1-dd-ftl[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "sensmap",
+      "name": "3D Radar",
+      "description": "3D hologram showing the ship's contacts over a level face, where they are.",
+      "category": "displays",
+      "icon": "hologram",
+      "placement": "floor",
+      "default_size_ft": [4, 4, 0.25],
+      "fallback": "hologram",
+      "gizmo": { "kind": "hologram" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-sensmap",
+        "format": "#osm1-dd-sensmap[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "damagemap",
+      "name": "3D Damage Map",
+      "description": "3D hologram showing a model of the ship over a level face, with its damaged systems where they are.",
+      "category": "displays",
+      "icon": "hologram",
+      "placement": "floor",
+      "default_size_ft": [4, 4, 0.25],
+      "fallback": "hologram",
+      "gizmo": { "kind": "hologram" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-damagemap",
+        "format": "#osm1-dd-damagemap[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "navmap",
+      "name": "3D Navmap",
+      "description": "3D hologram chart of stars, planets, moons, and stations relative to the ship.",
+      "category": "displays",
+      "icon": "hologram",
+      "placement": "floor",
+      "default_size_ft": [4, 4, 0.25],
+      "fallback": "hologram",
+      "gizmo": { "kind": "hologram" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-navmap",
+        "format": "#osm1-dd-navmap[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    }
+  ],
+  "behaviors": [
+    {
+      "id": "status-surface",
+      "name": "Status Display",
+      "description": "Turns a flat surface into a Status Display panel.",
+      "category": "displays",
+      "icon": "display",
+      "attach_filter": "flat-quad",
+      "gizmo": { "kind": "panel" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-status",
+        "format": "#osm1-dd-status[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "tactical-surface",
+      "name": "Tactical Display",
+      "description": "Turns a flat surface into a Tactical Display panel.",
+      "category": "displays",
+      "icon": "display",
+      "attach_filter": "flat-quad",
+      "gizmo": { "kind": "panel" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-tactical",
+        "format": "#osm1-dd-tactical[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "nav-surface",
+      "name": "Navigation Display",
+      "description": "Turns a flat surface into a Navigation Display panel.",
+      "category": "displays",
+      "icon": "display",
+      "attach_filter": "flat-quad",
+      "gizmo": { "kind": "panel" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-nav",
+        "format": "#osm1-dd-nav[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "ftl-surface",
+      "name": "FTL Display",
+      "description": "Turns a flat surface into an FTL Display panel.",
+      "category": "displays",
+      "icon": "display",
+      "attach_filter": "flat-quad",
+      "gizmo": { "kind": "panel" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-ftl",
+        "format": "#osm1-dd-ftl[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "sensmap-surface",
+      "name": "3D Radar",
+      "description": "Turns a level surface into a 3D Radar hologram.",
+      "category": "displays",
+      "icon": "hologram",
+      "attach_filter": "level-quad",
+      "gizmo": { "kind": "hologram" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-sensmap",
+        "format": "#osm1-dd-sensmap[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "damagemap-surface",
+      "name": "3D Damage Map",
+      "description": "Turns a level surface into a 3D Damage Map hologram.",
+      "category": "displays",
+      "icon": "hologram",
+      "attach_filter": "level-quad",
+      "gizmo": { "kind": "hologram" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-damagemap",
+        "format": "#osm1-dd-damagemap[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    },
+    {
+      "id": "navmap-surface",
+      "name": "3D Navmap",
+      "description": "Turns a level surface into a 3D Navmap hologram.",
+      "category": "displays",
+      "icon": "hologram",
+      "attach_filter": "level-quad",
+      "gizmo": { "kind": "hologram" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-dd-navmap",
+        "format": "#osm1-dd-navmap[-{look}][{high}][-z{scale}][{up}]"
+      },
+      "params": [
+        { "id": "look", "name": "Look", "type": "number", "min": 0, "max": 99, "step": 1, "default": 0 },
+        { "id": "high", "name": "High Contrast", "type": "toggle", "default": false, "on_token": "h" },
+        { "id": "scale", "name": "Scale", "type": "range", "min": 10, "max": 500, "step": 5, "default": 100, "unit": "%" },
+        { "id": "up", "name": "Rise Up (Level)", "type": "toggle", "default": false, "on_token": "-up" }
+      ]
+    }
+  ],
+  "uses": ["ship", "shape", "contacts", "events", "panels", "holograms"],
+  "native": "displays.dll",
+  "native_linux": "displays.so",
+  "preview": "displays.wasm",
+  "options": [
+    {
+      "id": "radar-names",
+      "name": "3D Radar Names",
+      "default": "on",
+      "choices": [
+        { "value": "on", "name": "On" },
+        { "value": "off", "name": "Off" }
+      ]
+    },
+    {
+      "id": "damage-names",
+      "name": "Damage Map Names",
+      "default": "on",
+      "choices": [
+        { "value": "on", "name": "On" },
+        { "value": "off", "name": "Off" }
+      ]
+    },
+    {
+      "id": "navmap-names",
+      "name": "3D Navmap Names",
+      "default": "on",
+      "choices": [
+        { "value": "on", "name": "On" },
+        { "value": "off", "name": "Off" }
+      ]
+    }
+  ],
+  "mixins": [],
+  "files": {}
+}

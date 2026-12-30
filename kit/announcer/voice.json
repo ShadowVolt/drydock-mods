@@ -1,0 +1,21 @@
+{
+  "alert_red": ["alert_red.wav"],
+  "alert_yellow": ["alert_yellow.wav"],
+  "alert_green": ["alert_green.wav"],
+  "missile_incoming": ["missile_incoming.wav"],
+  "shields_half": ["shields_half.wav"],
+  "shields_low": ["shields_low.wav"],
+  "shields_down": ["shields_down.wav"],
+  "hull_75": ["hull_75.wav"],
+  "hull_50": ["hull_50.wav"],
+  "hull_25": ["hull_25.wav"],
+  "hull_10": ["hull_10.wav"],
+  "system_damaged": ["system_damaged.wav"],
+  "system_lost": ["system_lost.wav"],
+  "power_low": ["power_low.wav"],
+  "fuel_low": ["fuel_low.wav"],
+  "life_support_low": ["life_support_low.wav"],
+  "ftl_charging": ["ftl_charging.wav"],
+  "ftl_ready": ["ftl_ready.wav"],
+  "ftl_engaged": ["ftl_engaged.wav"]
+}

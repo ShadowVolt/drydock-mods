@@ -1,0 +1,14 @@
+{
+  "id": "falls",
+  "name": "Falls",
+  "description": "For the tests of the loader.",
+  "version": "1.0.0",
+  "api": [1, 0],
+  "displays": [],
+  "uses": [],
+  "native": "falls.dll",
+  "preview": null,
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

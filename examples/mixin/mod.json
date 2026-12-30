@@ -1,0 +1,16 @@
+{
+  "id": "mixin-example",
+  "name": "Mixin Example",
+  "description": "Writes a line into the log each time a ship's alert is set.",
+  "version": "1.0.0",
+  "api": [1, 0],
+  "displays": [],
+  "uses": ["ship", "mixins"],
+  "native": "mixin.dll",
+  "preview": "mixin.wasm",
+  "options": [],
+  "mixins": [
+    { "function": "_ZN4DaSc17SetAlertConditionEN5AuDef15ALERT_CONDITIONE", "fingerprints": ["5214773ea3927bc8a2727595400f1b6d95ae4bea0e372ceaaf10159ff7fc2cd2"], "order": 100, "alone": false }
+  ],
+  "files": {}
+}

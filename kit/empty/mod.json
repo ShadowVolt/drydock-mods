@@ -1,0 +1,14 @@
+{
+  "id": "empty",
+  "name": "Empty",
+  "description": "Does nothing. For trying the build.",
+  "version": "1.0.0",
+  "api": [1, 0],
+  "displays": [],
+  "uses": [],
+  "native": "empty.dll",
+  "preview": "empty.wasm",
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

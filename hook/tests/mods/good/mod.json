@@ -1,0 +1,14 @@
+{
+  "id": "good",
+  "name": "Good",
+  "description": "For the tests of the loader.",
+  "version": "1.0.0",
+  "api": [1, 0],
+  "displays": [{ "kind": "good", "hologram": false }],
+  "uses": ["ship", "panels"],
+  "native": "good.dll",
+  "preview": "good.wasm",
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

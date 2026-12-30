@@ -1,0 +1,36 @@
+{
+  "id": "{{MOD_ID}}",
+  "name": "{{MOD_NAME}}",
+  "description": "Draws a 2D status panel on tagged display faces.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "mod",
+  "displays": [
+    { "kind": "panel", "hologram": false }
+  ],
+  "objects": [
+    {
+      "id": "panel",
+      "name": "{{MOD_NAME}}",
+      "description": "Wall-mounted 2D telemetry display panel.",
+      "category": "displays",
+      "icon": "display",
+      "placement": "wall",
+      "default_size_ft": [3.0, 2.0, 0.1],
+      "fallback": "panel",
+      "gizmo": { "kind": "panel" },
+      "tag": {
+        "family": "display",
+        "prefix": "#osm1-{{MOD_ID}}-panel",
+        "format": "#osm1-{{MOD_ID}}-panel"
+      }
+    }
+  ],
+  "uses": ["ship", "panels"],
+  "native": "{{MOD_FILE}}.dll",
+  "native_linux": "{{MOD_FILE}}.so",
+  "preview": "{{MOD_FILE}}.wasm",
+  "options": [],
+  "mixins": [],
+  "files": {}
+}

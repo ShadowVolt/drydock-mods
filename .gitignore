@@ -1,0 +1,5 @@
+build/
+hook/build/
+kit/drydock-client/build-linux/
+node_modules/
+*.key

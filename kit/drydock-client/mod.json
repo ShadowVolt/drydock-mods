@@ -1,0 +1,30 @@
+{
+  "id": "drydock-client",
+  "name": "Drydock Client",
+  "description": "OpenShores client fixes and QoL: FloraGuard, Hull Volume Fix, offline/2048 px designer palette fixes, Trash All, library export, cloak panel fix, graphics fixes, and frame sampler.",
+  "version": "1.0.0",
+  "api": [1, 2],
+  "kind": "mod",
+  "displays": [],
+  "uses": ["mixins"],
+  "native": "drydockclient.dll",
+  "native_linux": "drydockclient.so",
+  "preview": null,
+  "options": [
+    { "id": "flora-guard", "name": "FloraGuard Crash Fix", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "trash-all", "name": "Trash All Button", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "hull-volume-fix", "name": "Fast Hull Volume", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "offline-palette-full-size", "name": "Offline Full-Size Palette", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "palette-full-size-live", "name": "2048 px Palette Limit (Live)", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "building-scan-fix", "name": "Fast Building Terrain Scan", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "cloak-panel-fix", "name": "Shield Console Cloak Fix", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "keep-designer-online", "name": "Keep Designer Online", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "late-nebula", "name": "Late Nebula Sky Fix", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "exp-graphics-fixes", "name": "Star & Cloud Graphics Fixes", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "memory-log-hitch", "name": "Off-Thread Memory Log", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "autosave-focus-loss", "name": "Autosave on Focus Loss", "default": "off", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "long-frame-sampler", "name": "Long Frame Perf Sampler", "default": "off", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] }
+  ],
+  "mixins": [],
+  "files": {}
+}
