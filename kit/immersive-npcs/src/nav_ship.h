@@ -50,7 +50,17 @@ enum class ZoneRule : uint8_t {
     Private = 1,
     CrewOnly = 2,
     Busy = 3,
-    Quiet = 4
+    Quiet = 4,
+    Gather = 5,
+    Meal = 6,
+    Sleep = 7
+};
+
+enum class SpaceGoal : uint8_t {
+    Gather = 0,
+    Meal = 1,
+    Sleep = 2,
+    Work = 3
 };
 
 enum class GravityType : uint32_t {
@@ -125,6 +135,9 @@ struct ShipRoomNode {
     bool is_crew_only = false;
     bool is_busy = false;
     bool is_quiet = false;
+    bool is_gather_zone = false;
+    bool is_meal_zone = false;
+    bool is_sleep_zone = false;
     bool is_lift_room = false;
     bool is_transporter_room = false;
     bool is_synthetic_old_plan = false;
@@ -204,7 +217,30 @@ struct ShipRoomGrid {
     std::vector<uint8_t> walkable;
     // 0 = blocked/void/wall/barrier, 1 = 8-adj to blocked/OOB, 2 = 8-adj to 1, 3 = deep interior (>= 2 cells from walls).
     std::vector<uint8_t> wall_dist;
+    // 1 = transit-only no-dwell cell (within 5.0 ft of doors/lifts/stairs or 1-cell bottleneck).
+    std::vector<uint8_t> no_dwell;
     std::vector<float> floor_h;
+};
+
+struct RoomSuitability {
+    uint32_t room_id = 0;
+    float gather_score = 0.0f;
+    float meal_score = 0.0f;
+    float sleep_score = 0.0f;
+    float work_score = 0.0f;
+    bool transit_only = false;
+    uint32_t soft_capacity = 2;
+    uint32_t berth_count = 0;
+    uint32_t seat_count = 0;
+    uint32_t work_spot_count = 0;
+    float walkable_sqft = 0.0f;
+};
+
+struct OpenFloorSpot {
+    float pos[3] = { 0.0f, 0.0f, 0.0f };
+    float facing[3] = { 0.0f, 1.0f, 0.0f };
+    bool is_ring = false;
+    uint32_t ring_id = 0;
 };
 
 struct ShipNavData {
@@ -221,6 +257,7 @@ struct ShipNavData {
     std::unordered_map<uint32_t, uint32_t> room_index_by_id;
     std::vector<std::vector<uint32_t>> adj_edges;
     std::shared_ptr<std::vector<ShipRoomGrid>> room_grids;
+    std::vector<RoomSuitability> room_suitability;
     bool has_bar_room = false;
     uint32_t berth_count = 0;
     uint32_t citizen_post_count = 0;
@@ -282,6 +319,30 @@ public:
                                       const float pos[3], float out_push[3]);
     static uint32_t findContainingRoom(const ShipNavData& nav, const float pos[3], float margin_ft = 1.5f);
     static bool roomAllowsAmbient(const ShipNavData& nav, uint32_t room_id);
+
+    // 5-tier Space Suitability Scorer & Stage B anti-dogpiling samplers.
+    static void computeRoomSuitability(ShipNavData& nav,
+                                       uint32_t ship_flags = 0u,
+                                       const std::vector<OsmStation>* stations = nullptr,
+                                       const std::vector<OsmSystem>* systems = nullptr);
+    static uint32_t pickBestRoomForGoal(const ShipNavData& nav,
+                                        SpaceGoal goal,
+                                        uint32_t seed,
+                                        const std::unordered_map<uint32_t, uint32_t>* room_occupancy = nullptr,
+                                        uint32_t tie_room_id = 0u,
+                                        uint32_t avoid_room_id = 0u);
+    static bool isCellNoDwell(const ShipNavData& nav, uint32_t room_id, const float pos[3]);
+    static bool sampleOpenFloorGatherSpot(const ShipNavData& nav,
+                                          uint32_t room_id,
+                                          uint32_t seed,
+                                          const std::vector<float>& occupied_xyz,
+                                          const float* tie_pos,
+                                          OpenFloorSpot& out);
+    static bool sampleWorkPerimeterSpot(const ShipNavData& nav,
+                                        uint32_t room_id,
+                                        uint32_t seed,
+                                        const std::vector<float>& occupied_xyz,
+                                        OpenFloorSpot& out);
 
     // Quiet-space scaling honoring ship_structure (offset 520), power, berths, density,
     // station facilities (park_spacecraft, has_bar, cargo_used, repair_secs), and moored vessels.

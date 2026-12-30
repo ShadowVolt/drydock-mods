@@ -139,7 +139,10 @@
             { "value": "private", "name": "Private" },
             { "value": "crew", "name": "Crew Only" },
             { "value": "busy", "name": "Busy" },
-            { "value": "quiet", "name": "Quiet" }
+            { "value": "quiet", "name": "Quiet" },
+            { "value": "gather", "name": "Gathering Hub" },
+            { "value": "meal", "name": "Dining / Mess" },
+            { "value": "sleep", "name": "Sleeping Quarters" }
           ]
         },
         { "id": "radius", "name": "Radius", "type": "range", "min": 2, "max": 64, "step": 1, "default": 12, "unit": "ft", "scale": 1 }
@@ -315,6 +318,19 @@
         { "value": "off", "name": "Off (Additive)" },
         { "value": "takeover", "name": "Takeover (Experimental)" },
         { "value": "hide", "name": "Hide (Experimental)" }
+      ]
+    },
+    {
+      "id": "day-cycle",
+      "name": "Ship Day Length",
+      "description": "Length of a full 24-hour crew watch cycle aboard ships and stations (and fallback for cities without a solar cycle).",
+      "type": "choice",
+      "default": "36m",
+      "choices": [
+        { "value": "24m", "name": "24 Minutes (Fast)" },
+        { "value": "36m", "name": "36 Minutes (Default)" },
+        { "value": "60m", "name": "60 Minutes (Slow)" },
+        { "value": "realtime", "name": "Real Time (24 Hours)" }
       ]
     }
   ],

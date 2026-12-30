@@ -1882,4 +1882,72 @@ bool ShipNav::findPath(const ShipNavData& nav,
     return true;
 }
 
+void ShipNav::computeRoomSuitability(ShipNavData& nav,
+                                     uint32_t ship_flags,
+                                     const std::vector<OsmStation>* stations,
+                                     const std::vector<OsmSystem>* systems) {
+    // TODO(Writer B)
+    (void)ship_flags;
+    (void)stations;
+    (void)systems;
+    nav.room_suitability.assign(nav.rooms.size(), RoomSuitability{});
+    for (size_t i = 0; i < nav.rooms.size(); ++i) {
+        nav.room_suitability[i].room_id = nav.rooms[i].room_id;
+    }
+}
+
+uint32_t ShipNav::pickBestRoomForGoal(const ShipNavData& nav,
+                                      SpaceGoal goal,
+                                      uint32_t seed,
+                                      const std::unordered_map<uint32_t, uint32_t>* room_occupancy,
+                                      uint32_t tie_room_id,
+                                      uint32_t avoid_room_id) {
+    // TODO(Writer B)
+    (void)nav;
+    (void)goal;
+    (void)seed;
+    (void)room_occupancy;
+    (void)tie_room_id;
+    (void)avoid_room_id;
+    return 0u;
+}
+
+bool ShipNav::isCellNoDwell(const ShipNavData& nav, uint32_t room_id, const float pos[3]) {
+    // TODO(Writer B)
+    (void)nav;
+    (void)room_id;
+    (void)pos;
+    return false;
+}
+
+bool ShipNav::sampleOpenFloorGatherSpot(const ShipNavData& nav,
+                                        uint32_t room_id,
+                                        uint32_t seed,
+                                        const std::vector<float>& occupied_xyz,
+                                        const float* tie_pos,
+                                        OpenFloorSpot& out) {
+    // TODO(Writer B)
+    (void)nav;
+    (void)room_id;
+    (void)seed;
+    (void)occupied_xyz;
+    (void)tie_pos;
+    out = OpenFloorSpot{};
+    return false;
+}
+
+bool ShipNav::sampleWorkPerimeterSpot(const ShipNavData& nav,
+                                      uint32_t room_id,
+                                      uint32_t seed,
+                                      const std::vector<float>& occupied_xyz,
+                                      OpenFloorSpot& out) {
+    // TODO(Writer B)
+    (void)nav;
+    (void)room_id;
+    (void)seed;
+    (void)occupied_xyz;
+    out = OpenFloorSpot{};
+    return false;
+}
+
 } // namespace npc

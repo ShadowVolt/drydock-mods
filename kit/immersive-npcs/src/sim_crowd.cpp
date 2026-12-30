@@ -411,6 +411,10 @@ void CrowdSoA::reserve(size_t cap) {
     ship_order.reserve(cap); order_room_id.reserve(cap);
     paths.reserve(cap); path_cursor.reserve(cap);
     lift_phase.reserve(cap); lift_timer.reserve(cap); lift_hold_retries.reserve(cap);
+    active_package.reserve(cap); city_loc.reserve(cap); bound_building.reserve(cap);
+    doorway_timer.reserve(cap); offgrid_commute.reserve(cap); virtual_accum.reserve(cap);
+    subtask_timer.reserve(cap); reserved_spot.reserve(cap); order_timer.reserve(cap);
+    order_start_watch.reserve(cap);
 }
 
 void CrowdSoA::resize(size_t n) {
@@ -442,6 +446,16 @@ void CrowdSoA::resize(size_t n) {
     ship_order.resize(n, static_cast<uint32_t>(ShipOrder::CarryOn)); order_room_id.resize(n, 0);
     paths.resize(n); path_cursor.resize(n, 0);
     lift_phase.resize(n, 0u); lift_timer.resize(n, 0.0f); lift_hold_retries.resize(n, 0u);
+    active_package.resize(n, static_cast<uint8_t>(PackageKind::FallbackIdle));
+    city_loc.resize(n, static_cast<uint8_t>(CityLocationMode::Outdoors));
+    bound_building.resize(n, 0u);
+    doorway_timer.resize(n, 0.0f);
+    offgrid_commute.resize(n, 0u);
+    virtual_accum.resize(n, 0.0f);
+    subtask_timer.resize(n, 0.0f);
+    reserved_spot.resize(n, UINT32_MAX);
+    order_timer.resize(n, 0.0f);
+    order_start_watch.resize(n, 0u);
 }
 
 // ---------------------------------------------------------------- Clip mapping
@@ -2615,6 +2629,84 @@ uint8_t CrowdSim::debugWorldCellAt(uint32_t domain_idx, float x, float y) const 
     const int32_t gy = g.worldToGridY(y);
     if (!g.inBounds(gx, gy)) return kCellWater;
     return g.cells[static_cast<size_t>(gy * g.width + gx)];
+}
+
+void CrowdSim::setPropCache(const PropCache* cache) {
+    // TODO(Writer C)
+    m_propCache = cache;
+}
+
+void CrowdSim::setShipClock(OsmShip ship, const LocalClock& clock) {
+    // TODO(Writer C)
+    ShipBatch& batch = m_ships[ship];
+    batch.ship = ship;
+    batch.clock = clock;
+    batch.has_clock = true;
+}
+
+void CrowdSim::setCityClock(const LocalClock& clock) {
+    // TODO(Writer C)
+    m_world.clock = clock;
+    m_world.has_clock = true;
+}
+
+void CrowdSim::setDialogueActiveActor(uint32_t actor_id) {
+    // TODO(Writer C)
+    m_dialogueActiveActor = actor_id;
+}
+
+bool CrowdSim::getShipActorRoutine(OsmShip ship, uint32_t actor_id, ActorRoutineSnapshot& out) const {
+    // TODO(Writer C)
+    (void)ship;
+    (void)actor_id;
+    out = ActorRoutineSnapshot{};
+    return false;
+}
+
+bool CrowdSim::getWorldActorRoutine(uint32_t actor_id, ActorRoutineSnapshot& out) const {
+    // TODO(Writer C)
+    (void)actor_id;
+    out = ActorRoutineSnapshot{};
+    return false;
+}
+
+bool CrowdSim::popPendingBanter(BanterEvent& out) {
+    // TODO(Writer C)
+    if (m_pendingBanter.empty()) {
+        out = BanterEvent{};
+        return false;
+    }
+    out = m_pendingBanter.front();
+    m_pendingBanter.erase(m_pendingBanter.begin());
+    return true;
+}
+
+void CrowdSim::setActiveBuildingInterior(OsmBuilding building, const ShipNavData* interior_nav, double now_s) {
+    // TODO(Writer C)
+    m_activeInteriorBuilding = building;
+    m_activeInteriorNav = interior_nav;
+    m_activeInteriorLastSeenS = now_s;
+    m_activeInteriorStaleTimer = 0.0f;
+}
+
+void CrowdSim::buildBuildingInstances(OsmBuilding building, std::vector<OsmActorInstance>& out) const {
+    // TODO(Writer C)
+    (void)building;
+    out.clear();
+}
+
+uint32_t CrowdSim::buildingActorCount(OsmBuilding building) const {
+    // TODO(Writer C)
+    (void)building;
+    return 0u;
+}
+
+bool CrowdSim::debugGetBuildingActorById(OsmBuilding building, uint32_t actor_id, ActorDebugState& out) const {
+    // TODO(Writer C)
+    (void)building;
+    (void)actor_id;
+    out = ActorDebugState{};
+    return false;
 }
 
 } // namespace npc

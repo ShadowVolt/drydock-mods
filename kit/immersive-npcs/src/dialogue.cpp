@@ -712,6 +712,26 @@ bool DialogueEngine::tryEmitEventCallout(uint32_t actor_id,
     return true;
 }
 
+bool DialogueEngine::tryEmitNamedBanter(uint32_t speaker_actor_id,
+                                        uint32_t room_id,
+                                        const char* room_name,
+                                        const std::string& line,
+                                        bool is_cloaked,
+                                        bool is_night,
+                                        bool is_quiet_room,
+                                        double now_s) {
+    // TODO(Writer D)
+    (void)speaker_actor_id;
+    (void)room_id;
+    (void)room_name;
+    (void)line;
+    (void)is_cloaked;
+    (void)is_night;
+    (void)is_quiet_room;
+    (void)now_s;
+    return false;
+}
+
 void DialogueEngine::clearBubbles() {
     for (uint32_t actor_id : m_activeBubbleActors) {
         emitBubbleHost(actor_id, "", 0.0f, 0u);

@@ -912,4 +912,38 @@ uint32_t CityNav::computeTargetCityNpcCount(const OsmCityInfo& info,
     return static_cast<uint32_t>(std::max(2, std::min(250, n)));
 }
 
+CityBuildingCategory CityNav::classifyBuildingIndustry(const OsmBuildingInfo& b) {
+    // TODO(Writer B)
+    (void)b;
+    return CityBuildingCategory::Infrastructure;
+}
+
+std::vector<CityPlazaCandidate> CityNav::rankCityPlazas(const NavDomainKey& domain) const {
+    // TODO(Writer B)
+    (void)domain;
+    return {};
+}
+
+bool CityNav::nearestBoundaryCell(const DomainGrid& grid,
+                                  const float from_pos[3],
+                                  const float toward_xyz[3],
+                                  float out_pos[3]) {
+    // TODO(Writer B)
+    (void)grid;
+    (void)from_pos;
+    (void)toward_xyz;
+    if (out_pos) {
+        out_pos[0] = 0.0f;
+        out_pos[1] = 0.0f;
+        out_pos[2] = 0.0f;
+    }
+    return false;
+}
+
+const ShipNavData* CityNav::getOrBuildInteriorNav(OsmBuilding building) {
+    // TODO(Writer B)
+    (void)building;
+    return nullptr;
+}
+
 } // namespace npc
