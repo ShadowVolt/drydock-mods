@@ -63,6 +63,9 @@ void boundedCityFences(std::vector<OsmFenceSegment>& out) {
 void boundedBuildingWalkRooms(OsmBuilding b, std::vector<OsmWalkRoom>& out) {
     out.clear();
     if (!b) return;
+#if !defined(__wasm__)
+    if (!osm_host || !osm_host->building_walk_rooms) return;
+#endif
     const uint32_t reported = osm_building_walk_rooms(b, nullptr, sizeof(OsmWalkRoom), 0);
     const uint32_t count = std::min<uint32_t>(reported, ShipNav::kMaxRooms);
     if (count == 0) return;
@@ -74,6 +77,9 @@ void boundedBuildingWalkRooms(OsmBuilding b, std::vector<OsmWalkRoom>& out) {
 void boundedBuildingWalkEdges(OsmBuilding b, std::vector<OsmWalkEdge>& out) {
     out.clear();
     if (!b) return;
+#if !defined(__wasm__)
+    if (!osm_host || !osm_host->building_walk_edges) return;
+#endif
     const uint32_t reported = osm_building_walk_edges(b, nullptr, sizeof(OsmWalkEdge), 0);
     const uint32_t count = std::min<uint32_t>(reported, ShipNav::kMaxEdges);
     if (count == 0) return;
@@ -85,6 +91,9 @@ void boundedBuildingWalkEdges(OsmBuilding b, std::vector<OsmWalkEdge>& out) {
 void boundedBuildingWalkSpots(OsmBuilding b, std::vector<OsmWalkSpot>& out) {
     out.clear();
     if (!b) return;
+#if !defined(__wasm__)
+    if (!osm_host || !osm_host->building_walk_spots) return;
+#endif
     const uint32_t reported = osm_building_walk_spots(b, nullptr, sizeof(OsmWalkSpot), 0);
     const uint32_t count = std::min<uint32_t>(reported, ShipNav::kMaxSpots);
     if (count == 0) return;
@@ -435,12 +444,8 @@ void CityNav::refreshWorld(float focus_x, float focus_y, float focus_z, bool for
     m_lastSignature = sig;
     ++m_rebuildCount;
 
-    // Progressive AuBdReport -> design_loaded == 1 refinement.
-    std::unordered_map<OsmBuilding, CityBuildingState> prev;
-    for (auto& bs : m_buildings) {
-        prev.emplace(bs.info.handle, std::move(bs));
-    }
-
+    // Progressive AuBdReport -> design_loaded == 1 exterior refinement; active building
+    // interiors are built lazily on demand via getOrBuildInteriorNav() with tagged parts.
     m_buildings.clear();
     m_buildingIndex.clear();
     m_domains.clear();
@@ -453,9 +458,6 @@ void CityNav::refreshWorld(float focus_x, float focus_y, float focus_z, bool for
     m_buildings.reserve(raw_buildings.size());
     for (const auto& b : raw_buildings) {
         CityBuildingState bs;
-        auto pit = prev.find(b.handle);
-        const bool was_refined = (pit != prev.end() && pit->second.refined);
-
         bs.info = b;
         bs.domain = NavDomainKey::fromBuilding(b);
 
@@ -483,17 +485,6 @@ void CityNav::refreshWorld(float focus_x, float focus_y, float focus_z, bool for
                 bs.entrance_xyz[0] = 0.5f * (bs.bbox_min_xy[0] + bs.bbox_max_xy[0]);
                 bs.entrance_xyz[1] = bs.bbox_min_xy[1] - 2.0f;
                 bs.entrance_xyz[2] = b.transform[11];
-            }
-            if (!was_refined) {
-                std::vector<OsmWalkRoom> b_rooms;
-                std::vector<OsmWalkEdge> b_edges;
-                std::vector<OsmWalkSpot> b_spots;
-                boundedBuildingWalkRooms(b.handle, b_rooms);
-                boundedBuildingWalkEdges(b.handle, b_edges);
-                boundedBuildingWalkSpots(b.handle, b_spots);
-                bs.interior = ShipNav::buildFromRaw(b.handle, 0, b_rooms, b_edges, b_spots, {});
-            } else {
-                bs.interior = std::move(pit->second.interior);
             }
             bs.refined = true;
         } else {

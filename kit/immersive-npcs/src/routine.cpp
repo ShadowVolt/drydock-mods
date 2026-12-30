@@ -143,6 +143,7 @@ const ScheduleBlock kShipWatchBlocks[] = {
 };
 
 // ServiceDroid: 2h Charging every 10h, Work otherwise (never Sleep).
+// Phase is staggered by (watch_idx % 3u) * 3.0h so multiple droids don't charge simultaneously.
 const ScheduleBlock kDroidBlocks[] = {
     {  0.0f,  2.0f, PackageKind::Charging, kAnchorHome,          SpaceGoal::Work, true },
     {  2.0f, 10.0f, PackageKind::Work,     kAnchorWork,          SpaceGoal::Work, true },
@@ -231,6 +232,7 @@ void getScheduleTable(const RoutineProfile& prof,
         case ShiftKind::DroidCycle:
             out_blocks = kDroidBlocks;
             out_count = sizeof(kDroidBlocks) / sizeof(kDroidBlocks[0]);
+            out_phase_shift_h = static_cast<float>(prof.watch_idx % 3u) * 3.0f;
             return;
         case ShiftKind::PassengerCycle:
             out_blocks = kPassengerBlocks;
@@ -512,6 +514,12 @@ RoutineProfile RoutinePlanner::assignShipProfile(
     const RoomClass engineer_rooms[] = { RoomClass::Engineering, RoomClass::Cargo, RoomClass::Hangar };
     const RoomClass crew_rooms[] = { RoomClass::Ops, RoomClass::Cargo, RoomClass::Hangar, RoomClass::Engineering, RoomClass::Medical };
     const RoomClass security_rooms[] = { RoomClass::Bridge, RoomClass::Airlock, RoomClass::Cargo, RoomClass::Hangar, RoomClass::Ops, RoomClass::Corridor };
+    constexpr size_t kSecurityRoomCount = sizeof(security_rooms) / sizeof(security_rooms[0]);
+    RoomClass rotated_security_rooms[kSecurityRoomCount];
+    const size_t sec_rot = static_cast<size_t>(role_ordinal) % kSecurityRoomCount;
+    for (size_t i = 0; i < kSecurityRoomCount; ++i) {
+        rotated_security_rooms[i] = security_rooms[(i + sec_rot) % kSecurityRoomCount];
+    }
     const RoomClass shop_rooms[] = { RoomClass::Bar, RoomClass::Mess, RoomClass::Lounge };
     const RoomClass hangar_rooms[] = { RoomClass::Hangar, RoomClass::Engineering, RoomClass::Cargo };
     const RoomClass droid_rooms[] = { RoomClass::Engineering, RoomClass::Cargo, RoomClass::Mess, RoomClass::Lounge, RoomClass::Ops, RoomClass::Hangar };
@@ -530,8 +538,8 @@ RoutineProfile RoutinePlanner::assignShipProfile(
             break;
         case NpcRole::Security:
         case NpcRole::Garrison:
-            pref_classes = security_rooms;
-            pref_count = sizeof(security_rooms) / sizeof(security_rooms[0]);
+            pref_classes = rotated_security_rooms;
+            pref_count = kSecurityRoomCount;
             break;
         case NpcRole::Shopkeeper:
             pref_classes = shop_rooms;

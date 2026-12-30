@@ -1166,26 +1166,27 @@ void ShipNav::applyTaggedMarkers(ShipNavData& data, const std::vector<OsmTaggedP
         };
 
         if (pm.kind == ParsedMarker::Zone) {
+            const uint32_t zone_rid = findContainingRoom(data, mid, 0.0f);
             ShipZoneMarker zm;
             zm.part_id = tp.part;
             zm.rule = pm.zone_rule;
             zm.pos[0] = floor_pos[0]; zm.pos[1] = floor_pos[1]; zm.pos[2] = floor_pos[2];
             zm.radius_ft = pm.radius_ft;
-            zm.room_id = rid;
+            zm.room_id = (zone_rid != 0u) ? zone_rid : rid;
             data.zones.push_back(zm);
 
-            // Private and CrewOnly must not bleed across bulkheads into neighboring rooms.
+            // Any zone marker placed inside a room scopes strictly to that room so rules never
+            // bleed across bulkheads into neighboring rooms; only markers outside all rooms fall
+            // back to radius matching.
             const bool strict_room = (pm.zone_rule == ZoneRule::Private || pm.zone_rule == ZoneRule::CrewOnly);
             for (auto& room : data.rooms) {
                 bool applies = false;
-                if (strict_room) {
-                    if (rid != 0u) {
-                        applies = (room.room_id == rid);
-                    } else {
-                        applies = (vecDist(floor_pos, room.center) <= pm.radius_ft);
-                    }
+                if (zone_rid != 0u) {
+                    applies = (room.room_id == zone_rid);
+                } else if (strict_room) {
+                    applies = (vecDist(floor_pos, room.center) <= pm.radius_ft);
                 } else {
-                    applies = (room.room_id == rid || sphereIntersectsBox(floor_pos, pm.radius_ft, room.bbox_min, room.bbox_max));
+                    applies = sphereIntersectsBox(floor_pos, pm.radius_ft, room.bbox_min, room.bbox_max);
                 }
                 if (!applies) continue;
                 if (pm.zone_rule == ZoneRule::Private) room.is_private = true;
@@ -1568,6 +1569,62 @@ bool ShipNav::updateRoomAir(uint64_t design_id, uint32_t room_id, float air) {
     ++it->second.air_revision;
     roomAirRevTable()[design_id][room_id] = nextRoomAirRev();
     return true;
+}
+
+bool ShipNav::refreshLiveRoomConditions(OsmShip ship, uint64_t design_id) {
+    if (!ship) return false;
+    ShipNavData* data = nullptr;
+    if (design_id == 0u) {
+        if (m_transient.rooms.empty()) return false;
+        data = &m_transient;
+    } else {
+        const auto it = m_cache.find(design_id);
+        if (it == m_cache.end()) return false;
+        data = &it->second;
+    }
+#if !defined(__wasm__)
+    if (!osm_host || !osm_host->ship_walk_rooms) return false;
+#endif
+    std::vector<OsmWalkRoom> raw_rooms;
+    boundedWalkRooms(ship, raw_rooms);
+    if (raw_rooms.empty()) return false;
+
+    static constexpr float kDefaultUp[3] = { 0.0f, 0.0f, 1.0f };
+    bool any_changed = false;
+    for (const auto& rr : raw_rooms) {
+        const auto rit = data->room_index_by_id.find(rr.room_id);
+        if (rit == data->room_index_by_id.end() || rit->second >= data->rooms.size()) continue;
+        ShipRoomNode& room = data->rooms[rit->second];
+
+        const float next_air = std::isfinite(rr.air)
+            ? std::max(0.0f, std::min(2.0f, rr.air))
+            : room.air;
+        float next_up[3];
+        normalizeOrFallback(rr.gravity_up, kDefaultUp, next_up);
+
+        const bool air_changed = (std::fabs(room.air - next_air) > 0.01f);
+        const bool grav_type_changed = (room.gravity_type != rr.gravity_type);
+        const bool light_changed = (room.light_state != rr.light_state);
+        const bool grav_up_changed =
+            (std::fabs(room.gravity_up[0] - next_up[0]) > 0.01f) ||
+            (std::fabs(room.gravity_up[1] - next_up[1]) > 0.01f) ||
+            (std::fabs(room.gravity_up[2] - next_up[2]) > 0.01f);
+
+        if (air_changed || grav_type_changed || light_changed || grav_up_changed) {
+            room.air = next_air;
+            room.gravity_type = rr.gravity_type;
+            room.light_state = rr.light_state;
+            std::memcpy(room.gravity_up, next_up, sizeof(room.gravity_up));
+            if (air_changed) {
+                roomAirRevTable()[design_id][rr.room_id] = nextRoomAirRev();
+            }
+            any_changed = true;
+        }
+    }
+    if (any_changed) {
+        ++data->air_revision;
+    }
+    return any_changed;
 }
 
 bool ShipNav::updateEdgeState(uint64_t design_id, uint32_t edge_id, bool open, bool locked) {
@@ -2206,6 +2263,8 @@ void ShipNav::computeRoomSuitability(ShipNavData& nav,
             }
         }
         if (!has_grid) {
+            // Tier 3 intentionally uses bbox dimensions lazily before ShipRoomGrid is built
+            // to preserve zero-stall ship load times (room grids populate on demand).
             s.walkable_sqft = span_u * span_v;
         }
         if (!std::isfinite(s.walkable_sqft) || s.walkable_sqft < 0.0f) {
@@ -2327,6 +2386,7 @@ void ShipNav::computeRoomSuitability(ShipNavData& nav,
         }
 
         // Tier 3: Geometry, corridor/transit detection, openness & centrality.
+        // Intentionally uses bbox dimensions lazily before ShipRoomGrid is built to preserve zero-stall ship load times.
         const bool is_narrow = has_grid ? (max_wall_dist <= 2u) : (min_dim < 8.0f);
         const bool is_elongated = (aspect > 3.2f && degree >= 2u);
         if (!s.transit_only && (is_narrow || is_elongated) && !has_t1_override && !has_t2_override) {

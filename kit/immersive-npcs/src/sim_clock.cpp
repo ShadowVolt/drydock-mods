@@ -171,6 +171,8 @@ LocalClock SimClock::updateCityClock(uint64_t city_entity_id, double seconds,
         m_prevRawSun = raw_sun;
 
         const double static_elapsed = safe_sec - m_lastSunChangeS;
+        // Dark-side tidally locked worlds (raw_sun <= 0.05f) intentionally stay in the night
+        // band rather than activating the static-sun fallback and forcing synthetic daylight.
         if (static_elapsed > 120.0 && raw_sun > 0.05f) {
             m_staticFallbackActive = true;
         }
@@ -237,7 +239,15 @@ LocalClock SimClock::updateCityClock(uint64_t city_entity_id, double seconds,
                 const float denom = std::max(0.05f, m_peakSun - 0.55f);
                 const float frac = std::clamp((m_peakSun - m_smoothedSun) / denom, 0.0f, 1.0f);
                 const float ease_target = 12.5f + 4.95f * frac;
-                m_bandHour24 = std::min(17.45f, std::max(m_bandHour24 + step_h, ease_target));
+                const float next_step = m_bandHour24 + step_h;
+                if (ease_target > next_step) {
+                    // Smooth rate-limited slew toward ease_target so a minor morning dip after an
+                    // early peak never jumps hour_24 straight from ~08:05 to 12:30+.
+                    const float max_slew = std::max(step_h, static_cast<float>(dt) * 0.15f);
+                    m_bandHour24 = std::min(17.45f, std::min(ease_target, m_bandHour24 + max_slew));
+                } else {
+                    m_bandHour24 = std::min(17.45f, next_step);
+                }
             } else {
                 m_bandHour24 = std::min(17.45f, m_bandHour24 + step_h);
             }

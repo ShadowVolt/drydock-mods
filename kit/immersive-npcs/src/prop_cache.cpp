@@ -249,6 +249,11 @@ OsmMesh PropCache::meshFor(PropKind kind) const {
 }
 
 PropKind PropCache::propKindFor(PackageKind pkg, NpcRole role, NpcState state) {
+    // Service droids use integrated manipulators and never hold crew hand-held props.
+    if (role == NpcRole::ServiceDroid) {
+        return PropKind::None;
+    }
+
     // Sleep, Emergency, and defensive postures carry no hand-held prop.
     if (pkg == PackageKind::Emergency ||
         pkg == PackageKind::Sleep ||
