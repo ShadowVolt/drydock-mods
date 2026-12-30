@@ -1,4 +1,4 @@
-# A mod's folder (API 1.2)
+# A mod's folder (API 1.3)
 
 A mod or asset pack is a folder with these files. Its name is its `id`.
 
@@ -44,9 +44,10 @@ A mod or asset pack is a folder with these files. Its name is its `id`.
 | `tag_id` | Optional (API 1.2): short non-hyphenated display tag identifier (`^[a-z][a-z0-9]{1,15}$`, excluding `anim`, `light`, `model`, `x`, `sys`) used in `#osm1-<tag-id>-<kind>` tags (for example `"dd"` for `kit/displays`). |
 | `name`, `description` | For people: up to 60 and 400 characters |
 | `version` | Semver `major.minor.patch` |
-| `api` | The version of `osm.h` it was built with, major and minor (currently `[1, 2]`). A host that is older leaves the mod off |
+| `api` | The version of `osm.h` it was built with, major and minor (currently `[1, 3]`). A host that is older leaves the mod off |
 | `kind` | Optional: `"mod"` (default when omitted) or `"assets"` (data-only pack: `native: null`, `native_linux: null`/omitted, `preview: null`, `uses: []`; cannot declare `objects` or `behaviors`) |
-| `pack_type` | Optional (for `"kind": "assets"`): `"voice"`, `"klaxon"`, `"models"`, or `"displays"` |
+| `default_enabled` | Optional (API 1.3): boolean, defaults to `true`. When `false`, the mod is opt-in and enabled iff its `id` is listed in `mods.json`'s `on[]` and not in `off[]`. |
+| `pack_type` | Optional (for `"kind": "assets"`): `"voice"`, `"klaxon"`, `"models"`, `"displays"`, or `"npc"`. Hyphens are forbidden only for `"models"` and `"displays"` (which appear inside `#osm1-<pack>-<id>` tags); `"npc"` packs allow hyphens like `"voice"` and `"klaxon"`. |
 | `displays` | Display kinds provided by a code mod. `kind`: 1 to 31 lower-case letters. `hologram`: over a level face, not on the face |
 | `objects` | Optional (for `"kind": "mod"`, max 64): declarative placeable objects exposed in Drydock's Furnish shelf, `Add` menu, Outliner, Inspector, and viewport overlays (below) |
 | `behaviors` | Optional (for `"kind": "mod"`, max 64): declarative attachable behaviors exposed in Drydock's Inspector, `Moving Parts`, `Surface`, Outliner, and viewport overlays (below) |
@@ -79,12 +80,22 @@ A mod or asset pack is a folder with these files. Its name is its `id`.
 | `combat` | `osm_shots`, `osm_weapons` (API 1.2) |
 | `music` | `osm_music_play`, `osm_music_stop` (API 1.2) |
 | `files` | `osm_files`, `osm_file_read` (API 1.2 read-only sandboxed folder access) |
+| `actors` | API 1.3: `osm_archetype_*`, `osm_clip_load`, `osm_actors_submit`, `osm_server_actors`, `osm_server_actor_cue`, `osm_server_walker_mode` |
+| `world` | API 1.3: `osm_ship_walk_*`, `osm_ship_floor_sample`, `osm_ship_roster`, `osm_empire_person_name`, `osm_city_*`, `osm_world_*`, `osm_building_walk_*`, `osm_building_parts_tagged` |
+| `ui` | API 1.3: `osm_player_view`, `osm_speech_bubble`, `osm_ui_prompt`, `osm_ui_card_open`, `osm_ui_card_close`, and `OSM_EVENT_INTERACT` / `OSM_EVENT_UI_CHOICE` dispatch (even without `"events"`) |
+| `storage` | API 1.3: `osm_store_get`, `osm_store_set`, `osm_store_del`, `osm_store_list` (sandboxed persistent KV storage: 512 KB/key, 8 MB/mod, 1024 keys/mod) |
+
+`osm_ship_draw` and `osm_ship_pace` are enabled for mods holding any of `effects`, `actors`, `world`, `ui`, or `storage`. `OSM_EVENT_INTERACT` and `OSM_EVENT_UI_CHOICE` dispatch to mods holding `ui` even without `events`; ship/combat/contact events still require `events` / `combat` / `contacts`.
 
 `osm_log`, `osm_aboard`, `osm_ship_aboard`, `osm_where`, `osm_viewer`, `osm_option`, `osm_pace`, and `osm_image_decode` are available to every mod.
 
+### API 1.3 Struct Notes
+
+- `OsmShipState.ship_structure` (`uint32_t`, offset `520`) records the vessel class enum (`0=Hull`, `1=Starship`, `2=Spaceship`, `4=Station`). It is distinct from `float structure` at offset `20` (normalized hull integrity `0..1`).
+
 ### Image Decoding & Group Capacity (API 1.1)
 
-- `osm_image_decode(const uint8_t* data, uint32_t len, uint32_t* out_w, uint32_t* out_h, uint8_t* out_rgba, uint32_t max_bytes)` decodes a PNG image into RGBA8 pixels. Returns `1` on success, `0` on invalid, corrupt, or oversized PNGs or when `w * h * 4 > max_bytes`. Hard cap: `1024 x 1024` / `4194304` bytes RGBA. Passing `out_rgba == NULL` queries dimensions only (still validates PNG and caps). In Preview WASM builds, the import lives in module `"osm"` (`osm_image_decode`).
+- `osm_image_decode(const uint8_t* data, uint32_t len, uint32_t* out_w, uint32_t* out_h, uint8_t* out_rgba, uint32_t max_bytes)` decodes a PNG image into RGBA8 pixels. Returns `1` on success, `0` on invalid, corrupt, or oversized PNGs or when `w * h * 4 > max_bytes`. Hard cap: `2048 x 2048` / `16777216` bytes RGBA. Passing `out_rgba == NULL` queries dimensions only (still validates PNG and caps). In Preview WASM builds, the import lives in module `"osm"` (`osm_image_decode`).
 - `OsmTaggedPart.group` is `char group[128]` (127 UTF-8 bytes + NUL, struct size `164` bytes, `group` at offset `36`). Hosts always truncate on a UTF-8 code-point boundary.
 
 ### Declarative `objects[]` and `behaviors[]`
@@ -124,15 +135,54 @@ A `"kind": "mod"` manifest may declare up to 64 `objects[]` (freshly placeable o
 | `attach_filter` | Optional on `behaviors[]`: `"any"`, `"flat-quad"`, or `"level-quad"` |
 | `default_size_ft` | Optional `[w, l, h]` in feet (`0.1`..`100` each) |
 | `fallback` | Optional vanilla `Mesh` geometry for fresh placement: `"panel"`, `"hologram"`, `"box"`, `"fixture"`, or `"model-bounds"` |
+| `runtime_hidden` | Optional (API 1.3, `objects[]` only): boolean; when `true`, hides the authoring marker box at runtime outside the 64-part animation cap |
 | `gizmo` | `{ "kind": "panel" \| "hologram" \| "motion" \| "light" \| "model" }`, `{ "kind": "sphere", "color"?, "range_param"? }`, `{ "kind": "cone", "color"?, "range_param"?, "angle_deg"? }`, `{ "kind": "pin", "color"? }`, or `{ "kind": "box", "color"?, "size_param"? }` |
 | `tag` | `{ "family": "display" \| "anim" \| "light" \| "model" \| "custom", "prefix", "format" }`. For `"custom"`, `prefix` and `format` **must** start with `#osm1-x-<mod.id>-` (validated against the manifest's own `id` by `osm-sdk validate` and Drydock) |
-| `params` | Optional, max 16 entries per object/behavior. `id` matches `^[a-z][a-z0-9_-]{0,23}$`, `name` 1–40 chars, optional `description` 1–160 chars. Types: `"choice"` (`choices`, `default`), `"number"` / `"range"` (`min`, `max`, `step`, `default`, optional `unit`: `"ft"`\|`"deg"`\|`"deg/s"`\|`"Hz"`\|`"%"`\|`"s"`, optional `scale`), `"color"` (6-hex `default`), `"toggle"` (bool `default`, optional `on_token`), `"axis"` (`"x"`\|`"y"`\|`"z"`), `"trigger"` (`"always"`\|`"pwr"`\|`"ftl"`\|`"alert"`\|`"gear"`\|`"seat"`\|`"dmg"`), `"text"` (max 32 chars, no whitespace), `"pack-ref"` (`pack_type`: `"voice"`\|`"klaxon"`\|`"models"`\|`"displays"`, optional `default`) |
+| `params` | Optional, max 16 entries per object/behavior. `id` matches `^[a-z][a-z0-9_-]{0,23}$`, `name` 1–40 chars, optional `description` 1–160 chars. Types: `"choice"` (`choices`, `default`), `"number"` / `"range"` (`min`, `max`, `step`, `default`, optional `unit`: `"ft"`\|`"deg"`\|`"deg/s"`\|`"Hz"`\|`"%"`\|`"s"`, optional `scale`), `"color"` (6-hex `default`), `"toggle"` (bool `default`, optional `on_token`), `"axis"` (`"x"`\|`"y"`\|`"z"`), `"trigger"` (`"always"`\|`"pwr"`\|`"ftl"`\|`"alert"`\|`"gear"`\|`"seat"`\|`"dmg"`), `"text"` (max 32 chars, no whitespace), `"pack-ref"` (`pack_type`: `"voice"`\|`"klaxon"`\|`"models"`\|`"displays"`\|`"npc"`, optional `default`) |
 
 ### Asset Pack Schemas
 
-- `voice.schema.json`: `voice.json` mapping canonical event IDs to arrays of WAV/OGG clip filenames (2 MB/clip, 16 MB/pack).
-- `klaxon.schema.json`: `klaxon.json` mapping alert klaxon event IDs (`klaxon_red`, `klaxon_yellow`, `klaxon_chime`, etc.) to WAV/OGG clip filenames (2 MB/clip, 16 MB/pack).
-- `models.schema.json`: `models.json` defining multi-piece rigged 3D part assemblies (max 64 rigs, max 64 nodes/rig, 100,000 tris / 16 MB unpacked cap). Rig IDs must match `^[a-z][a-z0-9_]{0,31}$` (no hyphens).
+- `voice.schema.json`: `voice.json` mapping canonical event IDs to arrays of WAV/OGG clip filenames (4 MB/clip, 32 MB/pack).
+- `klaxon.schema.json`: `klaxon.json` mapping alert klaxon event IDs (`klaxon_red`, `klaxon_yellow`, `klaxon_chime`, etc.) to WAV/OGG clip filenames (4 MB/clip, 32 MB/pack).
+- `models.schema.json`: `models.json` defining static or skeletal (`.osmm` v2) multi-piece rigged 3D part assemblies (max 64 rigs, max 64 nodes/rig, 200,000 tris / 32 MB unpacked cap; optional `rig_version`, `joints_max: 64`, `clips`). Rig IDs must match `^[a-z][a-z0-9_]{0,31}$` (no hyphens).
+- `npc.schema.json`: `npc-pack.json` defining community `"npc"` expansion packs (`id`, `name`, `version`, optional `priority`, `merge_mode`, `species`, `cultures`, `dialogue_files`, `name_pools`, `outfits`, `clips`, `rigs`, `props`, `audio`).
+- `api/osma.md`: `.osma` keyframed skeletal animation format (`"OSMA"` magic, version `1`, `joint_mode` `0` canonical `DpBody` or `1` named `.osmm` v2 joints).
+
+### `.osmm` v2 Skeletal Rig Format (API 1.3)
+
+Backward-compatible binary extension of `.osmm` v1 (all integers little-endian, SoA vertex streams matching v1):
+
+| Offset | Type | Field | Notes |
+|---:|---|---|---|
+| `0` | `char[4]` | `magic` | ASCII `"OSMM"` |
+| `4` | `uint32` | `version` | `1` (static) or `2` (skeletal) |
+| `8` | `uint32` | `vertex_count` | Number of vertices (`>= 1`) |
+| `12` | `uint32` | `index_count` | Triangle index count (`>= 3`, multiple of 3) |
+| `16` | `uint32` | `joint_count` | v2 only: `1..64` joints |
+| `20` | `uint32` | `clip_count` | v2 only: count of NUL-terminated clip name entries |
+| `24` | `float32[]` | `positions` | SoA `3 * vertex_count` floats |
+| — | `float32[]` | `normals` | SoA `3 * vertex_count` floats |
+| — | `float32[]` | `uvs` | SoA `2 * vertex_count` floats |
+| — | `uint32[]` | `indices` | `index_count` triangle indices |
+| — | `uint8[4][]` | `bone_idx` | v2 only: `4 * vertex_count` joint indices (`< joint_count`) |
+| — | `uint8[4][]` | `bone_wt` | v2 only: `4 * vertex_count` normalized weights summing strictly to `255` per vertex |
+| — | `Joint[]` | `joints` | v2 only: `joint_count` records of `char name[32]` + `int16 parent_index` (`-1` root) + `int16 reserved` + `float32 inv_bind[12]` (row-major 3x4) + `float32 rest_pos[3]` + `float32 rest_rot[4]` + `float32 rest_scale[3]` (`124` bytes/joint) |
+| — | `char[]` | `clip_names` | v2 only: `clip_count` NUL-terminated UTF-8 clip names matching `.osma` animations |
+
+Caps: `<= 64` joints, `<= 50,000` triangles per skeletal rig, `<= 200,000` triangles per pack, `<= 4 MB` per file, `<= 32 MB` per pack.
+
+### Persistent Storage (`osm_store_*`, API 1.3)
+
+- OpenShores host: `<hookDir>/storage/<mod.id>/`
+- Drydock Preview host: `<userData>/mod-storage/<mod.id>/`
+- Keys match `^[A-Za-z0-9_.:-]{1,96}$` (flat, no path separators, no `..`).
+- Limits: `512 KB` max per key, `8 MB` max total per mod, `1024` max keys per mod.
+
+### Frozen Flat Runtime Asset Filenames (39 files, zero subdirectories)
+
+`outfit_civilian.png`, `outfit_uniform.png`, `outfit_workwear.png`, `outfit_civilian_mask.png`, `outfit_uniform_mask.png`, `outfit_workwear_mask.png`, `anim_idle.osma`, `anim_walk.osma`, `anim_run.osma`, `anim_sit.osma`, `anim_sit_eat.osma`, `anim_work_console.osma`, `anim_work_kneel.osma`, `anim_talk_gesture.osma`, `anim_talk_nod.osma`, `anim_salute.osma`, `anim_brace.osma`, `anim_sleep.osma`, `anim_carry.osma`, `anim_cower.osma`, `prop_datapad.osmm`, `prop_datapad.png`, `prop_mug.osmm`, `prop_mug.png`, `prop_wrench.osmm`, `prop_wrench.png`, `prop_crate.osmm`, `prop_crate.png`, `rig_service_droid.osmm`, `rig_service_droid.png`, `audio_murmur_ship.wav`, `audio_murmur_cantina.wav`, `audio_murmur_plaza.wav`, `audio_chatter_a.wav`, `audio_chatter_b.wav`, `audio_chatter_c.wav`, `audio_step_metal.wav`, `audio_step_stone.wav`, `retarget.json`.
+
+The `vacsuit` and `armor` outfit slots default to vanilla OpenShores suit textures (`VacSuit.png`+`Vac<0..7>Helmet.png` / `PAMetal.png`+`PA<0..7>Helmet0.png`) and remain optional third-party `"npc"` pack overrides in `npc.schema.json`.
 - `displays.schema.json`: `displays.json` defining declarative data-only screens and holograms (`displays[]`, 1..32). Each entry has `kind` (`^[a-z][a-z0-9_]{0,31}$`, no hyphens), `name` (1–60 chars), `hologram` (bool), `background` (6-hex), `looks[]` (1..16 theme palettes with `id`, `name`, `bg`, `primary`, `accent`, `warn`, `crit`, `text`, and optional high-contrast `h` variant), `widgets[]` (1..64 normalized `[0..1]` widgets: `rect`, `label`, `bar`, `alert_banner`, `system_list`, `shield_ring`, `image` PNG decoded via `osm_image_decode`), and optional `projection` (`height_ft`, `spin_dps`, `opacity`, `tilt_deg`). Label widgets support telemetry placeholders: `{hull_pct}`, `{shield_pct}`, `{alert}`, `{ftl}`, `{power}`, `{fuel}`, and `{capacitor}`.
 - `index.schema.json`: curated GitHub catalog verified with `index.sig` (P-256), with platform-keyed `hooks.win32` (PE `TimeDateStamp`s) and `hooks.linux` (ELF `NT_GNU_BUILD_ID`s).
 
@@ -159,7 +209,7 @@ One line: the base64 of 64 bytes, an ECDSA signature on curve P-256 over the SHA
 
 A mod or pack is **signed** when the signature matches any trusted collaborator P-256 key (`drydock-official` or `openshores-hooks`) and every file in `files` matches its SHA-256; **not signed** without `mod.sig`; and **broken** otherwise. Broken mods/packs never load. Unsigned mods/packs run in Preview and on RFC1918 allowlisted local servers only.
 
-# Tags (API 1.2)
+# Tags (API 1.2 / 1.3)
 
 A part's group name can carry whitespace-separated tags from independent families: `display`, `anim`, `light`, `model`, and the reserved custom namespace `x`. Total `PartHeader.group` / `OsmTaggedPart.group` budget is **127 UTF-8 bytes** (+ NUL in `char group[128]`). When authoring parts for the game's own editor UI, keep display/group names within the **30-character** editor name limit where compatibility with in-game renaming is required.
 
@@ -248,7 +298,7 @@ All speed and range tokens are non-negative integers with at least 1 digit (`0`.
 
 Parsers scan whitespace-separated `#osd` / `#osm` tokens independently for each family (`display`, `anim`, `light`, `model`, and `x`). A malformed token in `anim`, `light`, `model`, or `x` is ignored for that family only and never blocks a valid display tag (or another family's tag) on the same part. Within the `display` family, API 1.0's rule stands: the first display token wins, and a malformed display token refuses later display tokens. Trailing punctuation (`,`, `;`, `)`) is trimmed before matching. `cases/tags.json` has examples.
 
-# Events (API 1.2)
+# Events (API 1.3)
 
 Events come from two copies of a ship's data, one after the other. A thing counts only where both copies know it (`has`). In this order:
 
@@ -263,5 +313,6 @@ Events come from two copies of a ship's data, one after the other. A thing count
 9. **landed** (`9`), **took off** (`10`), **FTL on** (`11`), **FTL off** (`12`).
 10. **API 1.1 threshold/warning events**: **missile incoming** (`13`, strictly enemy missiles preferring `OSM_COMES_AT_US`), **hull threshold** (`14`: 75/50/25/10 — multi-threshold firing emits every crossed threshold in descending order), **system threshold** (`15`: 50/25/0 — multi-threshold firing emits every crossed threshold in descending order), **power low** (`16`), **fuel low** (`17`), **life support low** (`18`).
 11. **API 1.2 combat & ship-state events**: **weapons fired** (`19`), **turrets fired** (`20`), **under fire** (`21`), **air lost** (`22`), **power lost** (`23`), **fire** (`24`), **shields up** (`25`), **shields off** (`26`).
+12. **API 1.3 UI events**: **interact** (`27`), **UI choice** (`28`) — dispatched to mods holding `ui` even without `events`.
 
 Events `19`–`20` require the player to be aboard and seated at a station; events `21`–`26` require the player to be aboard. A shield side counts only while shields are on in both copies. Contacts count only where both copies share the same non-zero source. The first copy of a ship makes no events. `cases/events.json` has examples.

@@ -42,7 +42,8 @@ bool fits(const QString& text, const char* form)
 
 bool isValidPackType(const QString& pt)
 {
-    return pt == QLatin1String("voice") || pt == QLatin1String("klaxon") || pt == QLatin1String("models") || pt == QLatin1String("displays");
+    return pt == QLatin1String("voice") || pt == QLatin1String("klaxon") || pt == QLatin1String("models") ||
+           pt == QLatin1String("displays") || pt == QLatin1String("npc");
 }
 
 bool isValidModIcon(const QString& icon)
@@ -173,6 +174,14 @@ uint32_t useOf(const QString& word)
         return UseMusic;
     if (word == QLatin1String("files"))
         return UseFiles;
+    if (word == QLatin1String("actors"))
+        return UseActors;
+    if (word == QLatin1String("world"))
+        return UseWorld;
+    if (word == QLatin1String("ui"))
+        return UseUi;
+    if (word == QLatin1String("storage"))
+        return UseStorage;
     return 0;
 }
 
@@ -216,7 +225,15 @@ Manifest read(const QJsonObject& in)
         wrong(QStringLiteral("kind"), "must be \"mod\" or \"assets\"");
     }
 
-    // Optional API 1.1 "pack_type": "voice" | "klaxon" | "models" | "displays".
+    // Optional API 1.3 "default_enabled": boolean (default true).
+    const QJsonValue defaultEnabledVal = in.value(QStringLiteral("default_enabled"));
+    if (!defaultEnabledVal.isUndefined()) {
+        if (!defaultEnabledVal.isBool())
+            wrong(QStringLiteral("default_enabled"), "isn't true or false");
+        m.defaultEnabled = defaultEnabledVal.toBool();
+    }
+
+    // Optional API 1.1 "pack_type": "voice" | "klaxon" | "models" | "displays" | "npc".
     const QJsonValue packTypeVal = in.value(QStringLiteral("pack_type"));
     if (!packTypeVal.isUndefined()) {
         if (!packTypeVal.isString())
@@ -267,6 +284,15 @@ Manifest read(const QJsonObject& in)
             once(itemIds, id, where);
             words(o, "name", inside, 60);
             words(o, "description", inside, 240);
+            bool isRuntimeHidden = false;
+            if (QLatin1String(key) == QLatin1String("objects")) {
+                const QJsonValue rhVal = o.value(QStringLiteral("runtime_hidden"));
+                if (!rhVal.isUndefined()) {
+                    if (!rhVal.isBool())
+                        wrong(inside + QStringLiteral("runtime_hidden"), "isn't true or false");
+                    isRuntimeHidden = rhVal.toBool();
+                }
+            }
             const QString cat = field(o, "category", inside).toString();
             if (!isValidModCategory(cat))
                 wrong(inside + QStringLiteral("category"), "isn't a known category");
@@ -287,6 +313,10 @@ Manifest read(const QJsonObject& in)
                        family != QLatin1String("light") && family != QLatin1String("model")) {
                 wrong(inside + QStringLiteral("tag.family"), "isn't a known tag family");
             }
+            if (isRuntimeHidden && family != QLatin1String("custom"))
+                wrong(inside + QStringLiteral("runtime_hidden"), "requires tag.family \"custom\"");
+            if (isRuntimeHidden && !prefix.isEmpty() && !m.runtimeHiddenPrefixes.contains(prefix))
+                m.runtimeHiddenPrefixes.append(prefix);
             const QJsonValue paramsVal = o.value(QStringLiteral("params"));
             if (!paramsVal.isUndefined()) {
                 if (!paramsVal.isArray() || paramsVal.toArray().size() > 16)
@@ -415,8 +445,8 @@ Manifest read(const QJsonObject& in)
     }
 
     const QJsonObject files = object(field(in, "files", top), QStringLiteral("files"));
-    if (files.size() > 256)
-        wrong(QStringLiteral("files"), "has more than 256");
+    if (files.size() > 512)
+        wrong(QStringLiteral("files"), "has more than 512");
     for (auto f = files.begin(); f != files.end(); ++f) {
         if (!fits(f.key(), kFile) || !fits(f.value().toString(), kSha256))
             wrong(QStringLiteral("files"), "has one that isn't of the right form");

@@ -1,11 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "models.json",
-  "description": "Defines multi-piece rigged 3D part assemblies inside a models asset pack (max 100,000 triangles and 16 MB unpacked bytes per pack).",
+  "description": "Defines static or skeletal (.osmm v2) multi-piece 3D rigs inside a models or npc asset pack (max 200,000 triangles and 32 MB unpacked bytes per pack; <= 64 joints and <= 50,000 triangles per skeletal rig).",
   "type": "object",
   "additionalProperties": false,
   "required": ["rigs"],
   "properties": {
+    "rig_version": { "enum": [1, 2] },
+    "joints_max": { "type": "integer", "minimum": 1, "maximum": 64 },
     "rigs": {
       "type": "array",
       "minItems": 1,
@@ -17,6 +19,12 @@
         "properties": {
           "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
           "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+          "rig_version": { "enum": [1, 2] },
+          "clips": {
+            "type": "array",
+            "maxItems": 64,
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" }
+          },
           "nodes": {
             "type": "array",
             "minItems": 1,

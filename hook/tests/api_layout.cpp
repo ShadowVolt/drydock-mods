@@ -3,6 +3,9 @@
 // while checking API 1.1 trailing fields against cases/layout.json.
 // By hand, from this folder:   g++ -std=c++17 -Wall -Wextra -I../../api api_layout.cpp -o <somewhere>/api_layout && api_layout
 // With --json it prints cases/layout.json, which Drydock's side is held to.
+#define OSM_HAS_SHIP_DRAW
+#define OSM_HAS_WORLD_TICK
+#define OSM_HAS_BUILDING_DRAW
 #define OSM_MAIN
 #include "osm.h"
 
@@ -12,6 +15,9 @@
 
 OSM_NO_DISPLAYS
 OSM_NO_EVENTS
+OSM_NO_SHIP_DRAW
+OSM_NO_WORLD_TICK
+OSM_NO_BUILDING_DRAW
 int osm_mod_start(void) { return 1; }
 void osm_mod_stop(void) {}
 
@@ -32,7 +38,7 @@ struct Row {
 #define TEXT(S, f, should) {#S, #f, "text", sizeof(S::f), offsetof(S, f), sizeof(S::f), should}
 
 const Row kRows[] = {
-    SIZE(OsmShipState, 448),
+    SIZE(OsmShipState, 600),
     U32(OsmShipState, size, 0),
     U32(OsmShipState, has, 4),
     U32(OsmShipState, alert, 8),
@@ -74,6 +80,18 @@ const Row kRows[] = {
     U32(OsmShipState, warp_setting, 376),
     U32(OsmShipState, burning, 380),
     TEXT(OsmShipState, place, 384),
+    U32(OsmShipState, crew_capacity, 448),
+    U32(OsmShipState, empire_id, 452),
+    TEXT(OsmShipState, dominant_species, 456),
+    U32(OsmShipState, ship_structure, 520),
+    U32(OsmShipState, ship_flags, 524),
+    F32(OsmShipState, trade_range_ft, 528),
+    U32(OsmShipState, park_spacecraft, 532),
+    F32(OsmShipState, repair_secs, 536),
+    F32(OsmShipState, cargo_used, 540),
+    F32(OsmShipState, cargo_cap, 544),
+    U32(OsmShipState, parent_ship, 548),
+    F32(OsmShipState, to_parent, 552),
 
     SIZE(OsmContact, 172),
     U32(OsmContact, id, 0),
@@ -200,6 +218,222 @@ const Row kRows[] = {
     U32(OsmMapLane, from, 0),
     U32(OsmMapLane, to, 4),
     U32(OsmMapLane, explored, 8),
+
+    /* API 1.3 structs */
+    SIZE(OsmArchetypeDesc, 344),
+    TEXT(OsmArchetypeDesc, species_key, 0),
+    U32(OsmArchetypeDesc, dna_hash, 64),
+    U32(OsmArchetypeDesc, chroma, 68),
+    U32(OsmArchetypeDesc, outfit_kind, 72),
+    U32(OsmArchetypeDesc, accent_rgba_primary, 76),
+    U32(OsmArchetypeDesc, accent_rgba_secondary, 80),
+    F32(OsmArchetypeDesc, body_scale_hint, 84),
+    TEXT(OsmArchetypeDesc, custom_pack_id, 88),
+    TEXT(OsmArchetypeDesc, custom_rig_file, 152),
+    TEXT(OsmArchetypeDesc, outfit_pack_id, 216),
+    TEXT(OsmArchetypeDesc, outfit_tex_file, 280),
+
+    SIZE(OsmActorInstance, 112),
+    U32(OsmActorInstance, actor_id, 0),
+    U32(OsmActorInstance, archetype, 4),
+    F32(OsmActorInstance, xform, 8),
+    U32(OsmActorInstance, clip_a, 56),
+    U32(OsmActorInstance, clip_b, 60),
+    F32(OsmActorInstance, phase_a, 64),
+    F32(OsmActorInstance, phase_b, 68),
+    F32(OsmActorInstance, blend, 72),
+    F32(OsmActorInstance, head_yaw, 76),
+    F32(OsmActorInstance, head_pitch, 80),
+    U32(OsmActorInstance, tint_rgba, 84),
+    F32(OsmActorInstance, light, 88),
+    U32(OsmActorInstance, prop_mesh, 104),
+    U32(OsmActorInstance, flags, 108),
+
+    SIZE(OsmFloorSample, 100),
+    U32(OsmFloorSample, size, 0),
+    F32(OsmFloorSample, floor_z, 4),
+    F32(OsmFloorSample, normal, 8),
+    F32(OsmFloorSample, ceiling_z, 20),
+    U32(OsmFloorSample, room_id, 24),
+    TEXT(OsmFloorSample, room_name, 28),
+    U32(OsmFloorSample, in_gravity_well, 92),
+    U32(OsmFloorSample, has_floor, 96),
+
+    SIZE(OsmWalkRoom, 128),
+    U32(OsmWalkRoom, room_id, 0),
+    TEXT(OsmWalkRoom, name, 4),
+    U32(OsmWalkRoom, room_type, 68),
+    U32(OsmWalkRoom, access, 72),
+    U32(OsmWalkRoom, gravity_type, 76),
+    F32(OsmWalkRoom, gravity_up, 80),
+    F32(OsmWalkRoom, air, 92),
+    U32(OsmWalkRoom, light_state, 96),
+    U32(OsmWalkRoom, sunlit, 100),
+    F32(OsmWalkRoom, bbox_min, 104),
+    F32(OsmWalkRoom, bbox_max, 116),
+
+    SIZE(OsmWalkEdge, 108),
+    U32(OsmWalkEdge, edge_id, 0),
+    U32(OsmWalkEdge, edge_kind, 4),
+    U32(OsmWalkEdge, from_room, 8),
+    U32(OsmWalkEdge, to_room, 12),
+    U32(OsmWalkEdge, part_id, 16),
+    F32(OsmWalkEdge, p0, 20),
+    F32(OsmWalkEdge, p1, 32),
+    U32(OsmWalkEdge, access, 44),
+    U32(OsmWalkEdge, open, 48),
+    U32(OsmWalkEdge, locked, 52),
+    U32(OsmWalkEdge, lift_id, 56),
+    U32(OsmWalkEdge, stop_index, 60),
+    TEXT(OsmWalkEdge, stop_name, 64),
+    F32(OsmWalkEdge, gravity_up, 96),
+
+    SIZE(OsmWalkSpot, 68),
+    U32(OsmWalkSpot, spot_id, 0),
+    U32(OsmWalkSpot, spot_kind, 4),
+    U32(OsmWalkSpot, room_id, 8),
+    U32(OsmWalkSpot, part_id, 12),
+    F32(OsmWalkSpot, pos, 16),
+    F32(OsmWalkSpot, facing, 28),
+    U32(OsmWalkSpot, posture, 40),
+    U32(OsmWalkSpot, occupied, 44),
+    F32(OsmWalkSpot, gravity_up, 48),
+    U32(OsmWalkSpot, berth_type, 60),
+    U32(OsmWalkSpot, flags, 64),
+
+    SIZE(OsmRosterEntry, 148),
+    U32(OsmRosterEntry, berth_id, 0),
+    U32(OsmRosterEntry, occ_id, 4),
+    TEXT(OsmRosterEntry, occ_name, 8),
+    U32(OsmRosterEntry, berth_type, 72),
+    U32(OsmRosterEntry, role, 76),
+    TEXT(OsmRosterEntry, species_key, 80),
+    U32(OsmRosterEntry, flags, 144),
+
+    SIZE(OsmCityInfo, 200),
+    U32(OsmCityInfo, size, 0),
+    U32(OsmCityInfo, settlement_kind, 4),
+    U32(OsmCityInfo, capitol_id, 8),
+    U32(OsmCityInfo, empire_id, 12),
+    TEXT(OsmCityInfo, name, 16),
+    TEXT(OsmCityInfo, resident_species, 80),
+    U32(OsmCityInfo, residents, 144),
+    U32(OsmCityInfo, employed, 148),
+    U32(OsmCityInfo, has_morale, 152),
+    F32(OsmCityInfo, morale_x100, 156),
+    U32(OsmCityInfo, has_air, 160),
+    U32(OsmCityInfo, power_short, 164),
+    F32(OsmCityInfo, sun_elev_rad, 168),
+    F32(OsmCityInfo, sun_level, 172),
+    U32(OsmCityInfo, wx_condition, 176),
+    U32(OsmCityInfo, hazard_kind, 180),
+    F32(OsmCityInfo, wind_fps, 184),
+    U32(OsmCityInfo, flags, 196),
+
+    SIZE(OsmBuildingInfo, 196),
+    U32(OsmBuildingInfo, handle, 0),
+    U32(OsmBuildingInfo, industry_type, 4),
+    U32(OsmBuildingInfo, capitol_id, 8),
+    U32(OsmBuildingInfo, empire_id, 12),
+    U32(OsmBuildingInfo, platform_id, 16),
+    U32(OsmBuildingInfo, enclosure_id, 20),
+    U32(OsmBuildingInfo, is_military, 24),
+    U32(OsmBuildingInfo, is_undersea, 28),
+    U32(OsmBuildingInfo, design_loaded, 32),
+    U32(OsmBuildingInfo, under_construction, 36),
+    U32(OsmBuildingInfo, residents, 40),
+    U32(OsmBuildingInfo, workers, 44),
+    F32(OsmBuildingInfo, transform, 48),
+    F32(OsmBuildingInfo, site_min, 96),
+    F32(OsmBuildingInfo, site_max, 108),
+    F32(OsmBuildingInfo, hull_min, 120),
+    F32(OsmBuildingInfo, hull_max, 132),
+    U32(OsmBuildingInfo, entrance_count, 144),
+    F32(OsmBuildingInfo, entrances, 148),
+
+    SIZE(OsmRoadSegment, 44),
+    U32(OsmRoadSegment, road_type, 0),
+    U32(OsmRoadSegment, flags, 4),
+    F32(OsmRoadSegment, width_ft, 8),
+    F32(OsmRoadSegment, start_alt_msl, 12),
+    F32(OsmRoadSegment, end_alt_msl, 16),
+    F32(OsmRoadSegment, start_xyz, 20),
+    F32(OsmRoadSegment, end_xyz, 32),
+
+    SIZE(OsmFenceSegment, 36),
+    U32(OsmFenceSegment, platform_id, 0),
+    U32(OsmFenceSegment, enclosure_id, 4),
+    F32(OsmFenceSegment, height_ft, 8),
+    F32(OsmFenceSegment, start_xyz, 12),
+    F32(OsmFenceSegment, end_xyz, 24),
+
+    SIZE(OsmSurfaceSample, 88),
+    U32(OsmSurfaceSample, size, 0),
+    U32(OsmSurfaceSample, has_surface, 4),
+    U32(OsmSurfaceSample, surface_kind, 8),
+    U32(OsmSurfaceSample, pavement_type, 12),
+    U32(OsmSurfaceSample, platform_id, 16),
+    F32(OsmSurfaceSample, alt_msl, 20),
+    F32(OsmSurfaceSample, sea_depth_ft, 24),
+    F32(OsmSurfaceSample, surface_xyz, 28),
+    F32(OsmSurfaceSample, normal, 40),
+    F32(OsmSurfaceSample, north, 52),
+    F32(OsmSurfaceSample, east, 64),
+    F32(OsmSurfaceSample, up, 76),
+
+    SIZE(OsmWorldFrame, 56),
+    U32(OsmWorldFrame, size, 0),
+    U32(OsmWorldFrame, world_id, 4),
+    U32(OsmWorldFrame, world_kind, 8),
+    F32(OsmWorldFrame, radius_ft, 12),
+    F32(OsmWorldFrame, utc_s, 16),
+    F32(OsmWorldFrame, sun_phase, 20),
+    U32(OsmWorldFrame, in_enclosure, 24),
+    F32(OsmWorldFrame, ambient_rgb, 28),
+    F32(OsmWorldFrame, fog_density, 40),
+    F32(OsmWorldFrame, fog_rgb, 44),
+
+    SIZE(OsmServerActor, 116),
+    U32(OsmServerActor, atom_id, 0),
+    U32(OsmServerActor, parent_kind, 4),
+    U32(OsmServerActor, parent_handle, 8),
+    F32(OsmServerActor, pos, 12),
+    F32(OsmServerActor, yaw, 24),
+    F32(OsmServerActor, speed, 28),
+    U32(OsmServerActor, npc_role, 32),
+    U32(OsmServerActor, station_id, 36),
+    U32(OsmServerActor, posture, 40),
+    TEXT(OsmServerActor, species_key, 44),
+    U32(OsmServerActor, chroma, 108),
+    U32(OsmServerActor, flags, 112),
+
+    SIZE(OsmActorCue, 156),
+    U32(OsmActorCue, flags, 0),
+    TEXT(OsmActorCue, bubble_text, 4),
+    F32(OsmActorCue, bubble_duration_s, 132),
+    F32(OsmActorCue, glance_dir, 136),
+    U32(OsmActorCue, has_glance, 148),
+    U32(OsmActorCue, idle_hint, 152),
+
+    SIZE(OsmPlayerView, 116),
+    U32(OsmPlayerView, size, 0),
+    U32(OsmPlayerView, parent_kind, 4),
+    U32(OsmPlayerView, parent_handle, 8),
+    F32(OsmPlayerView, pos, 12),
+    F32(OsmPlayerView, eye, 24),
+    F32(OsmPlayerView, look, 36),
+    TEXT(OsmPlayerView, room_name, 48),
+    U32(OsmPlayerView, flags, 112),
+
+    SIZE(OsmDialogueCard, 656),
+    U32(OsmDialogueCard, size, 0),
+    U32(OsmDialogueCard, actor_id, 4),
+    TEXT(OsmDialogueCard, speaker, 8),
+    TEXT(OsmDialogueCard, subtitle, 72),
+    TEXT(OsmDialogueCard, body, 136),
+    U32(OsmDialogueCard, choice_count, 392),
+    TEXT(OsmDialogueCard, choices, 396),
+    U32(OsmDialogueCard, flags, 652),
 };
 
 void json()
@@ -235,10 +469,15 @@ int main(int argc, char** argv)
         }
         end = r.field ? r.is + r.bytes : 0;
     }
-    // Check 1.0/1.1 prefix boundaries and API 1.2 function table sizes.
+    // Check 1.0/1.1/1.2 prefix boundaries and API 1.3 function table sizes.
     if (offsetof(OsmHost, log) != 8 + sizeof(void*) || offsetof(OsmHost, ship_pace) != 8 + 26 * sizeof(void*) ||
-        offsetof(OsmHost, rooms) != 8 + 52 * sizeof(void*) || sizeof(OsmHost) != 8 + 70 * sizeof(void*) ||
-        offsetof(OsmMod, ship_draw) != 8 + 6 * sizeof(void*) || sizeof(OsmMod) != 8 + 7 * sizeof(void*)) {
+        offsetof(OsmHost, rooms) != 8 + 52 * sizeof(void*) ||
+        offsetof(OsmHost, archetype_from_species) != 8 + 70 * sizeof(void*) ||
+        sizeof(OsmHost) != 8 + 104 * sizeof(void*) ||
+        offsetof(OsmMod, ship_draw) != 8 + 6 * sizeof(void*) ||
+        offsetof(OsmMod, world_tick) != 8 + 7 * sizeof(void*) ||
+        offsetof(OsmMod, building_draw) != 8 + 8 * sizeof(void*) ||
+        sizeof(OsmMod) != 8 + 9 * sizeof(void*)) {
         std::printf("the tables of functions have changed\n");
         wrong++;
     }
@@ -256,6 +495,6 @@ int main(int argc, char** argv)
             wrong++;
         }
     }
-    std::printf(wrong ? "api_layout: %d wrong\n" : "api_layout: %d wrong, all as in version 1.2\n", wrong);
+    std::printf(wrong ? "api_layout: %d wrong\n" : "api_layout: %d wrong, all as in version 1.3\n", wrong);
     return wrong != 0;
 }

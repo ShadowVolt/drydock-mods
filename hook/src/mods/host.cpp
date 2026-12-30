@@ -73,6 +73,10 @@ const char* nameOf(Use use)
     case UseCombat: return "combat";
     case UseMusic: return "music";
     case UseFiles: return "files";
+    case UseActors: return "actors";
+    case UseWorld: return "world";
+    case UseUi: return "ui";
+    case UseStorage: return "storage";
     }
     return "?";
 }
@@ -83,8 +87,8 @@ const char* const kManyIndices = "a scene has more than 40,000 triangles";
 const char* const kLargePicture = "a finished picture is more than 2,048 pixels wide or high";
 static_assert(limits::kSteps == 4000 && limits::kPoints == 20000 && limits::kIndices == 120000 && limits::kPixels == 2048, "the lines above say the limits");
 
-constexpr uint32_t kMaxDecodedDim = 1024u;
-constexpr uint64_t kMaxDecodedBytes = 4194304ull; // 1024 * 1024 * 4
+constexpr uint32_t kMaxDecodedDim = 2048u;
+constexpr uint64_t kMaxDecodedBytes = 16777216ull; // 2048 * 2048 * 4
 constexpr uint32_t kMaxPngInputBytes = 16u * 1024u * 1024u;
 
 uint32_t readBe32(const uint8_t* p)
@@ -416,7 +420,11 @@ struct Host::Calls
     static void shipPace(void* self, OsmShip ship, uint32_t timesASecond)
     {
         Host* h = of(self);
-        if (!h->may(UseEffects, "osm_ship_pace") || !ship)
+        if (!(h->m_mod.uses & (UseEffects | UseActors | UseWorld | UseUi | UseStorage))) {
+            h->once(QStringLiteral("osm_ship_pace does nothing, because none of \"effects\", \"actors\", \"world\", \"ui\", or \"storage\" is in uses in mod.json"));
+            return;
+        }
+        if (!ship)
             return;
         QMutexLocker locked(&h->m_lock);
         h->m_shipPaces.insert(ship, std::min(std::max(timesASecond, 1u), limits::kMostPace));
@@ -890,6 +898,301 @@ struct Host::Calls
         return h->m_needs.audio->isPlaying(voice) ? 1 : 0;
     }
 
+    // ---- API 1.3 trailing calls (33 slots)
+
+    static OsmArchetype archetypeFromSpecies(void* self, const OsmArchetypeDesc* desc)
+    {
+        Host* h = of(self);
+        if (!h->may(UseActors, "osm_archetype_from_species") || !h->m_needs.actors || !desc)
+            return 0;
+        return h->m_needs.actors->archetypeFromSpecies(h->m_mod.id, desc);
+    }
+
+    static uint32_t archetypeReady(void* self, OsmArchetype arch)
+    {
+        Host* h = of(self);
+        if (!h->may(UseActors, "osm_archetype_ready") || !h->m_needs.actors || !arch)
+            return 0;
+        return h->m_needs.actors->archetypeReady(h->m_mod.id, arch);
+    }
+
+    static void archetypeFree(void* self, OsmArchetype arch)
+    {
+        Host* h = of(self);
+        if (!h->may(UseActors, "osm_archetype_free") || !h->m_needs.actors || !arch)
+            return;
+        h->m_needs.actors->archetypeFree(h->m_mod.id, arch);
+    }
+
+    static OsmClip clipLoad(void* self, const char* packId, const char* file)
+    {
+        Host* h = of(self);
+        if (!h->may(UseActors, "osm_clip_load") || !h->m_needs.actors || !file)
+            return 0;
+        return h->m_needs.actors->clipLoad(h->m_mod.id, packId ? textOf(packId) : QString(), textOf(file));
+    }
+
+    static bool validBatchOut(const void* out, uint32_t stride, uint32_t most, uint32_t minStride = 1u)
+    {
+        if (!out)
+            return most == 0;
+        if (!most)
+            return true;
+        if (stride < minStride)
+            return false;
+        return most <= std::numeric_limits<uint32_t>::max() / stride;
+    }
+
+    static uint32_t actorsSubmit(void* self, uint32_t frameKind, uint32_t frameHandle, const OsmActorInstance* list, uint32_t stride, uint32_t count)
+    {
+        Host* h = of(self);
+        if (!h->may(UseActors, "osm_actors_submit") || !h->m_needs.actors || !list || !count ||
+            stride < sizeof(uint32_t) || count > std::numeric_limits<uint32_t>::max() / stride)
+            return 0;
+        const bool syncAnchors = h->m_needs.npcHud && (h->m_mod.uses & UseUi);
+        QVector<draw::Actors::AcceptedAnchor> acceptedAnchors;
+        const uint32_t accepted = h->m_needs.actors->submit(h->m_mod.id, frameKind, frameHandle, list, stride, count,
+                                                            syncAnchors ? &acceptedAnchors : nullptr);
+        if (syncAnchors && !acceptedAnchors.isEmpty()) {
+            const QString roomKey = QStringLiteral("%1:%2").arg(frameKind).arg(frameHandle);
+            for (const draw::Actors::AcceptedAnchor& a : qAsConst(acceptedAnchors))
+                h->m_needs.npcHud->setActorAnchorForMod(h->m_mod.id, a.actorId, a.pos, roomKey);
+        }
+        return accepted;
+    }
+
+    static uint32_t shipWalkRooms(void* self, OsmShip ship, OsmWalkRoom* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_ship_walk_rooms") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->shipWalkRooms(ship, out, stride, most);
+    }
+
+    static uint32_t shipWalkEdges(void* self, OsmShip ship, OsmWalkEdge* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_ship_walk_edges") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->shipWalkEdges(ship, out, stride, most);
+    }
+
+    static uint32_t shipWalkSpots(void* self, OsmShip ship, OsmWalkSpot* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_ship_walk_spots") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->shipWalkSpots(ship, out, stride, most);
+    }
+
+    static uint32_t shipFloorSample(void* self, OsmShip ship, const float at[3], const float up[3], OsmFloorSample* out)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_ship_floor_sample") || !h->m_needs.worldNav || !at || !up || !out || out->size < sizeof(uint32_t))
+            return 0;
+        return h->m_needs.worldNav->shipFloorSample(ship, at, up, out);
+    }
+
+    static uint32_t shipRoster(void* self, OsmShip ship, OsmRosterEntry* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_ship_roster") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->shipRoster(ship, out, stride, most);
+    }
+
+    static uint32_t cityInfo(void* self, OsmCityInfo* out)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_city_info") || !h->m_needs.worldNav || !out || out->size < sizeof(uint32_t))
+            return 0;
+        return h->m_needs.worldNav->cityInfo(out);
+    }
+
+    static uint32_t cityBuildings(void* self, OsmBuildingInfo* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_city_buildings") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->cityBuildings(out, stride, most);
+    }
+
+    static uint32_t worldRoads(void* self, OsmRoadSegment* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_world_roads") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->worldRoads(out, stride, most);
+    }
+
+    static uint32_t cityFences(void* self, OsmFenceSegment* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_city_fences") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->cityFences(out, stride, most);
+    }
+
+    static uint32_t buildingWalkRooms(void* self, OsmBuilding building, OsmWalkRoom* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_building_walk_rooms") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->buildingWalkRooms(building, out, stride, most);
+    }
+
+    static uint32_t buildingWalkEdges(void* self, OsmBuilding building, OsmWalkEdge* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_building_walk_edges") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->buildingWalkEdges(building, out, stride, most);
+    }
+
+    static uint32_t buildingWalkSpots(void* self, OsmBuilding building, OsmWalkSpot* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_building_walk_spots") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->buildingWalkSpots(building, out, stride, most);
+    }
+
+    static uint32_t buildingPartsTagged(void* self, OsmBuilding building, const char* tag, OsmTaggedPart* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_building_parts_tagged") || !h->m_needs.worldNav || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.worldNav->buildingPartsTagged(building, textOf(tag), out, stride, most);
+    }
+
+    static uint32_t worldSurfaceSample(void* self, const float at[3], float refAltMsl, uint32_t platformHint, OsmSurfaceSample* out)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_world_surface_sample") || !h->m_needs.worldNav || !at || !out || out->size < sizeof(uint32_t))
+            return 0;
+        return h->m_needs.worldNav->worldSurfaceSample(at, refAltMsl, platformHint, out);
+    }
+
+    static uint32_t worldFrame(void* self, OsmWorldFrame* out)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_world_frame") || !h->m_needs.worldNav || !out || out->size < sizeof(uint32_t))
+            return 0;
+        return h->m_needs.worldNav->worldFrame(out);
+    }
+
+    static uint32_t serverActors(void* self, OsmServerActor* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseActors, "osm_server_actors") || !h->m_needs.serverActors || !validBatchOut(out, stride, most, sizeof(uint32_t)))
+            return 0;
+        return h->m_needs.serverActors->list(out, stride, most);
+    }
+
+    static uint32_t serverActorCue(void* self, uint32_t atomId, const OsmActorCue* cue)
+    {
+        Host* h = of(self);
+        if (!h->may(UseActors, "osm_server_actor_cue") || !h->m_needs.serverActors || !cue)
+            return 0;
+        return h->m_needs.serverActors->cue(h->m_mod.id, atomId, cue);
+    }
+
+    static uint32_t serverWalkerMode(void* self, uint32_t mode)
+    {
+        Host* h = of(self);
+        if (!h->may(UseActors, "osm_server_walker_mode") || !h->m_needs.serverActors)
+            return 0;
+        return h->m_needs.serverActors->setWalkerMode(h->m_mod.id, mode);
+    }
+
+    static uint32_t playerView(void* self, OsmPlayerView* out)
+    {
+        Host* h = of(self);
+        if (!h->may(UseUi, "osm_player_view") || !h->m_needs.playerInput || !out || out->size < sizeof(uint32_t))
+            return 0;
+        return h->m_needs.playerInput->playerView(out);
+    }
+
+    static uint32_t speechBubble(void* self, uint32_t actorId, const char* text, float durationS, uint32_t style)
+    {
+        Host* h = of(self);
+        if (!h->may(UseUi, "osm_speech_bubble") || !h->m_needs.npcHud)
+            return 0;
+        return h->m_needs.npcHud->speechBubble(h->m_mod.id, actorId, textOf(text), durationS, style);
+    }
+
+    static void uiPrompt(void* self, uint32_t actorId, const char* keyLabel, const char* text)
+    {
+        Host* h = of(self);
+        if (!h->may(UseUi, "osm_ui_prompt") || !h->m_needs.npcHud)
+            return;
+        h->m_needs.npcHud->setPrompt(h->m_mod.id, actorId, textOf(keyLabel), textOf(text));
+    }
+
+    static uint32_t uiCardOpen(void* self, const OsmDialogueCard* card)
+    {
+        Host* h = of(self);
+        if (!h->may(UseUi, "osm_ui_card_open") || !h->m_needs.npcHud || !card || card->size < sizeof(uint32_t))
+            return 0;
+        return h->m_needs.npcHud->openCard(h->m_mod.id, card);
+    }
+
+    static void uiCardClose(void* self)
+    {
+        Host* h = of(self);
+        if (!h->may(UseUi, "osm_ui_card_close") || !h->m_needs.npcHud)
+            return;
+        h->m_needs.npcHud->closeCard(h->m_mod.id);
+    }
+
+    static uint32_t storeGet(void* self, const char* key, uint8_t* out, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseStorage, "osm_store_get") || !h->m_needs.storage || !key)
+            return 0;
+        return h->m_needs.storage->get(h->m_mod.id, textOf(key), out, most);
+    }
+
+    static uint32_t storeSet(void* self, const char* key, const uint8_t* data, uint32_t len)
+    {
+        Host* h = of(self);
+        if (!h->may(UseStorage, "osm_store_set") || !h->m_needs.storage || !key)
+            return 0;
+        return h->m_needs.storage->set(h->m_mod.id, textOf(key), data, len);
+    }
+
+    static uint32_t storeDel(void* self, const char* key)
+    {
+        Host* h = of(self);
+        if (!h->may(UseStorage, "osm_store_del") || !h->m_needs.storage || !key)
+            return 0;
+        return h->m_needs.storage->del(h->m_mod.id, textOf(key));
+    }
+
+    static uint32_t storeList(void* self, const char* prefix, char* out, uint32_t stride, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseStorage, "osm_store_list") || !h->m_needs.storage || !validBatchOut(out, stride, most, 2u))
+            return 0;
+        return h->m_needs.storage->list(h->m_mod.id, prefix ? textOf(prefix) : QString(), out, stride, most);
+    }
+
+    static uint32_t soundPlayIn(void* self, OsmSound sound, uint32_t frameKind, uint32_t frameHandle, const float at[3], float gain, float pitch, uint32_t flags)
+    {
+        Host* h = of(self);
+        if (!h->may(UseAudio, "osm_sound_play_in") || !h->m_needs.audio)
+            return 0;
+        return h->m_needs.audio->playIn(h->m_mod.id, sound, frameKind, frameHandle, at, gain, pitch, flags);
+    }
+
+    static uint32_t empirePersonName(void* self, uint32_t empireId, uint32_t seed, uint32_t sex, char* out, uint32_t most)
+    {
+        Host* h = of(self);
+        if (!h->may(UseWorld, "osm_empire_person_name") || !h->m_needs.worldNav || !out || most == 0)
+            return 0;
+        return h->m_needs.worldNav->empirePersonName(empireId, seed, sex, out, most);
+    }
+
     // ---- mixins
 
     static int mixin(void* self, const char* function, void* mine, void** next)
@@ -933,6 +1236,17 @@ Host::Host(const Manifest& mod, Needs needs) : m_mod(mod), m_needs(std::move(nee
         Calls::rooms, Calls::repairNeeds, Calls::shots, Calls::weapons, Calls::where,
         Calls::mapVersion, Calls::mapStars, Calls::mapLanes, Calls::mapRoute, Calls::mapHere, Calls::mapGalaxy,
         Calls::files, Calls::fileRead, Calls::musicPlay, Calls::musicStop, Calls::panelView, Calls::shipAboard, Calls::soundPlaying,
+        // API 1.3 trailing 33 slots
+        Calls::archetypeFromSpecies, Calls::archetypeReady, Calls::archetypeFree, Calls::clipLoad, Calls::actorsSubmit,
+        Calls::shipWalkRooms, Calls::shipWalkEdges, Calls::shipWalkSpots, Calls::shipFloorSample, Calls::shipRoster,
+        Calls::cityInfo, Calls::cityBuildings, Calls::worldRoads, Calls::cityFences,
+        Calls::buildingWalkRooms, Calls::buildingWalkEdges, Calls::buildingWalkSpots, Calls::buildingPartsTagged,
+        Calls::worldSurfaceSample, Calls::worldFrame,
+        Calls::serverActors, Calls::serverActorCue, Calls::serverWalkerMode,
+        Calls::playerView, Calls::speechBubble, Calls::uiPrompt, Calls::uiCardOpen, Calls::uiCardClose,
+        Calls::storeGet, Calls::storeSet, Calls::storeDel, Calls::storeList,
+        Calls::soundPlayIn,
+        Calls::empirePersonName,
     };
     m_native = {sizeof(OsmNative), OSM_API_VERSION, this, Calls::mixin, Calls::patch, Calls::shipOf};
 }

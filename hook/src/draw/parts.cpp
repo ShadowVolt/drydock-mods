@@ -320,6 +320,207 @@ bool Parts::isAnimatablePartType(uint32_t partType)
     return partType == kPartTypeMesh || partType == kPartTypeHull;
 }
 
+bool Parts::parseOsmm(const QByteArray& bytes, OsmmData* out, QString* why)
+{
+    auto fail = [why](const QString& msg) {
+        if (why)
+            *why = msg;
+        return false;
+    };
+    if (!out)
+        return fail(QStringLiteral("null output"));
+    *out = {};
+    if (bytes.size() < 16)
+        return fail(QStringLiteral("truncated header"));
+    if (uint64_t(bytes.size()) > uint64_t(kMaxOsmmFileBytes))
+        return fail(QStringLiteral("file exceeds 4 MiB cap"));
+
+    const char* raw = bytes.constData();
+    const uint64_t totalLen = uint64_t(bytes.size());
+    if (std::memcmp(raw, "OSMM", 4) != 0)
+        return fail(QStringLiteral("bad magic"));
+
+    auto readU32 = [raw](uint64_t off) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, raw + off, sizeof v);
+        return v;
+    };
+    auto readI16 = [raw](uint64_t off) -> int16_t {
+        int16_t v = 0;
+        std::memcpy(&v, raw + off, sizeof v);
+        return v;
+    };
+    auto readF32 = [raw](uint64_t off) -> float {
+        float v = 0.f;
+        std::memcpy(&v, raw + off, sizeof v);
+        return v;
+    };
+
+    const uint32_t version = readU32(4);
+    if (version != 1u && version != 2u)
+        return fail(QStringLiteral("unsupported osmm version"));
+
+    const uint32_t vertCount = readU32(8);
+    const uint32_t idxCount = readU32(12);
+    if (vertCount == 0u || idxCount < 3u || (idxCount % 3u) != 0u)
+        return fail(QStringLiteral("invalid vertex or index count"));
+    const uint32_t triCount = idxCount / 3u;
+    if (version == 2u && triCount > kMaxOsmmRigTriangles)
+        return fail(QStringLiteral("skeletal rig exceeds 50000 triangles"));
+    if (version == 1u && triCount > kMaxTrianglesPerPack)
+        return fail(QStringLiteral("mesh exceeds triangle cap"));
+
+    uint64_t offset = 16ull;
+    uint32_t jointCount = 0u;
+    uint32_t clipCount = 0u;
+    if (version == 2u) {
+        if (totalLen < 24ull)
+            return fail(QStringLiteral("truncated v2 header"));
+        jointCount = readU32(16);
+        clipCount = readU32(20);
+        if (jointCount == 0u || jointCount > kMaxOsmmJoints)
+            return fail(QStringLiteral("invalid joint count"));
+        if (clipCount > 256u)
+            return fail(QStringLiteral("too many clips"));
+        offset = 24ull;
+    }
+
+    auto hasBytes = [totalLen](uint64_t off, uint64_t need) -> bool {
+        return off <= totalLen && need <= totalLen - off;
+    };
+
+    const uint64_t posBytes = uint64_t(vertCount) * 3ull * sizeof(float);
+    const uint64_t normBytes = uint64_t(vertCount) * 3ull * sizeof(float);
+    const uint64_t uvBytes = uint64_t(vertCount) * 2ull * sizeof(float);
+    const uint64_t idxBytes = uint64_t(idxCount) * sizeof(uint32_t);
+    if (!hasBytes(offset, posBytes))
+        return fail(QStringLiteral("truncated positions"));
+    out->positions.resize(int(vertCount * 3u));
+    std::memcpy(out->positions.data(), raw + offset, size_t(posBytes));
+    offset += posBytes;
+    for (float f : qAsConst(out->positions)) {
+        if (!std::isfinite(f))
+            return fail(QStringLiteral("non-finite position"));
+    }
+
+    if (!hasBytes(offset, normBytes))
+        return fail(QStringLiteral("truncated normals"));
+    out->normals.resize(int(vertCount * 3u));
+    std::memcpy(out->normals.data(), raw + offset, size_t(normBytes));
+    offset += normBytes;
+    for (float f : qAsConst(out->normals)) {
+        if (!std::isfinite(f))
+            return fail(QStringLiteral("non-finite normal"));
+    }
+
+    if (!hasBytes(offset, uvBytes))
+        return fail(QStringLiteral("truncated uvs"));
+    out->uvs.resize(int(vertCount * 2u));
+    std::memcpy(out->uvs.data(), raw + offset, size_t(uvBytes));
+    offset += uvBytes;
+    for (float f : qAsConst(out->uvs)) {
+        if (!std::isfinite(f))
+            return fail(QStringLiteral("non-finite uv"));
+    }
+
+    if (!hasBytes(offset, idxBytes))
+        return fail(QStringLiteral("truncated indices"));
+    out->indices.resize(int(idxCount));
+    std::memcpy(out->indices.data(), raw + offset, size_t(idxBytes));
+    offset += idxBytes;
+    for (uint32_t idx : qAsConst(out->indices)) {
+        if (idx >= vertCount)
+            return fail(QStringLiteral("index out of range"));
+    }
+
+    if (version == 2u) {
+        const uint64_t boneBytes = uint64_t(vertCount) * 4ull;
+        if (!hasBytes(offset, boneBytes))
+            return fail(QStringLiteral("truncated bone indices"));
+        out->boneIdx.resize(int(boneBytes));
+        std::memcpy(out->boneIdx.data(), raw + offset, size_t(boneBytes));
+        offset += boneBytes;
+
+        if (!hasBytes(offset, boneBytes))
+            return fail(QStringLiteral("truncated bone weights"));
+        out->boneWt.resize(int(boneBytes));
+        std::memcpy(out->boneWt.data(), raw + offset, size_t(boneBytes));
+        offset += boneBytes;
+
+        for (uint32_t v = 0u; v < vertCount; ++v) {
+            const uint32_t base = v * 4u;
+            uint32_t sum = 0u;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                if (out->boneIdx[int(base + k)] >= jointCount)
+                    return fail(QStringLiteral("bone index out of range"));
+                sum += uint32_t(out->boneWt[int(base + k)]);
+            }
+            if (sum != 255u)
+                return fail(QStringLiteral("bone weights must sum strictly to 255"));
+        }
+
+        constexpr uint64_t kJointRecordBytes = 124ull;
+        const uint64_t jointTotalBytes = uint64_t(jointCount) * kJointRecordBytes;
+        if (!hasBytes(offset, jointTotalBytes))
+            return fail(QStringLiteral("truncated joint table"));
+        out->joints.reserve(int(jointCount));
+        for (uint32_t j = 0u; j < jointCount; ++j) {
+            OsmmJoint jt;
+            std::memcpy(jt.name, raw + offset, 32);
+            jt.name[31] = '\0';
+            const int16_t parent = readI16(offset + 32);
+            // Enforce strict topological ordering (parent < j or -1) to reject all cycles and forward refs.
+            if (parent < -1 || (parent >= 0 && uint32_t(parent) >= j))
+                return fail(QStringLiteral("invalid or cyclic joint parent"));
+            jt.parentIndex = parent;
+            uint64_t fOff = offset + 36;
+            for (int k = 0; k < 12; ++k, fOff += 4) {
+                jt.invBind[k] = readF32(fOff);
+                if (!std::isfinite(jt.invBind[k]))
+                    return fail(QStringLiteral("non-finite inv_bind"));
+            }
+            for (int k = 0; k < 3; ++k, fOff += 4) {
+                jt.restPos[k] = readF32(fOff);
+                if (!std::isfinite(jt.restPos[k]))
+                    return fail(QStringLiteral("non-finite rest_pos"));
+            }
+            for (int k = 0; k < 4; ++k, fOff += 4) {
+                jt.restRot[k] = readF32(fOff);
+                if (!std::isfinite(jt.restRot[k]))
+                    return fail(QStringLiteral("non-finite rest_rot"));
+            }
+            for (int k = 0; k < 3; ++k, fOff += 4) {
+                jt.restScale[k] = readF32(fOff);
+                if (!std::isfinite(jt.restScale[k]))
+                    return fail(QStringLiteral("non-finite rest_scale"));
+            }
+            offset += kJointRecordBytes;
+            out->joints.append(jt);
+        }
+
+        for (uint32_t c = 0u; c < clipCount; ++c) {
+            const uint64_t start = offset;
+            while (offset < totalLen && raw[offset] != '\0')
+                ++offset;
+            if (offset >= totalLen)
+                return fail(QStringLiteral("truncated clip names"));
+            out->clipNames.append(QString::fromUtf8(raw + start, int(offset - start)));
+            ++offset;
+        }
+    }
+
+    if (offset != totalLen)
+        return fail(QStringLiteral("trailing bytes after osmm payload"));
+
+    out->version = version;
+    out->vertexCount = vertCount;
+    out->indexCount = idxCount;
+    out->jointCount = jointCount;
+    if (why)
+        why->clear();
+    return true;
+}
+
 void Parts::registerShipParts(OsmShip ship, const QVector<OsmTaggedPart>& parts)
 {
     if (!ship)
@@ -340,12 +541,32 @@ void Parts::registerPartGeometries(OsmShip ship, const QHash<uint16_t, PartGeomD
     m_partGeoms.insert(ship, geoms);
 }
 
+void Parts::registerRuntimeHidden(OsmShip ship, const QSet<uint32_t>& partIds)
+{
+    if (!ship)
+        return;
+    QMutexLocker locked(&m_lock);
+    const auto it = m_runtimeHidden.constFind(ship);
+    if (partIds.isEmpty()) {
+        if (it != m_runtimeHidden.constEnd()) {
+            m_runtimeHidden.remove(ship);
+            m_dirtyShips.insert(ship);
+        }
+        return;
+    }
+    if (it != m_runtimeHidden.constEnd() && it.value() == partIds)
+        return;
+    m_runtimeHidden.insert(ship, partIds);
+    m_dirtyShips.insert(ship);
+}
+
 void Parts::forgetShip(OsmShip ship)
 {
     QMutexLocker locked(&m_lock);
     m_shipParts.remove(ship);
     m_partTypes.remove(ship);
     m_partGeoms.remove(ship);
+    m_runtimeHidden.remove(ship);
     m_dirtyShips.remove(ship);
     m_lastRebuild.remove(ship);
     m_drawQueues.remove(ship);
@@ -461,6 +682,9 @@ void Parts::hide(const QString& modId, OsmShip ship, uint16_t partId, bool hidde
 bool Parts::isHidden(OsmShip ship, uint16_t partId) const
 {
     QMutexLocker locked(&m_lock);
+    const auto rit = m_runtimeHidden.constFind(ship);
+    if (rit != m_runtimeHidden.constEnd() && rit->contains(uint32_t(partId)))
+        return true;
     for (auto mit = m_hidden.cbegin(); mit != m_hidden.cend(); ++mit) {
         const auto sit = mit->constFind(ship);
         if (sit != mit->constEnd() && sit->contains(partId))
@@ -472,6 +696,9 @@ bool Parts::isHidden(OsmShip ship, uint16_t partId) const
 bool Parts::hasHidden(OsmShip ship) const
 {
     QMutexLocker locked(&m_lock);
+    const auto rit = m_runtimeHidden.constFind(ship);
+    if (rit != m_runtimeHidden.constEnd() && !rit->isEmpty())
+        return true;
     for (auto mit = m_hidden.cbegin(); mit != m_hidden.cend(); ++mit) {
         const auto sit = mit->constFind(ship);
         if (sit != mit->constEnd() && !sit->isEmpty())
@@ -614,6 +841,71 @@ OsmMesh Parts::meshCreate(const QString& modId, const OsmMeshDesc* desc)
     const OsmMesh handle = m_nextMesh++;
     m_meshes.insert(handle, std::move(rec));
     return handle;
+}
+
+OsmMesh Parts::meshCreateFromOsmm(const QString& modId, const QByteArray& bytes, const QString& packId,
+                                  const uint8_t* texRgba, uint32_t texW, uint32_t texH,
+                                  float emissive, bool doubleSided)
+{
+    OsmmData parsed;
+    if (!parseOsmm(bytes, &parsed))
+        return 0;
+    const QByteArray packUtf8 = packId.toUtf8();
+    OsmMeshDesc desc = {};
+    desc.positions = parsed.positions.constData();
+    desc.normals = parsed.normals.isEmpty() ? nullptr : parsed.normals.constData();
+    desc.uvs = parsed.uvs.isEmpty() ? nullptr : parsed.uvs.constData();
+    desc.vertex_count = parsed.vertexCount;
+    desc.indices = parsed.indices.constData();
+    desc.index_count = parsed.indexCount;
+    desc.texture_rgba = texRgba;
+    desc.texture_w = texW;
+    desc.texture_h = texH;
+    desc.emissive = emissive;
+    desc.double_sided = doubleSided ? 1u : 0u;
+    desc.pack_id = packId.isEmpty() ? nullptr : packUtf8.constData();
+    return meshCreate(modId, &desc);
+}
+
+bool Parts::copyMeshGeometry(OsmMesh mesh, PartGeomData* out) const
+{
+    if (!mesh || !out)
+        return false;
+    QMutexLocker locked(&m_lock);
+    const auto it = m_meshes.constFind(mesh);
+    if (it == m_meshes.constEnd() || it->positions.isEmpty() || it->indices.isEmpty())
+        return false;
+    out->positions = it->positions;
+    out->normals = it->normals;
+    out->uvs = it->uvs;
+    out->indices = it->indices;
+    out->triTexIndices = it->triTexIndices;
+    return true;
+}
+
+bool Parts::copyMeshGeometryForMod(const QString& modId, OsmMesh mesh, PartGeomData* out) const
+{
+    if (modId.isEmpty() || !mesh || !out)
+        return false;
+    QMutexLocker locked(&m_lock);
+    const auto it = m_meshes.constFind(mesh);
+    if (it == m_meshes.constEnd() || it->modId != modId || it->positions.isEmpty() || it->indices.isEmpty())
+        return false;
+    out->positions = it->positions;
+    out->normals = it->normals;
+    out->uvs = it->uvs;
+    out->indices = it->indices;
+    out->triTexIndices = it->triTexIndices;
+    return true;
+}
+
+bool Parts::meshOwnedByMod(const QString& modId, OsmMesh mesh) const
+{
+    if (modId.isEmpty() || !mesh)
+        return false;
+    QMutexLocker locked(&m_lock);
+    const auto it = m_meshes.constFind(mesh);
+    return it != m_meshes.constEnd() && it->modId == modId && !it->positions.isEmpty() && !it->indices.isEmpty();
 }
 
 void Parts::meshFree(const QString& modId, OsmMesh mesh)

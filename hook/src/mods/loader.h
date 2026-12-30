@@ -4,8 +4,10 @@
 #pragma once
 
 #include "crashnote.h"
+#include "draw/actors.h"
 #include "draw/gl.h"
 #include "draw/lights.h"
+#include "draw/npc_hud.h"
 #include "draw/particles.h"
 #include "draw/parts.h"
 #include "draw/viewscreen.h"
@@ -14,13 +16,17 @@
 #include "game/design.h"
 #include "game/hull.h"
 #include "game/music.h"
+#include "game/player_input.h"
+#include "game/server_actors.h"
 #include "game/ship.h"
 #include "game/starmap.h"
+#include "game/world_nav.h"
 #include "host.h"
 #include "manifest.h"
 #include "packs.h"
 #include "servers.h"
 #include "signature.h"
+#include "storage.h"
 #include "ui/ingame_settings.h"
 
 #include <QDir>
@@ -45,14 +51,17 @@ struct DisplayDef;
 struct Settings
 {
     QStringList off;
+    QStringList on;         // API 1.3 opt-in allowlist for mods with default_enabled: false
     QStringList servers;    // private IPv4 addresses alone
     QStringList devFolders; // extra local-only dev mod/pack folders (always loaded unsigned)
     QHash<QString, QString> displayOwners; // unqualified kind -> mod id
     bool hideUnnamedSystems = false;
     QHash<QString, QHash<QString, QString>> options;
 };
+bool isModEnabled(const Manifest& mod, const Settings& settings);
 Settings readSettings(const QByteArray& json, QString* why);
 QByteArray writeSettings(const QByteArray& was, const QStringList& off);
+QByteArray writeSettings(const QByteArray& was, const QStringList& off, const QStringList& on);
 
 class Loader
 {
@@ -77,6 +86,16 @@ public:
     // Invokes OsmMod.ship_draw for visible/aboard non-cloaked ships (even with zero #osd1- tags).
     void shipDraw(OsmShip ship, double now, bool aboard = true, bool cloakedExternal = false);
 
+    // Invokes OsmMod.world_tick once per world render frame even when no ship is in view.
+    void worldTick(double now);
+
+    // Invokes OsmMod.building_draw for visible buildings during world/building rendering.
+    void buildingDraw(OsmBuilding building, double now);
+
+    // Dispatches OSM_EVENT_INTERACT / OSM_EVENT_UI_CHOICE strictly to the owning mod holding UseUi (fail-closed).
+    void dispatchUiEvent(const QString& ownerMod, uint32_t kind, uint32_t actorId, uint32_t choice);
+    void dispatchUiEvent(uint32_t kind, uint32_t actorId, uint32_t choice);
+
     // Reloads mods.json and propagates hideUnnamedSystems, displayOwners, and live mod options.
     void reloadSettings();
 
@@ -87,6 +106,7 @@ public:
     // Test helper: registers an in-process synthetic code mod without loading a DLL/SO.
     void registerModForTest(const Manifest& manifest, const OsmMod& calls);
 
+    void stopMod(const QString& modId);
     void stop();
 
     core::Mixins* mixins() const;
@@ -103,6 +123,12 @@ public:
     draw::Particles* particles() { return &m_particles; }
     draw::Parts* parts() { return &m_parts; }
     draw::Viewscreen* viewscreen() { return &m_viewscreen; }
+    Storage* storage() { return &m_storage; }
+    game::WorldNav* worldNav() { return &m_worldNav; }
+    game::ServerActors* serverActors() { return &m_serverActors; }
+    draw::Actors* actors() { return &m_actors; }
+    draw::NpcHud* npcHud() { return &m_npcHud; }
+    game::PlayerInput* playerInput() { return &m_playerInput; }
 
 private:
     struct Running
@@ -136,6 +162,7 @@ private:
     {
         uint32_t design = 0;
         int parts = -1;
+        uint32_t hiddenGen = 0;
         QVector<Open> displays;
     };
     struct Found
@@ -151,6 +178,8 @@ private:
 
     void readFolder();
     void applyPrivacySettings();
+    ship::Kinds currentKinds() const;
+    void refreshRuntimeHiddenPrefixes();
     QHash<QString, QString> resolveOptionsFor(const Manifest& mod) const;
     std::vector<Found> find(const QDir& mods);
     bool blockServers(const std::vector<Found>& found);
@@ -188,6 +217,12 @@ private:
     draw::Particles m_particles;
     draw::Parts m_parts;
     draw::Viewscreen m_viewscreen;
+    Storage m_storage;
+    game::WorldNav m_worldNav;
+    game::ServerActors m_serverActors;
+    draw::Actors m_actors;
+    draw::NpcHud m_npcHud;
+    game::PlayerInput m_playerInput;
     draw::Painter m_painter;
     std::vector<std::unique_ptr<Running>> m_running;
     QVector<Found> m_packMeta;
@@ -196,6 +231,9 @@ private:
     QHash<OsmBuilding, OnShip> m_openBuildings;
     QHash<QString, QHash<OsmShip, ShipDrawPace>> m_shipDrawPace;
     QSet<uint32_t> m_loggedMany;
+    QSet<QString> m_runtimeHiddenPrefixes;
+    uint32_t m_hiddenGen = 0;
+    bool m_designsDirty = false;
     OsmDisplay m_last = 0;
     double m_lastTickSec = 0.0;
     bool m_wantsShips = false;

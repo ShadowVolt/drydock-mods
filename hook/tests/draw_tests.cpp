@@ -364,14 +364,14 @@ TEST(parts_scope_budget_and_stop_reset)
     parts.drawMesh(QStringLiteral("pfx"), 1, m10, idMat, 0xffffffffu, 0.f);
     CHECK(parts.hasQueuedDraws(1));
 
-    // 120,000 triangles must be refused.
-    QVector<float> verts(360000 * 3, 0.f);
-    QVector<uint32_t> indices(360000, 0u);
+    // 240,000 triangles must be refused.
+    QVector<float> verts(720000 * 3, 0.f);
+    QVector<uint32_t> indices(720000, 0u);
     OsmMeshDesc big = {};
     big.positions = verts.constData();
-    big.vertex_count = 360000;
+    big.vertex_count = 720000;
     big.indices = indices.constData();
-    big.index_count = 360000;
+    big.index_count = 720000;
     CHECK(parts.meshCreate(QStringLiteral("pfx"), &big) == 0);
 
     parts.stopMod(QStringLiteral("pfx"));

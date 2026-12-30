@@ -6,8 +6,15 @@
 #include "calls.h"
 #include "modlimits.h"
 
+#include <QDataStream>
+#include <QImage>
+#include <QMutex>
+#include <QMutexLocker>
+
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 
 namespace ship {
 
@@ -18,9 +25,39 @@ enum PartType {
     PanelFtlDrive = 13, PanelLifeSupport, PanelManeuverDrive, PanelPowerPlant, PanelSensor, PanelShield, PanelWeapon,
     StationCommand, StationEngineer, StationFireControl, StationHelm, StationMedic, StationNavigator, StationPowerRelay, StationSensor, StationShield, StationTransporter,
     ConsoleCommand, ConsoleEngineer, ConsoleFireControl, ConsoleHelm, ConsoleMedic, ConsoleNavigator, ConsolePowerRelay, ConsoleSensor, ConsoleShield, ConsoleTransporter,
-    SpaceVehicleParkingSpot = 44, SpaceVehicleLauncher = 45, Turret = 57, SpaceVehicleLandingSystem = 62, PanelCapacitor = 75, RocketParkingSpot = 78
+    SpaceVehicleParkingSpot = 44, SpaceVehicleLauncher = 45, Turret = 57, SpaceVehicleLandingSystem = 62,
+    PartRoom = 5, PartRoomVoid = 72, PanelCapacitor = 75, RocketParkingSpot = 78
 };
 static_assert(StationCommand == 20 && ConsoleCommand == 30 && ConsoleTransporter == 39, "as the game counts them");
+static_assert(PartRoom == 5 && PartRoomVoid == 72, "as the game counts room parts");
+
+QMutex& hiddenPrefixLock()
+{
+    static QMutex lock;
+    return lock;
+}
+
+QSet<QString>& hiddenPrefixStore()
+{
+    static QSet<QString> store;
+    return store;
+}
+
+bool groupHasTokenPrefix(const QString& group, const QSet<QString>& prefixes)
+{
+    if (prefixes.isEmpty() || group.isEmpty())
+        return false;
+    const QStringList tokens = group.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    for (const QString& tok : tokens) {
+        if (!tok.startsWith(QLatin1Char('#')))
+            continue;
+        for (const QString& p : prefixes) {
+            if (!p.isEmpty() && tok.startsWith(p, Qt::CaseInsensitive))
+                return true;
+        }
+    }
+    return false;
+}
 
 constexpr qint64 kLookAgainMs = 2000, kLookSoonMs = 250; // for a design that is there, and for one that hasn't come
 constexpr int kMostKept = 500;
@@ -117,6 +154,532 @@ uint32_t stationOfType(int type)
     }
 }
 
+bool isRoomPartType(int type)
+{
+    return type == PartRoom || type == PartRoomVoid;
+}
+
+bool isWalkSpotPartType(int partType)
+{
+    if (partType >= StationCommand && partType <= ConsoleTransporter)
+        return true;
+    switch (partType) {
+    case 42: // Part_TroopPost
+    case 43: // Part_GroundParkingSpot
+    case 44: // Part_SpaceVehicleParkingSpot
+    case 45: // Part_SpaceVehicleLauncher
+    case 46: // Part_Berth*
+    case 47:
+    case 48:
+    case 49:
+    case 50:
+    case 51: // Part_GameTable
+    case 62: // Part_SpaceVehicleLandingSystem
+    case 76: // Part_WaterParkingSpot
+    case 78: // Part_RocketParkingSpot
+    case 83: // Part_CitizenPost
+    case 84: // Part_LivestockPost
+    case 85: // Part_SpacecraftParkingSpot
+    case 86: // Part_StationDesigner
+    case 92: // Part_ItemSpot
+    case 93: // Part_VehicleSpot
+        return true;
+    default:
+        return false;
+    }
+}
+
+namespace {
+
+bool readAuPoint3f(QDataStream& in, std::array<float, 3>* out)
+{
+    double x = 0.0, y = 0.0, z = 0.0;
+    in >> x >> y >> z;
+    if (in.status() != QDataStream::Ok)
+        return false;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+        return false;
+    if (std::fabs(x) > 1e7 || std::fabs(y) > 1e7 || std::fabs(z) > 1e7)
+        return false;
+    if (out)
+        *out = {float(x), float(y), float(z)};
+    return true;
+}
+
+bool skipAuFaceList(QDataStream& in, int maxBytes)
+{
+    quint32 faces = 0;
+    in >> faces;
+    if (in.status() != QDataStream::Ok || faces > limits::kTriangles)
+        return false;
+    uint64_t triangles = 0;
+    for (quint32 f = 0; f < faces; ++f) {
+        quint8 faceType = 0, has = 0;
+        in >> faceType >> has;
+        if (in.status() != QDataStream::Ok || faceType < 1 || faceType > 3)
+            return false;
+        const int attrBytes = (has & 0x01 ? 1 : 0) + (has & 0x02 ? 1 : 0) + (has & 0x04 ? 4 : 0) +
+                              (has & 0x08 ? 11 : 0) + (has & 0x10 ? 4 : 0) + (has & 0x20 ? 4 : 0) +
+                              (has & 0x40 ? 4 : 0) + (has & 0x80 ? 1 : 0);
+        if (attrBytes && in.skipRawData(attrBytes) != attrBytes)
+            return false;
+        quint32 count = faceType;
+        if (faceType == 3) {
+            quint32 edges = 0;
+            in >> edges;
+            if (in.status() != QDataStream::Ok)
+                return false;
+            const uint64_t edgeBytes = uint64_t(edges) * 48ull;
+            if (edgeBytes > uint64_t(maxBytes) || edgeBytes > uint64_t(std::numeric_limits<int>::max()))
+                return false;
+            if (edgeBytes && in.skipRawData(int(edgeBytes)) != int(edgeBytes))
+                return false;
+            in >> count;
+            if (in.status() != QDataStream::Ok)
+                return false;
+        }
+        if (count > limits::kTriangles - triangles)
+            return false;
+        triangles += count;
+        for (quint32 t = 0; t < count; ++t) {
+            for (int c = 0; c < 3; ++c) {
+                // AuPointTexN (3*8 + 2*4 + 3*8 = 56 bytes) + AuScPoint `has` (1 byte).
+                if (in.skipRawData(56) != 56)
+                    return false;
+                quint8 chas = 0;
+                in >> chas;
+                if (in.status() != QDataStream::Ok)
+                    return false;
+                const int more = (chas & 0x02 ? 8 : 0) + (chas & 0x04 ? 4 : 0) + (chas & 0x10 ? 11 : 0);
+                if (more && in.skipRawData(more) != more)
+                    return false;
+            }
+        }
+    }
+    return in.status() == QDataStream::Ok;
+}
+
+bool readAuStatePartHeader(QDataStream& in, int maxBytes, uint8_t* stateOut)
+{
+    quint8 state = 0, stateCount = 0;
+    in >> state >> stateCount;
+    if (in.status() != QDataStream::Ok || stateCount > 64)
+        return false;
+    if (stateOut)
+        *stateOut = state;
+    for (quint8 i = 0; i < stateCount; ++i) {
+        quint8 s = 0;
+        in >> s;
+        if (in.status() != QDataStream::Ok || !skipAuFaceList(in, maxBytes))
+            return false;
+    }
+    return in.status() == QDataStream::Ok;
+}
+
+bool readAuPathSeg(QDataStream& in, uint8_t version, ParsedPathSeg* out)
+{
+    ParsedPathSeg seg;
+    if (version >= 0x09) {
+        quint8 hasWhat = 0;
+        in >> hasWhat;
+        if (in.status() != QDataStream::Ok)
+            return false;
+        seg.isLadder = (hasWhat & 0x10) != 0;
+        if (hasWhat & 0x01)
+            in >> seg.cost;
+        if (hasWhat & 0x02)
+            in >> seg.liftId;
+        if (!readAuPoint3f(in, &seg.p0) || !readAuPoint3f(in, &seg.p1))
+            return false;
+        if (hasWhat & 0x04)
+            in >> seg.stop1;
+        if (hasWhat & 0x08)
+            in >> seg.stop2;
+    } else {
+        if (!readAuPoint3f(in, &seg.p0) || !readAuPoint3f(in, &seg.p1))
+            return false;
+    }
+    if (in.status() != QDataStream::Ok)
+        return false;
+    if (out)
+        *out = std::move(seg);
+    return true;
+}
+
+bool readAuMatrix4x4(QDataStream& in, double m[16])
+{
+    std::memset(m, 0, 16 * sizeof(double));
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    quint8 hasWhat = 0;
+    in >> hasWhat;
+    if (in.status() != QDataStream::Ok)
+        return false;
+    if (!hasWhat)
+        return true;
+    in >> m[0] >> m[1] >> m[2];
+    if (hasWhat & 0x01) in >> m[3]; else m[3] = 0.0;
+    in >> m[4] >> m[5] >> m[6];
+    if (hasWhat & 0x02) in >> m[7]; else m[7] = 0.0;
+    in >> m[8] >> m[9] >> m[10];
+    if (hasWhat & 0x04) in >> m[11]; else m[11] = 0.0;
+    if (hasWhat & 0x08) in >> m[12]; else m[12] = 0.0;
+    if (hasWhat & 0x10) in >> m[13]; else m[13] = 0.0;
+    if (hasWhat & 0x20) in >> m[14]; else m[14] = 0.0;
+    if (hasWhat & 0x40) in >> m[15]; else m[15] = 1.0;
+    if (in.status() != QDataStream::Ok)
+        return false;
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m[i]))
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool parsePackedWalkPart(const QByteArray& packed, ParsedWalkPart* out)
+{
+    if (!out || packed.size() < 2)
+        return false;
+    *out = ParsedWalkPart{};
+
+    QDataStream in(packed);
+    in.setVersion(QDataStream::Qt_4_1);
+    quint8 type = 0, bits = 0, version = 0;
+    in >> type >> bits;
+    if (in.status() != QDataStream::Ok)
+        return false;
+    if ((bits >> 4) == 0x0f) {
+        in >> version;
+        if (in.status() != QDataStream::Ok)
+            return false;
+    } else if ((bits >> 4) == 0x07) {
+        version = 5;
+    } else {
+        version = bits >> 4;
+    }
+    out->type = type;
+    out->version = version;
+    out->isHidden = (bits & 0x01) != 0;
+    out->isOmitted = (bits & 0x04) != 0;
+
+    if (version >= 0x12) {
+        qint64 steamId = 0;
+        QString archName;
+        in >> steamId >> archName;
+    } else if (version >= 0x03) {
+        quint32 archId = 0;
+        QString archName;
+        in >> archId >> archName;
+    }
+    if (version >= 0x10)
+        in >> out->group;
+    if (in.status() != QDataStream::Ok)
+        return false;
+
+    const int maxBytes = packed.size();
+    switch (type) {
+    case 72: { // Part_RoomVoid
+        if (!skipAuFaceList(in, maxBytes))
+            return false;
+        quint8 voidHas = 0;
+        in >> voidHas;
+        if (in.status() != QDataStream::Ok)
+            return false;
+        if (voidHas & 0x80)
+            in >> out->voidPartId;
+        quint8 roomHas = 0;
+        in >> roomHas;
+        if (in.status() != QDataStream::Ok)
+            return false;
+        out->gravityType = roomHas & 0x0f;
+        if (roomHas & 0x10) {
+            if (!readAuPoint3f(in, &out->gravityUp))
+                return false;
+            if (std::fabs(out->gravityUp[0]) < 1e-6f &&
+                std::fabs(out->gravityUp[1]) < 1e-6f &&
+                std::fabs(out->gravityUp[2]) < 1e-6f) {
+                out->gravityUp = {0.f, 0.f, 1.f};
+            }
+        }
+        if (version < 0x10 && (roomHas & 0x20)) {
+            QString oldName;
+            in >> oldName;
+            if (out->group.isEmpty())
+                out->group = oldName;
+        }
+        if (roomHas & 0x40)
+            in >> out->access;
+        return in.status() == QDataStream::Ok;
+    }
+    case 73:   // Part_PathWalk
+    case 74: { // Part_PathLadder
+        if (!readAuPathSeg(in, version, &out->pathSeg))
+            return false;
+        if (version >= 0x04) {
+            quint8 pathHas = 0;
+            in >> pathHas;
+            if (in.status() != QDataStream::Ok)
+                return false;
+            if (pathHas & 0x80)
+                in >> out->pathPartId;
+        }
+        if (type == 74) {
+            if (!readAuPoint3f(in, &out->facing))
+                return false;
+            out->pathSeg.isLadder = true;
+        }
+        return in.status() == QDataStream::Ok;
+    }
+    case 6: { // Part_Door
+        if (!readAuStatePartHeader(in, maxBytes, &out->doorState))
+            return false;
+        if (version >= 0x0e) {
+            float margin = 0.f, xyMax = 0.f, xyMin = 0.f, xzMax = 0.f, xzMin = 0.f, yzMax = 0.f, yzMin = 0.f;
+            QImage xyImg, xzImg, yzImg;
+            in >> margin >> xyMax >> xyMin >> xyImg >> xzMax >> xzMin >> xzImg >> yzMax >> yzMin >> yzImg;
+            if (in.status() != QDataStream::Ok)
+                return false;
+            quint8 hasWhat = 0;
+            in >> hasWhat;
+            if (in.status() != QDataStream::Ok)
+                return false;
+            if (hasWhat & 0x01)
+                in >> out->doorBits;
+            if (hasWhat & 0x02)
+                in >> out->doorStopName;
+            if (hasWhat & 0x04) {
+                if (!readAuPoint3f(in, &out->opLoc1))
+                    return false;
+            }
+            if (hasWhat & 0x08) {
+                if (!readAuPoint3f(in, &out->opLoc2))
+                    return false;
+            }
+            if (hasWhat & 0x10)
+                in >> out->access;
+            if (version >= 0x12 && (hasWhat & 0x20)) {
+                quint16 partId = 0;
+                in >> partId;
+            }
+        }
+        return in.status() == QDataStream::Ok;
+    }
+    case 9: { // Part_Lift
+        if (!readAuStatePartHeader(in, maxBytes, &out->doorState))
+            return false;
+        in >> out->liftStop;
+        if (in.status() != QDataStream::Ok)
+            return false;
+        // PART_SERIALIZE_VER 0x11 (2.0.9.6) writes NO settings byte after m_Stop (added only in >= 0x13).
+        if (version >= 0x13) {
+            quint8 settings = 0;
+            in >> settings;
+            if (in.status() != QDataStream::Ok)
+                return false;
+        }
+        quint8 hasWhat = 0;
+        in >> hasWhat;
+        if (in.status() != QDataStream::Ok)
+            return false;
+        const quint8 stopCount = hasWhat & 0x1f;
+        out->liftStops.reserve(stopCount);
+        for (quint8 i = 0; i < stopCount; ++i) {
+            ParsedLiftStop st;
+            in >> st.name;
+            if (in.status() != QDataStream::Ok || !readAuMatrix4x4(in, st.matrix))
+                return false;
+            out->liftStops.append(std::move(st));
+        }
+        if (hasWhat & 0x80)
+            in >> out->gravityType;
+        else
+            out->gravityType = (version < 0x0f) ? 1u : 0u;
+        if (hasWhat & 0x40) {
+            if (!readAuPoint3f(in, &out->gravityUp))
+                return false;
+            if (std::fabs(out->gravityUp[0]) < 1e-6f &&
+                std::fabs(out->gravityUp[1]) < 1e-6f &&
+                std::fabs(out->gravityUp[2]) < 1e-6f) {
+                out->gravityUp = {0.f, 0.f, 1.f};
+            }
+        }
+        if (hasWhat & 0x20) {
+            quint16 pathCount = 0;
+            in >> pathCount;
+            if (in.status() != QDataStream::Ok || pathCount > 512)
+                return false;
+            out->liftPaths.reserve(pathCount);
+            for (quint16 i = 0; i < pathCount; ++i) {
+                ParsedPathSeg seg;
+                if (!readAuPathSeg(in, version, &seg))
+                    return false;
+                out->liftPaths.append(std::move(seg));
+            }
+        }
+        return in.status() == QDataStream::Ok;
+    }
+    default:
+        return true; // Header parsed cleanly (used for BIT_HIDE / BIT_Omit checks).
+    }
+}
+
+uint32_t smallestContainingRoomId(const QVector<OsmWalkRoom>& rooms, const float pos[3])
+{
+    if (!pos)
+        return 0u;
+    uint32_t bestId = 0u;
+    double bestVol = std::numeric_limits<double>::max();
+    for (const OsmWalkRoom& r : rooms) {
+        if (pos[0] >= r.bbox_min[0] - 0.1f && pos[0] <= r.bbox_max[0] + 0.1f &&
+            pos[1] >= r.bbox_min[1] - 0.1f && pos[1] <= r.bbox_max[1] + 0.1f &&
+            pos[2] >= r.bbox_min[2] - 0.5f && pos[2] <= r.bbox_max[2] + 0.5f) {
+            const double dx = std::max(0.0, double(r.bbox_max[0] - r.bbox_min[0]));
+            const double dy = std::max(0.0, double(r.bbox_max[1] - r.bbox_min[1]));
+            const double dz = std::max(0.0, double(r.bbox_max[2] - r.bbox_min[2]));
+            const double vol = dx * dy * dz;
+            if (bestId == 0u || vol < bestVol) {
+                bestId = r.room_id;
+                bestVol = vol;
+            }
+        }
+    }
+    return bestId;
+}
+
+void appendWalkEdgesForPart(uint16_t partId, const ParsedWalkPart& parsed, bool hasExtents,
+                            const float bboxMin[3], const float bboxMax[3],
+                            uint32_t* nextEdgeId, QVector<OsmWalkEdge>* edgesOut)
+{
+    if (!edgesOut || !nextEdgeId || parsed.isOmitted)
+        return;
+    constexpr uint32_t kMaxEdges = 512;
+    if (uint32_t(edgesOut->size()) >= kMaxEdges)
+        return;
+
+    const auto makeBase = [&](uint32_t kind) -> OsmWalkEdge {
+        OsmWalkEdge e = {};
+        e.edge_id = (*nextEdgeId)++;
+        e.edge_kind = kind;
+        e.part_id = partId;
+        e.open = 1u;
+        e.gravity_up[2] = 1.f;
+        return e;
+    };
+
+    if (parsed.type == 73 || parsed.type == 74) {
+        const uint32_t kind = parsed.type == 74
+            ? uint32_t(OSM_EDGE_LADDER)
+            : (std::fabs(parsed.pathSeg.p1[2] - parsed.pathSeg.p0[2]) > 0.5f
+                ? uint32_t(OSM_EDGE_STAIR)
+                : uint32_t(OSM_EDGE_WALK));
+        OsmWalkEdge e = makeBase(kind);
+        std::copy(parsed.pathSeg.p0.begin(), parsed.pathSeg.p0.end(), e.p0);
+        std::copy(parsed.pathSeg.p1.begin(), parsed.pathSeg.p1.end(), e.p1);
+        e.lift_id = parsed.pathSeg.liftId;
+        if (!parsed.pathSeg.stop1.isEmpty())
+            putText(e.stop_name, parsed.pathSeg.stop1);
+        edgesOut->append(e);
+    } else if (parsed.type == 6) {
+        OsmWalkEdge e = makeBase(uint32_t(OSM_EDGE_DOOR));
+        const bool hasOp1 = std::fabs(parsed.opLoc1[0]) + std::fabs(parsed.opLoc1[1]) + std::fabs(parsed.opLoc1[2]) > 1e-4f;
+        const bool hasOp2 = std::fabs(parsed.opLoc2[0]) + std::fabs(parsed.opLoc2[1]) + std::fabs(parsed.opLoc2[2]) > 1e-4f;
+        if (hasOp1 && hasOp2) {
+            std::copy(parsed.opLoc1.begin(), parsed.opLoc1.end(), e.p0);
+            std::copy(parsed.opLoc2.begin(), parsed.opLoc2.end(), e.p1);
+        } else if (hasExtents && bboxMin && bboxMax) {
+            for (int i = 0; i < 3; ++i) {
+                const float mid = (bboxMin[i] + bboxMax[i]) * 0.5f;
+                e.p0[i] = mid;
+                e.p1[i] = mid;
+            }
+        }
+        e.access = parsed.access;
+        e.open = (parsed.doorState != 0) ? 1u : 0u;
+        e.locked = (parsed.doorBits & 0x01u) != 0 ? 1u : 0u;
+        if (!parsed.doorStopName.isEmpty())
+            putText(e.stop_name, parsed.doorStopName);
+        edgesOut->append(e);
+    } else if (parsed.type == 9) {
+        if (!parsed.liftPaths.isEmpty()) {
+            for (int i = 0; i < parsed.liftPaths.size() && uint32_t(edgesOut->size()) < kMaxEdges; ++i) {
+                const ParsedPathSeg& seg = parsed.liftPaths[i];
+                OsmWalkEdge e = makeBase(uint32_t(OSM_EDGE_LIFT));
+                std::copy(seg.p0.begin(), seg.p0.end(), e.p0);
+                std::copy(seg.p1.begin(), seg.p1.end(), e.p1);
+                e.lift_id = seg.liftId ? seg.liftId : partId;
+                e.stop_index = uint32_t(i);
+                putText(e.stop_name, seg.stop1.isEmpty() ? parsed.liftStop : seg.stop1);
+                std::copy(parsed.gravityUp.begin(), parsed.gravityUp.end(), e.gravity_up);
+                edgesOut->append(e);
+            }
+        } else {
+            const double cx = (hasExtents && bboxMin && bboxMax) ? double(bboxMin[0] + bboxMax[0]) * 0.5 : 0.0;
+            const double cy = (hasExtents && bboxMin && bboxMax) ? double(bboxMin[1] + bboxMax[1]) * 0.5 : 0.0;
+            const double cz = (hasExtents && bboxMin && bboxMax) ? double(bboxMin[2] + bboxMax[2]) * 0.5 : 0.0;
+            const auto xformPoint = [&](const double m[16], float out[3]) {
+                out[0] = float(m[0] * cx + m[4] * cy + m[8] * cz + m[12]);
+                out[1] = float(m[1] * cx + m[5] * cy + m[9] * cz + m[13]);
+                out[2] = float(m[2] * cx + m[6] * cy + m[10] * cz + m[14]);
+            };
+            const auto rotateUp = [&](const double m[16], const std::array<float, 3>& up, float out[3]) {
+                const double ux = m[0] * up[0] + m[4] * up[1] + m[8] * up[2];
+                const double uy = m[1] * up[0] + m[5] * up[1] + m[9] * up[2];
+                const double uz = m[2] * up[0] + m[6] * up[1] + m[10] * up[2];
+                const double len = std::sqrt(ux * ux + uy * uy + uz * uz);
+                if (std::isfinite(len) && len > 1e-6) {
+                    out[0] = float(ux / len);
+                    out[1] = float(uy / len);
+                    out[2] = float(uz / len);
+                } else {
+                    out[0] = 0.f;
+                    out[1] = 0.f;
+                    out[2] = 1.f;
+                }
+            };
+            for (int i = 1; i < parsed.liftStops.size() && uint32_t(edgesOut->size()) < kMaxEdges; ++i) {
+                const ParsedLiftStop& a = parsed.liftStops[i - 1];
+                const ParsedLiftStop& b = parsed.liftStops[i];
+                OsmWalkEdge e = makeBase(uint32_t(OSM_EDGE_LIFT));
+                xformPoint(a.matrix, e.p0);
+                xformPoint(b.matrix, e.p1);
+                e.lift_id = partId;
+                e.stop_index = uint32_t(i - 1);
+                putText(e.stop_name, a.name);
+                rotateUp(b.matrix, parsed.gravityUp, e.gravity_up);
+                edgesOut->append(e);
+            }
+        }
+    }
+}
+
+bool isRuntimeHiddenPart(int partType, const QString& group, bool isBitHide, const QSet<QString>& prefixes)
+{
+    if (groupHasTokenPrefix(group, prefixes))
+        return true;
+    if (partType == 1 && isBitHide) {
+        const QString markerKey = systemMarkerKey(group);
+        if (!markerKey.isEmpty() && systemKindForMarkerKey(markerKey) != 0)
+            return true;
+    }
+    return false;
+}
+
+void setRuntimeHiddenPrefixes(const QSet<QString>& prefixes)
+{
+    QMutexLocker locker(&hiddenPrefixLock());
+    hiddenPrefixStore() = prefixes;
+}
+
+QSet<QString> runtimeHiddenPrefixes()
+{
+    QMutexLocker locker(&hiddenPrefixLock());
+    return hiddenPrefixStore();
+}
+
 const SystemPart* placeOf(const QVector<SystemPart>& parts, uint32_t kind, uint32_t part)
 {
     // BIT_HIDE Mesh parts tagged #osm1-x-sys-<key> are stored with type = -int(kind); lowest part ID wins over auto-inferred coords.
@@ -177,6 +740,7 @@ Design readDesign(const DesignCalls& game, const DaSc* ship, const Kinds& kinds)
         return d;
     d.parts = held.parts()->size();
 
+    const QSet<QString> hiddenPrefixes = runtimeHiddenPrefixes();
     struct Tagged
     {
         quint16 id;
@@ -208,27 +772,28 @@ Design readDesign(const DesignCalls& game, const DaSc* ship, const Kinds& kinds)
                 tp.max[1] = float(high.y);
                 tp.max[2] = float(high.z);
             }
-            tp.is_room = (type == 2 || type == 3) ? 1u : 0u;
+            tp.is_room = isRoomPartType(type) ? 1u : 0u;
             putText(tp.group, group);
             d.taggedParts.append(tp);
 
+            bool isBitHide = false;
+            const QString markerKey = (type == 1) ? systemMarkerKey(group) : QString();
+            const uint32_t markerKind = markerKey.isEmpty() ? 0u : systemKindForMarkerKey(markerKey);
             // System marker override: BIT_HIDE (0x01) Part_Mesh (type == 1) tagged #osm1-x-sys-<key>.
-            if (type == 1 && game.pack) {
-                const QString markerKey = systemMarkerKey(group);
-                const uint32_t markerKind = markerKey.isEmpty() ? 0u : systemKindForMarkerKey(markerKey);
-                if (markerKind != 0) {
-                    const QByteArray packed = game.pack(part);
-                    const bool isBitHide = packed.size() >= 2 && quint8(packed.at(0)) == 1 && (quint8(packed.at(1)) & 0x01) != 0;
-                    float mid[3] = {};
-                    if (isBitHide && middleOf(game, part, mid)) {
-                        SystemPart mp;
-                        mp.part = it.key();
-                        mp.type = -int(markerKind);
-                        std::copy(mid, mid + 3, mp.middle);
-                        d.systems.append(mp);
-                    }
+            if (markerKind != 0 && game.pack) {
+                const QByteArray packed = game.pack(part);
+                isBitHide = packed.size() >= 2 && quint8(packed.at(0)) == 1 && (quint8(packed.at(1)) & 0x01) != 0;
+                float mid[3] = {};
+                if (isBitHide && middleOf(game, part, mid)) {
+                    SystemPart mp;
+                    mp.part = it.key();
+                    mp.type = -int(markerKind);
+                    std::copy(mid, mid + 3, mp.middle);
+                    d.systems.append(mp);
                 }
             }
+            if (isRuntimeHiddenPart(type, group, isBitHide, hiddenPrefixes))
+                d.runtimeHiddenParts.insert(uint32_t(it.key()));
 
             if ((type == 1 || type == 4) && group.contains(QLatin1String("#osm1-anim"), Qt::CaseInsensitive)) {
                 const QByteArray packed = game.pack(part);
@@ -270,6 +835,8 @@ Design readDesign(const DesignCalls& game, const DaSc* ship, const Kinds& kinds)
                     d.partGeoms.insert(it.key(), std::move(pg));
             }
         }
+        if (!hiddenPrefixes.isEmpty() && isRuntimeHiddenPart(type, group, false, hiddenPrefixes))
+            d.runtimeHiddenParts.insert(uint32_t(it.key()));
         if (game.type < 0)
             continue;
         const uint32_t system = systemOfType(type), station = stationOfType(type);

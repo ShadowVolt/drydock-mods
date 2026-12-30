@@ -6,6 +6,7 @@
   "version": "1.0.0",
   "api": [1, 2],
   "kind": "mod",
+  "default_enabled": false,
   "displays": [
     { "kind": "status", "hologram": false },
     { "kind": "tactical", "hologram": false },

@@ -28,7 +28,8 @@
           "name": { "type": "string", "minLength": 1, "maxLength": 60 },
           "description": { "type": "string", "minLength": 1, "maxLength": 400 },
           "kind": { "enum": ["mod", "assets"] },
-          "pack_type": { "enum": ["voice", "klaxon", "models", "displays"] },
+          "default_enabled": { "type": "boolean" },
+          "pack_type": { "enum": ["voice", "klaxon", "models", "displays", "npc"] },
           "category": { "enum": ["displays", "voice", "parts", "immersion", "utility"] },
           "version": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$" },
           "api": {
@@ -43,7 +44,7 @@
           "uses": {
             "type": "array",
             "uniqueItems": true,
-            "items": { "enum": ["ship", "shape", "contacts", "events", "panels", "holograms", "mixins", "audio", "effects", "lights", "parts", "packs", "view", "starmap", "combat", "music", "files"] }
+            "items": { "enum": ["ship", "shape", "contacts", "events", "panels", "holograms", "mixins", "audio", "effects", "lights", "parts", "packs", "view", "starmap", "combat", "music", "files", "actors", "world", "ui", "storage"] }
           },
           "preview": { "type": "boolean" },
           "icon_url": { "type": "string", "pattern": "^https://" },

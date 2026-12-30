@@ -10,6 +10,22 @@
 
 namespace mods {
 
+namespace {
+
+constexpr int kMaxPackFiles = 512;
+
+bool isAllowedModAsset(const QString& name)
+{
+    return name.endsWith(QStringLiteral(".wav"), Qt::CaseInsensitive) ||
+           name.endsWith(QStringLiteral(".ogg"), Qt::CaseInsensitive) ||
+           name.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive) ||
+           name.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive) ||
+           name.endsWith(QStringLiteral(".osmm"), Qt::CaseInsensitive) ||
+           name.endsWith(QStringLiteral(".osma"), Qt::CaseInsensitive);
+}
+
+} // namespace
+
 bool Packs::isSafeFileName(const QString& file)
 {
     if (file.isEmpty() || file.size() > 100)
@@ -34,7 +50,7 @@ bool Packs::isSafeFileName(const QString& file)
 
 bool Packs::registerPack(const QString& packId, const QString& packType, const QDir& folder, bool isSigned, const QHash<QString, QByteArray>& files)
 {
-    if (packId.isEmpty() || packType.isEmpty() || files.isEmpty())
+    if (packId.isEmpty() || packType.isEmpty() || files.isEmpty() || files.size() > kMaxPackFiles)
         return false;
     uint64_t total = 0;
     for (auto it = files.cbegin(); it != files.cend(); ++it) {
@@ -68,14 +84,12 @@ bool Packs::registerModFolder(const QString& modId, const QDir& folder, bool isS
         return false;
     QHash<QString, QByteArray> allowed;
     uint64_t total = 0;
-    for (auto it = files.cbegin(); it != files.cend(); ++it) {
-        const QString& name = it.key();
-        if (!isSafeFileName(name))
-            continue;
-        const bool isAsset = name.endsWith(QStringLiteral(".wav"), Qt::CaseInsensitive) ||
-                             name.endsWith(QStringLiteral(".ogg"), Qt::CaseInsensitive) ||
-                             name.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive);
-        if (!isAsset)
+    QStringList names = files.keys();
+    names.sort();
+    for (const QString& name : names) {
+        if (allowed.size() >= kMaxPackFiles)
+            break;
+        if (name == QStringLiteral("mod.json") || !isSafeFileName(name) || !isAllowedModAsset(name))
             continue;
         const QFileInfo fi(folder.filePath(name));
         if (!fi.exists() || !fi.isFile() || fi.isSymLink())
@@ -84,13 +98,15 @@ bool Packs::registerModFolder(const QString& modId, const QDir& folder, bool isS
         if (sz > kMaxFileBytes || total + sz > kMaxPackBytes)
             continue;
         total += sz;
-        allowed.insert(name, it.value());
+        allowed.insert(name, files.value(name));
     }
     if (!isSigned) {
         // Unsigned dev builds may ship synthesized assets not yet listed in mod.json's `files`.
-        const QStringList entries = folder.entryList({QStringLiteral("*.wav"), QStringLiteral("*.ogg"), QStringLiteral("*.json")}, QDir::Files | QDir::NoSymLinks);
+        const QStringList entries = folder.entryList(QDir::Files | QDir::NoSymLinks);
         for (const QString& name : entries) {
-            if (name == QStringLiteral("mod.json") || allowed.contains(name) || !isSafeFileName(name))
+            if (allowed.size() >= kMaxPackFiles)
+                break;
+            if (name == QStringLiteral("mod.json") || allowed.contains(name) || !isSafeFileName(name) || !isAllowedModAsset(name))
                 continue;
             const QFileInfo fi(folder.filePath(name));
             const uint64_t sz = uint64_t(std::max<qint64>(0, fi.size()));

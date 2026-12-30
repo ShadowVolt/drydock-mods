@@ -136,8 +136,8 @@ struct DisplayPack
     std::vector<DisplayDef> displays;
 };
 
-// Hard limits matching api/displays.schema.json and Wave 2 contracts.
-constexpr uint32_t kMaxDisplayImageDim = 1024;
+// Hard limits matching api/displays.schema.json.
+constexpr uint32_t kMaxDisplayImageDim = 2048;
 constexpr uint32_t kMaxDisplayImageBytes = kMaxDisplayImageDim * kMaxDisplayImageDim * 4u;
 constexpr uint32_t kMaxDisplaysJsonBytes = 256u * 1024u;
 

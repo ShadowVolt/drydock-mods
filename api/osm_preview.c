@@ -3,10 +3,16 @@
 // API 1.1: mirrors the scratch buffer and optional ship_draw export helper for Preview WASM builds.
 #if defined(__wasm__)
 #include <stdint.h>
+#include "osm.h"
 
 // The place in the mod's memory where the host lays the struct that a call is about, for as long as the call lasts: 0 when it
-// needs more than there is. Sized for API 1.1 structs and small batch transfers (e.g. OsmTaggedPart, OsmLight, OsmParticle).
+// needs more than there is. Kept compact at 4096 bytes: mod-to-host calls read directly from linear memory, so only
+// host-to-mod push payloads use this buffer.
 static _Alignas(16) uint8_t scratch[4096];
+_Static_assert(sizeof(OsmShipState) <= sizeof(scratch), "OsmShipState exceeds scratch");
+_Static_assert(sizeof(OsmDisplayInfo) <= sizeof(scratch), "OsmDisplayInfo exceeds scratch");
+_Static_assert(sizeof(OsmEvent) <= sizeof(scratch), "OsmEvent exceeds scratch");
+_Static_assert(sizeof(OsmDialogueCard) <= sizeof(scratch), "OsmDialogueCard exceeds scratch");
 __attribute__((export_name("osm_mod_scratch"))) uint32_t osm_mod_scratch(uint32_t bytes) {
   return bytes <= sizeof scratch ? (uint32_t)(uintptr_t)scratch : 0;
 }

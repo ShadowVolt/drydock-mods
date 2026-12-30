@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: MIT
-// The mod API, version 1.2. One header for a mod that runs in the game and in Drydock's Preview: C99 or C++,
+// The mod API, version 1.3. One header for a mod that runs in the game and in Drydock's Preview: C99 or C++,
 // the same source for both.
 //
 // In one file of the mod, before the include:   #define OSM_MAIN
 // Every mod defines the six functions under "The mod gives". One without displays writes OSM_NO_DISPLAYS, one
-// that wants no events OSM_NO_EVENTS, in place of them. A mod that implements osm_ship_draw defines
-// OSM_HAS_SHIP_DRAW before including this header (or includes OSM_NO_SHIP_DRAW when unused).
+// that wants no events OSM_NO_EVENTS, in place of them. Optional callbacks are enabled by defining OSM_HAS_SHIP_DRAW,
+// OSM_HAS_WORLD_TICK, or OSM_HAS_BUILDING_DRAW before including this header (or using OSM_NO_* helpers).
 //
 // Within a major version, nothing here changes or goes away. New calls come after the last, new fields at the end
 // of their struct.
 #ifndef OSM_H
 #define OSM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define OSM_API_MAJOR 1
-#define OSM_API_MINOR 2
+#define OSM_API_MINOR 3
 #define OSM_API_VERSION ((uint32_t)OSM_API_MAJOR << 16 | OSM_API_MINOR)
 
 #ifdef __cplusplus
@@ -31,6 +32,8 @@ typedef uint32_t OsmDisplay;
 typedef uint32_t OsmSound;
 typedef uint32_t OsmMesh;
 typedef uint32_t OsmBuilding;
+typedef uint32_t OsmArchetype;
+typedef uint32_t OsmClip;
 
 /* In all structs: text is UTF-8 and ends with a 0, cut between two letters where it is too long. A share goes from 0
  * to 1. Feet are the game's feet. In a ship's frame x is starboard, y the bow and z up.
@@ -89,7 +92,101 @@ enum {
   OSM_HAS_THROTTLE = 262144,
   OSM_HAS_UNITS = 524288,
   OSM_HAS_PLACE = 1048576,
-  OSM_HAS_FIRE = 2097152
+  OSM_HAS_FIRE = 2097152,
+  /* API 1.3 */
+  OSM_HAS_CREW_META = 4194304
+};
+
+/* API 1.3 frame kinds (osm_actors_submit, osm_sound_play_in, OsmServerActor.parent_kind, OsmPlayerView.parent_kind). */
+enum {
+  OSM_FRAME_SHIP = 1,
+  OSM_FRAME_BUILDING = 2,
+  OSM_FRAME_WORLD = 3
+};
+
+/* API 1.3 outfit kinds (OsmArchetypeDesc.outfit_kind). */
+enum {
+  OSM_OUTFIT_CIVILIAN = 0,
+  OSM_OUTFIT_UNIFORM = 1,
+  OSM_OUTFIT_VACSUIT = 2,
+  OSM_OUTFIT_ARMOR = 3,
+  OSM_OUTFIT_WORKWEAR = 4
+};
+
+/* API 1.3 canonical clip IDs (0..13). */
+enum {
+  OSM_CLIP_IDLE = 0,
+  OSM_CLIP_WALK = 1,
+  OSM_CLIP_RUN = 2,
+  OSM_CLIP_SIT = 3,
+  OSM_CLIP_SIT_EAT = 4,
+  OSM_CLIP_WORK_CONSOLE = 5,
+  OSM_CLIP_WORK_KNEEL = 6,
+  OSM_CLIP_TALK_GESTURE = 7,
+  OSM_CLIP_TALK_NOD = 8,
+  OSM_CLIP_SALUTE = 9,
+  OSM_CLIP_BRACE = 10,
+  OSM_CLIP_SLEEP = 11,
+  OSM_CLIP_CARRY = 12,
+  OSM_CLIP_COWER = 13
+};
+
+/* API 1.3 ambient city-walker suppression modes (osm_server_walker_mode). */
+enum {
+  OSM_WALKERS_OFF = 0,
+  OSM_WALKERS_TAKEOVER = 1,
+  OSM_WALKERS_HIDE = 2
+};
+
+/* API 1.3 actor instance flags (OsmActorInstance.flags). */
+enum {
+  OSM_ACTOR_TALKING = 1,
+  OSM_ACTOR_CAST_SHADOW = 2,
+  OSM_ACTOR_INTERACTABLE = 4,
+  OSM_ACTOR_NO_COLLIDE = 8,
+  OSM_ACTOR_LOD_NEAR = 16,
+  OSM_ACTOR_LOD_MID = 32,
+  OSM_ACTOR_LOD_FAR = 64
+};
+
+/* API 1.3 server actor flags (OsmServerActor.flags). */
+enum {
+  OSM_SA_IS_PLAYER = 1,
+  OSM_SA_IS_ALIVE = 2,
+  OSM_SA_IN_COMBAT = 4,
+  OSM_SA_SPEAKING = 8,
+  OSM_SA_HAS_GEAR = 16,
+  OSM_SA_AMBIENT_WALKER = 32
+};
+
+/* API 1.3 settlement kinds (OsmCityInfo.settlement_kind). */
+enum {
+  OSM_SETTLEMENT_CITY = 1,
+  OSM_SETTLEMENT_MILITARY_BASE = 2,
+  OSM_SETTLEMENT_OUTPOST = 3
+};
+
+/* API 1.3 world surface kinds (OsmSurfaceSample.surface_kind). */
+enum {
+  OSM_SURFACE_TERRAIN = 0,
+  OSM_SURFACE_PAVEMENT = 1,
+  OSM_SURFACE_ROAD_NET = 2,
+  OSM_SURFACE_BRIDGE = 3,
+  OSM_SURFACE_TUNNEL = 4,
+  OSM_SURFACE_PLATFORM = 5,
+  OSM_SURFACE_SEA_FLOOR = 6
+};
+
+/* API 1.3 ship metadata flags (OsmShipState.ship_flags). */
+enum {
+  OSM_SHIP_IS_STATION = 1,
+  OSM_SHIP_IS_PRIVATE = 2,
+  OSM_SHIP_IS_PIRATE = 4,
+  OSM_SHIP_HAS_BAR = 8,
+  OSM_SHIP_HAS_PANTRY = 16,
+  OSM_SHIP_HAS_GRAV_LS = 32,
+  OSM_SHIP_DOCKED_IN_BAY = 64,
+  OSM_SHIP_DIRECTLY_ABOARD = 128
 };
 
 typedef struct OsmShipState {
@@ -136,6 +233,19 @@ typedef struct OsmShipState {
   int32_t warp_setting;
   uint32_t burning;
   char place[64];               /* planet or system name */
+  /* API 1.3 trailing fields (guarded by `size` and OSM_HAS_CREW_META) */
+  uint32_t crew_capacity;
+  uint32_t empire_id;
+  char dominant_species[64];
+  uint32_t ship_structure;      /* 0=Hull, 1=Starship, 2=Spaceship, 4=Station */
+  uint32_t ship_flags;          /* OSM_SHIP_* bits */
+  float trade_range_ft;
+  uint32_t park_spacecraft;
+  float repair_secs;
+  float cargo_used;
+  float cargo_cap;
+  OsmShip parent_ship;
+  float to_parent[12];
 } OsmShipState;
 
 /* OsmContact.kind */
@@ -256,7 +366,10 @@ enum {
   OSM_EVENT_POWER_LOST = 23,
   OSM_EVENT_FIRE = 24,
   OSM_EVENT_SHIELDS_UP = 25,
-  OSM_EVENT_SHIELDS_OFF = 26
+  OSM_EVENT_SHIELDS_OFF = 26,
+  /* API 1.3 (dispatched to mods holding UseUi even without UseEvents) */
+  OSM_EVENT_INTERACT = 27,
+  OSM_EVENT_UI_CHOICE = 28
 };
 
 /* OsmEvent.flags for OSM_EVENT_HIT */
@@ -283,7 +396,10 @@ typedef struct OsmEvent {
 enum {
   OSM_AUDIO_VOICE = 0,
   OSM_AUDIO_KLAXON = 1,
-  OSM_AUDIO_SFX = 2
+  OSM_AUDIO_SFX = 2,
+  /* API 1.3 */
+  OSM_AUDIO_AMBIENT = 3,
+  OSM_AUDIO_CHATTER = 4
 };
 
 /* Particle billboard styles (OsmParticle.style). */
@@ -385,6 +501,266 @@ typedef struct OsmWhere { uint32_t size; uint32_t at; OsmShip aboard; uint32_t b
 enum { OSM_STAR_EXPLORED = 1, OSM_STAR_EMPTY = 2, OSM_STAR_BLACK_HOLE = 4, OSM_STAR_CITY = 8 };
 typedef struct OsmMapStar { uint32_t id; uint32_t flags; float at[3]; char name[64]; } OsmMapStar;
 typedef struct OsmMapLane { uint32_t from, to; uint32_t explored; } OsmMapLane;
+
+/* ---- API 1.3 structs (strictly 4-byte aligned uint32_t / float + fixed char[N] only) ---- */
+
+typedef struct OsmArchetypeDesc {
+  char species_key[64];
+  uint32_t dna_hash;
+  uint32_t chroma;
+  uint32_t outfit_kind;            /* OSM_OUTFIT_* */
+  uint32_t accent_rgba_primary;
+  uint32_t accent_rgba_secondary;
+  float body_scale_hint;
+  char custom_pack_id[64];
+  char custom_rig_file[64];
+  char outfit_pack_id[64];
+  char outfit_tex_file[64];
+} OsmArchetypeDesc;
+
+typedef struct OsmActorInstance {
+  uint32_t actor_id;
+  OsmArchetype archetype;
+  float xform[12];
+  uint32_t clip_a;
+  uint32_t clip_b;
+  float phase_a;
+  float phase_b;
+  float blend;
+  float head_yaw;
+  float head_pitch;
+  uint32_t tint_rgba;
+  float light[4];                  /* [r, g, b, sun_share]; sun_share < 0 auto-samples */
+  OsmMesh prop_mesh;
+  uint32_t flags;                  /* OSM_ACTOR_* */
+} OsmActorInstance;
+
+typedef struct OsmFloorSample {
+  uint32_t size;
+  float floor_z;
+  float normal[3];
+  float ceiling_z;
+  uint32_t room_id;
+  char room_name[64];
+  uint32_t in_gravity_well;
+  uint32_t has_floor;
+} OsmFloorSample;
+
+typedef struct OsmWalkRoom {
+  uint32_t room_id;
+  char name[64];
+  uint32_t room_type;
+  uint32_t access;
+  uint32_t gravity_type;
+  float gravity_up[3];
+  float air;
+  uint32_t light_state;
+  uint32_t sunlit;
+  float bbox_min[3];
+  float bbox_max[3];
+} OsmWalkRoom;
+
+enum {
+  OSM_EDGE_WALK = 0,
+  OSM_EDGE_DOOR = 1,
+  OSM_EDGE_LADDER = 2,
+  OSM_EDGE_LIFT = 3,
+  OSM_EDGE_AIRLOCK = 4,
+  OSM_EDGE_STAIR = 5
+};
+
+typedef struct OsmWalkEdge {
+  uint32_t edge_id;
+  uint32_t edge_kind;
+  uint32_t from_room;
+  uint32_t to_room;
+  uint32_t part_id;
+  float p0[3];
+  float p1[3];
+  uint32_t access;
+  uint32_t open;
+  uint32_t locked;
+  uint32_t lift_id;
+  uint32_t stop_index;
+  char stop_name[32];
+  float gravity_up[3];
+} OsmWalkEdge;
+
+enum {
+  OSM_SPOT_GENERIC = 0,
+  OSM_SPOT_BERTH = 1,
+  OSM_SPOT_STATION = 2,
+  OSM_SPOT_SEAT = 3,
+  OSM_SPOT_WORK = 4,
+  OSM_SPOT_WAYPOINT = 5,
+  OSM_SPOT_ITEM = 6,
+  OSM_SPOT_GAME_TABLE = 7,
+  OSM_SPOT_CITIZEN_POST = 8,
+  OSM_SPOT_TROOP_POST = 9,
+  OSM_SPOT_LIVESTOCK_POST = 10,
+  OSM_SPOT_STATION_DESIGNER = 11,
+  OSM_SPOT_PARKING_SPOT = 12,
+  OSM_SPOT_VEHICLE_BAY = 13
+};
+
+typedef struct OsmWalkSpot {
+  uint32_t spot_id;
+  uint32_t spot_kind;
+  uint32_t room_id;
+  uint32_t part_id;
+  float pos[3];
+  float facing[3];
+  uint32_t posture;
+  uint32_t occupied;
+  float gravity_up[3];
+  uint32_t berth_type;
+  uint32_t flags;
+} OsmWalkSpot;
+
+typedef struct OsmRosterEntry {
+  uint32_t berth_id;
+  uint32_t occ_id;
+  char occ_name[64];
+  uint32_t berth_type;
+  uint32_t role;
+  char species_key[64];
+  uint32_t flags;
+} OsmRosterEntry;
+
+typedef struct OsmCityInfo {
+  uint32_t size;
+  uint32_t settlement_kind;        /* OSM_SETTLEMENT_* */
+  uint32_t capitol_id;
+  uint32_t empire_id;
+  char name[64];
+  char resident_species[64];
+  uint32_t residents;
+  uint32_t employed;
+  uint32_t has_morale;
+  float morale_x100;
+  uint32_t has_air;
+  uint32_t power_short;
+  float sun_elev_rad;
+  float sun_level;
+  uint32_t wx_condition;
+  uint32_t hazard_kind;
+  float wind_fps[3];
+  uint32_t flags;
+} OsmCityInfo;
+
+typedef struct OsmBuildingInfo {
+  OsmBuilding handle;
+  uint32_t industry_type;
+  uint32_t capitol_id;
+  uint32_t empire_id;
+  uint32_t platform_id;
+  uint32_t enclosure_id;
+  uint32_t is_military;
+  uint32_t is_undersea;
+  uint32_t design_loaded;
+  uint32_t under_construction;
+  uint32_t residents;
+  uint32_t workers;
+  float transform[12];             /* planet-local feet */
+  float site_min[3];               /* building-local feet */
+  float site_max[3];               /* building-local feet */
+  float hull_min[3];               /* building-local feet */
+  float hull_max[3];               /* building-local feet */
+  uint32_t entrance_count;
+  float entrances[4][3];           /* planet-local feet */
+} OsmBuildingInfo;
+
+typedef struct OsmRoadSegment {
+  uint32_t road_type;              /* 11-13 legacy geo-roads, 20-25 road net */
+  uint32_t flags;                  /* bridge/tunnel flags */
+  float width_ft;
+  float start_alt_msl;
+  float end_alt_msl;
+  float start_xyz[3];              /* planet-local feet */
+  float end_xyz[3];                /* planet-local feet */
+} OsmRoadSegment;
+
+typedef struct OsmFenceSegment {
+  uint32_t platform_id;
+  uint32_t enclosure_id;
+  float height_ft;
+  float start_xyz[3];              /* planet-local feet */
+  float end_xyz[3];                /* planet-local feet */
+} OsmFenceSegment;
+
+typedef struct OsmSurfaceSample {
+  uint32_t size;
+  uint32_t has_surface;
+  uint32_t surface_kind;           /* OSM_SURFACE_* */
+  uint32_t pavement_type;
+  uint32_t platform_id;
+  float alt_msl;
+  float sea_depth_ft;
+  float surface_xyz[3];            /* planet-local feet */
+  float normal[3];
+  float north[3];
+  float east[3];
+  float up[3];
+} OsmSurfaceSample;
+
+typedef struct OsmWorldFrame {
+  uint32_t size;
+  uint32_t world_id;
+  uint32_t world_kind;
+  float radius_ft;
+  float utc_s;
+  float sun_phase;
+  uint32_t in_enclosure;
+  float ambient_rgb[3];
+  float fog_density;
+  float fog_rgb[3];
+} OsmWorldFrame;
+
+typedef struct OsmServerActor {
+  uint32_t atom_id;
+  uint32_t parent_kind;            /* OSM_FRAME_* */
+  uint32_t parent_handle;
+  float pos[3];
+  float yaw;
+  float speed;
+  uint32_t npc_role;
+  uint32_t station_id;
+  uint32_t posture;
+  char species_key[64];
+  uint32_t chroma;
+  uint32_t flags;                  /* OSM_SA_* */
+} OsmServerActor;
+
+typedef struct OsmActorCue {
+  uint32_t flags;
+  char bubble_text[128];
+  float bubble_duration_s;
+  float glance_dir[3];
+  uint32_t has_glance;
+  uint32_t idle_hint;
+} OsmActorCue;
+
+typedef struct OsmPlayerView {
+  uint32_t size;
+  uint32_t parent_kind;            /* OSM_FRAME_* */
+  uint32_t parent_handle;
+  float pos[3];
+  float eye[3];
+  float look[3];
+  char room_name[64];
+  uint32_t flags;
+} OsmPlayerView;
+
+typedef struct OsmDialogueCard {
+  uint32_t size;
+  uint32_t actor_id;
+  char speaker[64];
+  char subtitle[64];
+  char body[256];
+  uint32_t choice_count;
+  char choices[4][64];
+  uint32_t flags;
+} OsmDialogueCard;
 
 /* "up": the face is a plate in the floor or on a table. The display rests in it, and rises out of it while a player sits at the command station that is nearest to
  * the face. The mod does that, with osm_stations, osm_pace and, for a panel, osm_scene_panel. */
@@ -500,7 +876,7 @@ OSM_CALL(osm_draw_mesh) void osm_draw_mesh(OsmShip ship, OsmMesh mesh, const flo
 OSM_CALL(osm_pack_list) uint32_t osm_pack_list(const char* pack_type, char* out, uint32_t stride, uint32_t most);
 OSM_CALL(osm_pack_file) uint32_t osm_pack_file(const char* pack_id, const char* file, uint8_t* out, uint32_t most);
 
-/* Decode a PNG image into RGBA8 pixels (available to every mod; hard cap: 1024x1024 / 4194304 bytes).
+/* Decode a PNG image into RGBA8 pixels (available to every mod; hard cap: 2048x2048 / 16777216 bytes).
  * Returns 1 on success, 0 on invalid/corrupt/oversized PNG or w*h*4 > max_bytes.
  * Passing out_rgba == NULL queries dimensions only (still validates PNG and caps). */
 OSM_CALL(osm_image_decode) uint32_t osm_image_decode(const uint8_t* data, uint32_t len, uint32_t* out_w, uint32_t* out_h, uint8_t* out_rgba, uint32_t max_bytes);
@@ -525,6 +901,54 @@ OSM_CALL(osm_music_stop) void osm_music_stop(float fade_s);
 OSM_CALL(osm_panel_view) int osm_panel_view(OsmDisplay display, uint32_t px);
 OSM_CALL(osm_ship_aboard) int osm_ship_aboard(OsmShip ship);
 OSM_CALL(osm_sound_playing) int osm_sound_playing(uint32_t voice);
+
+/* ---- API 1.3 host calls ---- */
+
+/* GPU-instanced actors, rigs, and clips (uses: "actors"). */
+OSM_CALL(osm_archetype_from_species) OsmArchetype osm_archetype_from_species(const OsmArchetypeDesc* desc);
+OSM_CALL(osm_archetype_ready) uint32_t osm_archetype_ready(OsmArchetype arch);
+OSM_CALL(osm_archetype_free) void osm_archetype_free(OsmArchetype arch);
+OSM_CALL(osm_clip_load) OsmClip osm_clip_load(const char* pack_id, const char* file);
+OSM_CALL(osm_actors_submit) uint32_t osm_actors_submit(uint32_t frame_kind, uint32_t frame_handle, const OsmActorInstance* list, uint32_t stride, uint32_t count);
+
+/* Ship, building, and world navigation queries (uses: "world"). */
+OSM_CALL(osm_ship_walk_rooms) uint32_t osm_ship_walk_rooms(OsmShip ship, OsmWalkRoom* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_ship_walk_edges) uint32_t osm_ship_walk_edges(OsmShip ship, OsmWalkEdge* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_ship_walk_spots) uint32_t osm_ship_walk_spots(OsmShip ship, OsmWalkSpot* out, uint32_t stride, uint32_t most);
+static inline uint32_t osm_ship_floor_sample(OsmShip ship, const float at[3], const float up[3], OsmFloorSample* out);
+OSM_CALL(osm_ship_roster) uint32_t osm_ship_roster(OsmShip ship, OsmRosterEntry* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_empire_person_name) uint32_t osm_empire_person_name(uint32_t empire_id, uint32_t seed, uint32_t sex, char* out, uint32_t most);
+static inline uint32_t osm_city_info(OsmCityInfo* out);
+OSM_CALL(osm_city_buildings) uint32_t osm_city_buildings(OsmBuildingInfo* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_world_roads) uint32_t osm_world_roads(OsmRoadSegment* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_city_fences) uint32_t osm_city_fences(OsmFenceSegment* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_building_walk_rooms) uint32_t osm_building_walk_rooms(OsmBuilding building, OsmWalkRoom* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_building_walk_edges) uint32_t osm_building_walk_edges(OsmBuilding building, OsmWalkEdge* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_building_walk_spots) uint32_t osm_building_walk_spots(OsmBuilding building, OsmWalkSpot* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_building_parts_tagged) uint32_t osm_building_parts_tagged(OsmBuilding building, const char* tag, OsmTaggedPart* out, uint32_t stride, uint32_t most);
+static inline uint32_t osm_world_surface_sample(const float at[3], float ref_alt_msl, uint32_t platform_hint, OsmSurfaceSample* out);
+static inline uint32_t osm_world_frame(OsmWorldFrame* out);
+
+/* Server actor observation, cosmetic cues, and ambient walker mode (uses: "actors"). */
+OSM_CALL(osm_server_actors) uint32_t osm_server_actors(OsmServerActor* out, uint32_t stride, uint32_t most);
+OSM_CALL(osm_server_actor_cue) uint32_t osm_server_actor_cue(uint32_t atom_id, const OsmActorCue* cue);
+OSM_CALL(osm_server_walker_mode) uint32_t osm_server_walker_mode(uint32_t mode);
+
+/* Player gaze, speech bubbles, interact prompt, and non-pausing HUD card (uses: "ui"). */
+static inline uint32_t osm_player_view(OsmPlayerView* out);
+OSM_CALL(osm_speech_bubble) uint32_t osm_speech_bubble(uint32_t actor_id, const char* text, float duration_s, uint32_t style);
+OSM_CALL(osm_ui_prompt) void osm_ui_prompt(uint32_t actor_id, const char* key_label, const char* text);
+static inline uint32_t osm_ui_card_open(const OsmDialogueCard* card);
+OSM_CALL(osm_ui_card_close) void osm_ui_card_close(void);
+
+/* Sandboxed persistent per-mod storage (uses: "storage"). */
+OSM_CALL(osm_store_get) uint32_t osm_store_get(const char* key, uint8_t* out, uint32_t most);
+OSM_CALL(osm_store_set) uint32_t osm_store_set(const char* key, const uint8_t* data, uint32_t len);
+OSM_CALL(osm_store_del) uint32_t osm_store_del(const char* key);
+OSM_CALL(osm_store_list) uint32_t osm_store_list(const char* prefix, char* out, uint32_t stride, uint32_t most);
+
+/* Frame-unambiguous spatial audio playback (uses: "audio"). */
+OSM_CALL(osm_sound_play_in) uint32_t osm_sound_play_in(OsmSound sound, uint32_t frame_kind, uint32_t frame_handle, const float at[3], float gain, float pitch, uint32_t flags);
 
 /* ---------------------------------------------------------------- The mod gives */
 
@@ -553,6 +977,14 @@ OSM_GIVES(osm_event) void osm_event(OsmShip ship, const OsmEvent* event);
 /* API 1.1: called for every visible/aboard non-cloaked ship (even with zero #osd1- tags) at osm_ship_pace rate. */
 OSM_GIVES(osm_ship_draw) void osm_ship_draw(OsmShip ship, double seconds);
 #endif
+#if defined(OSM_HAS_WORLD_TICK)
+/* API 1.3: called once per world render frame even when no ship is in view. */
+OSM_GIVES(osm_world_tick) void osm_world_tick(double seconds);
+#endif
+#if defined(OSM_HAS_BUILDING_DRAW)
+/* API 1.3: called for visible buildings during world/building rendering. */
+OSM_GIVES(osm_building_draw) void osm_building_draw(OsmBuilding building, double seconds);
+#endif
 
 #define OSM_NO_DISPLAYS \
   void osm_display_open(OsmDisplay display, const OsmDisplayInfo* info) { (void)display; (void)info; } \
@@ -562,6 +994,10 @@ OSM_GIVES(osm_ship_draw) void osm_ship_draw(OsmShip ship, double seconds);
   void osm_event(OsmShip ship, const OsmEvent* event) { (void)ship; (void)event; }
 #define OSM_NO_SHIP_DRAW \
   void osm_ship_draw(OsmShip ship, double seconds) { (void)ship; (void)seconds; }
+#define OSM_NO_WORLD_TICK \
+  void osm_world_tick(double seconds) { (void)seconds; }
+#define OSM_NO_BUILDING_DRAW \
+  void osm_building_draw(OsmBuilding building, double seconds) { (void)building; (void)seconds; }
 
 /* ---------------------------------------------------------------- How the two find each other */
 
@@ -571,6 +1007,44 @@ __attribute__((import_module("osm"), import_name("osm_ship_state"))) extern int 
 static inline int osm_ship_state(OsmShip ship, OsmShipState* out) {
   out->size = (uint32_t)sizeof *out;
   return osm_host_ship_state(ship, out);
+}
+
+__attribute__((import_module("osm"), import_name("osm_ship_floor_sample"))) extern uint32_t osm_host_ship_floor_sample(OsmShip ship, const float at[3], const float up[3], OsmFloorSample* out);
+static inline uint32_t osm_ship_floor_sample(OsmShip ship, const float at[3], const float up[3], OsmFloorSample* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host_ship_floor_sample(ship, at, up, out);
+}
+
+__attribute__((import_module("osm"), import_name("osm_city_info"))) extern uint32_t osm_host_city_info(OsmCityInfo* out);
+static inline uint32_t osm_city_info(OsmCityInfo* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host_city_info(out);
+}
+
+__attribute__((import_module("osm"), import_name("osm_world_surface_sample"))) extern uint32_t osm_host_world_surface_sample(const float at[3], float ref_alt_msl, uint32_t platform_hint, OsmSurfaceSample* out);
+static inline uint32_t osm_world_surface_sample(const float at[3], float ref_alt_msl, uint32_t platform_hint, OsmSurfaceSample* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host_world_surface_sample(at, ref_alt_msl, platform_hint, out);
+}
+
+__attribute__((import_module("osm"), import_name("osm_world_frame"))) extern uint32_t osm_host_world_frame(OsmWorldFrame* out);
+static inline uint32_t osm_world_frame(OsmWorldFrame* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host_world_frame(out);
+}
+
+__attribute__((import_module("osm"), import_name("osm_player_view"))) extern uint32_t osm_host_player_view(OsmPlayerView* out);
+static inline uint32_t osm_player_view(OsmPlayerView* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host_player_view(out);
+}
+
+__attribute__((import_module("osm"), import_name("osm_ui_card_open"))) extern uint32_t osm_host_ui_card_open(const OsmDialogueCard* card);
+static inline uint32_t osm_ui_card_open(const OsmDialogueCard* card) {
+  if (!card) return 0;
+  OsmDialogueCard copy = *card;
+  if (copy.size == 0) copy.size = (uint32_t)sizeof copy;
+  return osm_host_ui_card_open(&copy);
 }
 
 #else
@@ -650,6 +1124,41 @@ typedef struct OsmHost {
   int (*panel_view)(void* self, OsmDisplay display, uint32_t px);
   int (*ship_aboard)(void* self, OsmShip ship);
   int (*sound_playing)(void* self, uint32_t voice);
+  /* API 1.3 trailing calls (33 slots) */
+  OsmArchetype (*archetype_from_species)(void* self, const OsmArchetypeDesc* desc);
+  uint32_t (*archetype_ready)(void* self, OsmArchetype arch);
+  void (*archetype_free)(void* self, OsmArchetype arch);
+  OsmClip (*clip_load)(void* self, const char* pack_id, const char* file);
+  uint32_t (*actors_submit)(void* self, uint32_t frame_kind, uint32_t frame_handle, const OsmActorInstance* list, uint32_t stride, uint32_t count);
+  uint32_t (*ship_walk_rooms)(void* self, OsmShip ship, OsmWalkRoom* out, uint32_t stride, uint32_t most);
+  uint32_t (*ship_walk_edges)(void* self, OsmShip ship, OsmWalkEdge* out, uint32_t stride, uint32_t most);
+  uint32_t (*ship_walk_spots)(void* self, OsmShip ship, OsmWalkSpot* out, uint32_t stride, uint32_t most);
+  uint32_t (*ship_floor_sample)(void* self, OsmShip ship, const float at[3], const float up[3], OsmFloorSample* out);
+  uint32_t (*ship_roster)(void* self, OsmShip ship, OsmRosterEntry* out, uint32_t stride, uint32_t most);
+  uint32_t (*city_info)(void* self, OsmCityInfo* out);
+  uint32_t (*city_buildings)(void* self, OsmBuildingInfo* out, uint32_t stride, uint32_t most);
+  uint32_t (*world_roads)(void* self, OsmRoadSegment* out, uint32_t stride, uint32_t most);
+  uint32_t (*city_fences)(void* self, OsmFenceSegment* out, uint32_t stride, uint32_t most);
+  uint32_t (*building_walk_rooms)(void* self, OsmBuilding building, OsmWalkRoom* out, uint32_t stride, uint32_t most);
+  uint32_t (*building_walk_edges)(void* self, OsmBuilding building, OsmWalkEdge* out, uint32_t stride, uint32_t most);
+  uint32_t (*building_walk_spots)(void* self, OsmBuilding building, OsmWalkSpot* out, uint32_t stride, uint32_t most);
+  uint32_t (*building_parts_tagged)(void* self, OsmBuilding building, const char* tag, OsmTaggedPart* out, uint32_t stride, uint32_t most);
+  uint32_t (*world_surface_sample)(void* self, const float at[3], float ref_alt_msl, uint32_t platform_hint, OsmSurfaceSample* out);
+  uint32_t (*world_frame)(void* self, OsmWorldFrame* out);
+  uint32_t (*server_actors)(void* self, OsmServerActor* out, uint32_t stride, uint32_t most);
+  uint32_t (*server_actor_cue)(void* self, uint32_t atom_id, const OsmActorCue* cue);
+  uint32_t (*server_walker_mode)(void* self, uint32_t mode);
+  uint32_t (*player_view)(void* self, OsmPlayerView* out);
+  uint32_t (*speech_bubble)(void* self, uint32_t actor_id, const char* text, float duration_s, uint32_t style);
+  void (*ui_prompt)(void* self, uint32_t actor_id, const char* key_label, const char* text);
+  uint32_t (*ui_card_open)(void* self, const OsmDialogueCard* card);
+  void (*ui_card_close)(void* self);
+  uint32_t (*store_get)(void* self, const char* key, uint8_t* out, uint32_t most);
+  uint32_t (*store_set)(void* self, const char* key, const uint8_t* data, uint32_t len);
+  uint32_t (*store_del)(void* self, const char* key);
+  uint32_t (*store_list)(void* self, const char* prefix, char* out, uint32_t stride, uint32_t most);
+  uint32_t (*sound_play_in)(void* self, OsmSound sound, uint32_t frame_kind, uint32_t frame_handle, const float at[3], float gain, float pitch, uint32_t flags);
+  uint32_t (*empire_person_name)(void* self, uint32_t empire_id, uint32_t seed, uint32_t sex, char* out, uint32_t most);
 } OsmHost;
 
 typedef struct OsmMod {
@@ -663,6 +1172,9 @@ typedef struct OsmMod {
   void (*event)(OsmShip ship, const OsmEvent* event);
   /* API 1.1 trailing callback */
   void (*ship_draw)(OsmShip ship, double seconds);
+  /* API 1.3 trailing callbacks */
+  void (*world_tick)(double seconds);
+  void (*building_draw)(OsmBuilding building, double seconds);
 } OsmMod;
 
 #if defined(_WIN32)
@@ -753,6 +1265,64 @@ static inline void osm_music_stop(float fade_s) { if (osm_host->music_stop) osm_
 static inline int osm_panel_view(OsmDisplay display, uint32_t px) { return osm_host->panel_view ? osm_host->panel_view(osm_host->self, display, px) : 0; }
 static inline int osm_ship_aboard(OsmShip ship) { return osm_host->ship_aboard ? osm_host->ship_aboard(osm_host->self, ship) : 0; }
 static inline int osm_sound_playing(uint32_t voice) { return osm_host->sound_playing ? osm_host->sound_playing(osm_host->self, voice) : 0; }
+static inline OsmArchetype osm_archetype_from_species(const OsmArchetypeDesc* desc) { return osm_host->archetype_from_species ? osm_host->archetype_from_species(osm_host->self, desc) : 0; }
+static inline uint32_t osm_archetype_ready(OsmArchetype arch) { return osm_host->archetype_ready ? osm_host->archetype_ready(osm_host->self, arch) : 0; }
+static inline void osm_archetype_free(OsmArchetype arch) { if (osm_host->archetype_free) osm_host->archetype_free(osm_host->self, arch); }
+static inline OsmClip osm_clip_load(const char* pack_id, const char* file) { return osm_host->clip_load ? osm_host->clip_load(osm_host->self, pack_id, file) : 0; }
+static inline uint32_t osm_actors_submit(uint32_t frame_kind, uint32_t frame_handle, const OsmActorInstance* list, uint32_t stride, uint32_t count) { return osm_host->actors_submit ? osm_host->actors_submit(osm_host->self, frame_kind, frame_handle, list, stride, count) : 0; }
+static inline uint32_t osm_ship_walk_rooms(OsmShip ship, OsmWalkRoom* out, uint32_t stride, uint32_t most) { return osm_host->ship_walk_rooms ? osm_host->ship_walk_rooms(osm_host->self, ship, out, stride, most) : 0; }
+static inline uint32_t osm_ship_walk_edges(OsmShip ship, OsmWalkEdge* out, uint32_t stride, uint32_t most) { return osm_host->ship_walk_edges ? osm_host->ship_walk_edges(osm_host->self, ship, out, stride, most) : 0; }
+static inline uint32_t osm_ship_walk_spots(OsmShip ship, OsmWalkSpot* out, uint32_t stride, uint32_t most) { return osm_host->ship_walk_spots ? osm_host->ship_walk_spots(osm_host->self, ship, out, stride, most) : 0; }
+static inline uint32_t osm_ship_floor_sample(OsmShip ship, const float at[3], const float up[3], OsmFloorSample* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host->ship_floor_sample ? osm_host->ship_floor_sample(osm_host->self, ship, at, up, out) : 0;
+}
+static inline uint32_t osm_ship_roster(OsmShip ship, OsmRosterEntry* out, uint32_t stride, uint32_t most) { return osm_host->ship_roster ? osm_host->ship_roster(osm_host->self, ship, out, stride, most) : 0; }
+static inline uint32_t osm_city_info(OsmCityInfo* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host->city_info ? osm_host->city_info(osm_host->self, out) : 0;
+}
+static inline uint32_t osm_city_buildings(OsmBuildingInfo* out, uint32_t stride, uint32_t most) { return osm_host->city_buildings ? osm_host->city_buildings(osm_host->self, out, stride, most) : 0; }
+static inline uint32_t osm_world_roads(OsmRoadSegment* out, uint32_t stride, uint32_t most) { return osm_host->world_roads ? osm_host->world_roads(osm_host->self, out, stride, most) : 0; }
+static inline uint32_t osm_city_fences(OsmFenceSegment* out, uint32_t stride, uint32_t most) { return osm_host->city_fences ? osm_host->city_fences(osm_host->self, out, stride, most) : 0; }
+static inline uint32_t osm_building_walk_rooms(OsmBuilding building, OsmWalkRoom* out, uint32_t stride, uint32_t most) { return osm_host->building_walk_rooms ? osm_host->building_walk_rooms(osm_host->self, building, out, stride, most) : 0; }
+static inline uint32_t osm_building_walk_edges(OsmBuilding building, OsmWalkEdge* out, uint32_t stride, uint32_t most) { return osm_host->building_walk_edges ? osm_host->building_walk_edges(osm_host->self, building, out, stride, most) : 0; }
+static inline uint32_t osm_building_walk_spots(OsmBuilding building, OsmWalkSpot* out, uint32_t stride, uint32_t most) { return osm_host->building_walk_spots ? osm_host->building_walk_spots(osm_host->self, building, out, stride, most) : 0; }
+static inline uint32_t osm_building_parts_tagged(OsmBuilding building, const char* tag, OsmTaggedPart* out, uint32_t stride, uint32_t most) { return osm_host->building_parts_tagged ? osm_host->building_parts_tagged(osm_host->self, building, tag, out, stride, most) : 0; }
+static inline uint32_t osm_world_surface_sample(const float at[3], float ref_alt_msl, uint32_t platform_hint, OsmSurfaceSample* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host->world_surface_sample ? osm_host->world_surface_sample(osm_host->self, at, ref_alt_msl, platform_hint, out) : 0;
+}
+static inline uint32_t osm_world_frame(OsmWorldFrame* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host->world_frame ? osm_host->world_frame(osm_host->self, out) : 0;
+}
+static inline uint32_t osm_server_actors(OsmServerActor* out, uint32_t stride, uint32_t most) { return osm_host->server_actors ? osm_host->server_actors(osm_host->self, out, stride, most) : 0; }
+static inline uint32_t osm_server_actor_cue(uint32_t atom_id, const OsmActorCue* cue) { return osm_host->server_actor_cue ? osm_host->server_actor_cue(osm_host->self, atom_id, cue) : 0; }
+static inline uint32_t osm_server_walker_mode(uint32_t mode) { return osm_host->server_walker_mode ? osm_host->server_walker_mode(osm_host->self, mode) : 0; }
+static inline uint32_t osm_player_view(OsmPlayerView* out) {
+  if (out) out->size = (uint32_t)sizeof *out;
+  return osm_host->player_view ? osm_host->player_view(osm_host->self, out) : 0;
+}
+static inline uint32_t osm_speech_bubble(uint32_t actor_id, const char* text, float duration_s, uint32_t style) { return osm_host->speech_bubble ? osm_host->speech_bubble(osm_host->self, actor_id, text, duration_s, style) : 0; }
+static inline void osm_ui_prompt(uint32_t actor_id, const char* key_label, const char* text) { if (osm_host->ui_prompt) osm_host->ui_prompt(osm_host->self, actor_id, key_label, text); }
+static inline uint32_t osm_ui_card_open(const OsmDialogueCard* card) {
+  if (!osm_host->ui_card_open || !card) return 0;
+  OsmDialogueCard copy = *card;
+  if (copy.size == 0) copy.size = (uint32_t)sizeof copy;
+  return osm_host->ui_card_open(osm_host->self, &copy);
+}
+static inline void osm_ui_card_close(void) { if (osm_host->ui_card_close) osm_host->ui_card_close(osm_host->self); }
+static inline uint32_t osm_store_get(const char* key, uint8_t* out, uint32_t most) { return osm_host->store_get ? osm_host->store_get(osm_host->self, key, out, most) : 0; }
+static inline uint32_t osm_store_set(const char* key, const uint8_t* data, uint32_t len) { return osm_host->store_set ? osm_host->store_set(osm_host->self, key, data, len) : 0; }
+static inline uint32_t osm_store_del(const char* key) { return osm_host->store_del ? osm_host->store_del(osm_host->self, key) : 0; }
+static inline uint32_t osm_store_list(const char* prefix, char* out, uint32_t stride, uint32_t most) { return osm_host->store_list ? osm_host->store_list(osm_host->self, prefix, out, stride, most) : 0; }
+static inline uint32_t osm_sound_play_in(OsmSound sound, uint32_t frame_kind, uint32_t frame_handle, const float at[3], float gain, float pitch, uint32_t flags) { return osm_host->sound_play_in ? osm_host->sound_play_in(osm_host->self, sound, frame_kind, frame_handle, at, gain, pitch, flags) : 0; }
+static inline uint32_t osm_empire_person_name(uint32_t empire_id, uint32_t seed, uint32_t sex, char* out, uint32_t most) {
+  return (osm_host && osm_host->size >= (uint32_t)(offsetof(OsmHost, empire_person_name) + sizeof(void*)) && osm_host->empire_person_name)
+             ? osm_host->empire_person_name(osm_host->self, empire_id, seed, sex, out, most)
+             : 0;
+}
 
 #if defined(OSM_MAIN)
 const OsmHost* osm_host = 0;
@@ -770,6 +1340,16 @@ int osm_mod_entry(const OsmHost* host, OsmMod* mod) {
   mod->ship_draw = osm_ship_draw;
 #else
   mod->ship_draw = 0;
+#endif
+#if defined(OSM_HAS_WORLD_TICK)
+  mod->world_tick = osm_world_tick;
+#else
+  mod->world_tick = 0;
+#endif
+#if defined(OSM_HAS_BUILDING_DRAW)
+  mod->building_draw = osm_building_draw;
+#else
+  mod->building_draw = 0;
 #endif
   return 1;
 }

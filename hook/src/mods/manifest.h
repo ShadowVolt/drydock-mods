@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// mod.json, as api/manifest.md and api/manifest.schema.json have it (API 1.2).
+// mod.json, as api/manifest.md and api/manifest.schema.json have it (API 1.3).
 // Fields that aren't known are left out; a wrong one refuses the mod or asset pack.
 #pragma once
 
@@ -34,6 +34,11 @@ enum Use : uint32_t {
     UseCombat = 16384,
     UseMusic = 32768,
     UseFiles = 65536,
+    // API 1.3
+    UseActors = 131072,
+    UseWorld = 262144,
+    UseUi = 524288,
+    UseStorage = 1048576,
 };
 
 struct DisplayKind
@@ -51,7 +56,7 @@ struct Option
 {
     QString id, name, description, byDefault;
     QString type = QStringLiteral("choice"); // "choice", "folder", or "pack-ref"
-    QString packType;                        // for "pack-ref": "voice", "klaxon", "models", "displays"
+    QString packType;                        // for "pack-ref": "voice", "klaxon", "models", "displays", "npc"
     QVector<Choice> choices;
 };
 
@@ -68,7 +73,8 @@ struct Manifest
     QString id, tagId, name, description, version;
     int apiMajor = 0, apiMinor = 0;
     QString kind;      // "mod" (default) or "assets"
-    QString packType;  // optional: "voice", "klaxon", "models", "displays"
+    bool defaultEnabled = true; // API 1.3: false => opt-in (enabled iff id in mods.json on[] && id not in off[])
+    QString packType;  // optional: "voice", "klaxon", "models", "displays", "npc"
     QVector<DisplayKind> displays;
     uint32_t uses = 0; // Use, added up
     QString native;      // Windows DLL, empty for null / asset packs
@@ -76,6 +82,7 @@ struct Manifest
     QString preview;     // empty for none
     QVector<Option> options;
     QVector<Mixin> mixins;
+    QStringList runtimeHiddenPrefixes; // API 1.3 objects[].tag.prefix with runtime_hidden: true
     QHash<QString, QByteArray> files; // name to sha256, in lower-case hex
 
     bool isAssets() const { return kind == QLatin1String("assets"); }

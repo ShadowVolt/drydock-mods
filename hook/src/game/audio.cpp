@@ -27,6 +27,7 @@ constexpr int kAlLooping = 0x1007;
 constexpr int kAlGain = 0x100A;
 constexpr int kAlPitch = 0x1003;
 constexpr int kAlPosition = 0x1004;
+constexpr int kAlSourceRelative = 0x202;
 constexpr int kAlSourceState = 0x1010;
 constexpr int kAlPlaying = 0x1012;
 
@@ -43,6 +44,16 @@ using AlGetSourceiFn = void (*)(uint32_t, int, int*);
 QString packKey(const QString& modId, const QString& packId)
 {
     return modId + QLatin1Char('\0') + packId;
+}
+
+uint64_t frameKey(uint32_t frameKind, uint32_t frameHandle)
+{
+    return (uint64_t(frameKind) << 32) | uint64_t(frameHandle);
+}
+
+bool isSpatialPoolChannel(uint32_t channel)
+{
+    return channel == OSM_AUDIO_AMBIENT || channel == OSM_AUDIO_CHATTER;
 }
 
 } // namespace
@@ -64,6 +75,46 @@ void Audio::setPacks(const mods::Packs* packs)
 {
     QMutexLocker locked(&m_lock);
     m_packs = packs;
+}
+
+void Audio::setFrameMatrix(uint32_t frameKind, uint32_t frameHandle, const double model[16])
+{
+    if (!frameKind || (!frameHandle && frameKind != OSM_FRAME_WORLD))
+        return;
+    QMutexLocker locked(&m_lock);
+    const uint64_t key = frameKey(frameKind, frameHandle);
+    if (!model) {
+        m_frameMatrices.remove(key);
+        return;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(model[i]))
+            return;
+    }
+    FrameMatrix fm;
+    std::memcpy(fm.m, model, sizeof(fm.m));
+    m_frameMatrices.insert(key, fm);
+}
+
+void Audio::transformToListenerSpace(const double model[16], const float local[3], float out[3])
+{
+    if (!out)
+        return;
+    const double x = (local && std::isfinite(local[0])) ? double(local[0]) : 0.0;
+    const double y = (local && std::isfinite(local[1])) ? double(local[1]) : 0.0;
+    const double z = (local && std::isfinite(local[2])) ? double(local[2]) : 0.0;
+    if (!model) {
+        out[0] = float(x);
+        out[1] = float(y);
+        out[2] = float(z);
+        return;
+    }
+    const double ox = model[0] * x + model[4] * y + model[8] * z + model[12];
+    const double oy = model[1] * x + model[5] * y + model[9] * z + model[13];
+    const double oz = model[2] * x + model[6] * y + model[10] * z + model[14];
+    out[0] = std::isfinite(ox) ? float(ox) : 0.f;
+    out[1] = std::isfinite(oy) ? float(oy) : 0.f;
+    out[2] = std::isfinite(oz) ? float(oz) : 0.f;
 }
 
 void Audio::ensureOpenAlLocked()
@@ -128,6 +179,15 @@ uint32_t Audio::countVoicesLocked(const QString& modId, uint32_t channel) const
     return n;
 }
 
+uint32_t Audio::countSpatialAmbientChatterLocked() const
+{
+    uint32_t n = 0;
+    for (const VoiceRecord& v : m_voices)
+        if (isSpatialPoolChannel(v.channel))
+            ++n;
+    return n;
+}
+
 OsmSound Audio::load(const QString& modId, const QString& packId, const QString& file, uint32_t channel)
 {
     if (!m_packs || modId.isEmpty() || file.isEmpty())
@@ -142,7 +202,7 @@ OsmSound Audio::loadBytes(const QString& modId, const QString& packId, const QSt
 {
     if (modId.isEmpty() || bytes.isEmpty() || uint32_t(bytes.size()) > kMaxClipBytes)
         return 0;
-    if (channel > OSM_AUDIO_SFX)
+    if (channel > OSM_AUDIO_CHATTER)
         return 0;
 
     uint32_t pcmChannels = 0;
@@ -205,14 +265,19 @@ OsmSound Audio::loadBytes(const QString& modId, const QString& packId, const QSt
     return id;
 }
 
-uint32_t Audio::play(const QString& modId, OsmSound sound, OsmShip ship, const float at[3], float gain, float pitch, uint32_t loop)
+uint32_t Audio::playInternal(const QString& modId, OsmSound sound, OsmShip ship, uint32_t frameKind, uint32_t frameHandle,
+                             const float at[3], bool transformFrame, float gain, float pitch, uint32_t loop)
 {
     QMutexLocker locked(&m_lock);
     const auto sit = m_sounds.constFind(sound);
     if (sit == m_sounds.constEnd() || sit->modId != modId)
         return 0;
 
-    if (countVoicesLocked(modId, sit->channel) >= channelCap(sit->channel)) {
+    if (isSpatialPoolChannel(sit->channel)) {
+        // Hard global cap <= 16 across pooled ambient + chatter voices; never evict VOICE/KLAXON/SFX.
+        if (countSpatialAmbientChatterLocked() >= kMaxSpatialAmbientChatterVoices)
+            return 0;
+    } else if (countVoicesLocked(modId, sit->channel) >= channelCap(sit->channel)) {
         if (sit->channel == OSM_AUDIO_VOICE || sit->channel == OSM_AUDIO_KLAXON) {
             // Replace the oldest active voice/klaxon on this channel (matching Preview mod-audio.ts).
             auto oldest = m_voices.end();
@@ -231,6 +296,17 @@ uint32_t Audio::play(const QString& modId, OsmSound sound, OsmShip ship, const f
         }
     }
 
+    float finalPos[3] = {0.f, 0.f, 0.f};
+    const bool hasPos = (at != nullptr);
+    if (hasPos) {
+        if (transformFrame && frameKind != 0 && (frameHandle != 0 || frameKind == OSM_FRAME_WORLD)) {
+            const auto mit = m_frameMatrices.constFind(frameKey(frameKind, frameHandle));
+            transformToListenerSpace((mit != m_frameMatrices.constEnd()) ? mit->m : nullptr, at, finalPos);
+        } else {
+            transformToListenerSpace(nullptr, at, finalPos);
+        }
+    }
+
     const float clampedGain = std::clamp(std::isfinite(gain) ? gain : 0.f, 0.f, 4.f);
     const float clampedPitch = std::clamp(std::isfinite(pitch) ? pitch : 1.f, 0.25f, 4.f);
 
@@ -243,8 +319,15 @@ uint32_t Audio::play(const QString& modId, OsmSound sound, OsmShip ship, const f
             reinterpret_cast<AlSourceiFn>(m_fnSourcei)(alSrc, kAlLooping, loop ? 1 : 0);
             reinterpret_cast<AlSourcefFn>(m_fnSourcef)(alSrc, kAlGain, clampedGain);
             reinterpret_cast<AlSourcefFn>(m_fnSourcef)(alSrc, kAlPitch, clampedPitch);
-            if (at && m_fnSource3f)
-                reinterpret_cast<AlSource3fFn>(m_fnSource3f)(alSrc, kAlPosition, at[0], at[1], at[2]);
+            if (hasPos) {
+                reinterpret_cast<AlSourceiFn>(m_fnSourcei)(alSrc, kAlSourceRelative, 0);
+                if (m_fnSource3f)
+                    reinterpret_cast<AlSource3fFn>(m_fnSource3f)(alSrc, kAlPosition, finalPos[0], finalPos[1], finalPos[2]);
+            } else {
+                reinterpret_cast<AlSourceiFn>(m_fnSourcei)(alSrc, kAlSourceRelative, 1);
+                if (m_fnSource3f)
+                    reinterpret_cast<AlSource3fFn>(m_fnSource3f)(alSrc, kAlPosition, 0.f, 0.f, 0.f);
+            }
             reinterpret_cast<AlSourceOpFn>(m_fnSourcePlay)(alSrc);
         }
     }
@@ -254,6 +337,11 @@ uint32_t Audio::play(const QString& modId, OsmSound sound, OsmShip ship, const f
     vr.modId = modId;
     vr.sound = sound;
     vr.ship = ship;
+    vr.frameKind = frameKind;
+    vr.frameHandle = frameHandle;
+    vr.listenerPos[0] = finalPos[0];
+    vr.listenerPos[1] = finalPos[1];
+    vr.listenerPos[2] = finalPos[2];
     vr.channel = sit->channel;
     vr.alSource = alSrc;
     vr.gain = clampedGain;
@@ -263,6 +351,19 @@ uint32_t Audio::play(const QString& modId, OsmSound sound, OsmShip ship, const f
     vr.durationSec = sit->durationSec;
     m_voices.insert(voiceId, vr);
     return voiceId;
+}
+
+uint32_t Audio::play(const QString& modId, OsmSound sound, OsmShip ship, const float at[3], float gain, float pitch, uint32_t loop)
+{
+    return playInternal(modId, sound, ship, OSM_FRAME_SHIP, ship, at, false, gain, pitch, loop);
+}
+
+uint32_t Audio::playIn(const QString& modId, OsmSound sound, uint32_t frameKind, uint32_t frameHandle, const float at[3], float gain, float pitch, uint32_t flags)
+{
+    if (frameKind < OSM_FRAME_SHIP || frameKind > OSM_FRAME_WORLD)
+        return 0;
+    const OsmShip ship = (frameKind == OSM_FRAME_SHIP) ? frameHandle : 0;
+    return playInternal(modId, sound, ship, frameKind, frameHandle, at, true, gain, pitch, flags & 1u);
 }
 
 void Audio::stop(const QString& modId, uint32_t voice)
@@ -453,6 +554,33 @@ bool Audio::isVoiceActive() const
             return true;
     }
     return false;
+}
+
+bool Audio::lastVoicePosition(uint32_t voice, float out[3]) const
+{
+    if (!out)
+        return false;
+    QMutexLocker locked(&m_lock);
+    const auto it = m_voices.constFind(voice);
+    if (it == m_voices.constEnd())
+        return false;
+    out[0] = it->listenerPos[0];
+    out[1] = it->listenerPos[1];
+    out[2] = it->listenerPos[2];
+    return true;
+}
+
+bool Audio::voiceFrame(uint32_t voice, uint32_t* frameKind, uint32_t* frameHandle) const
+{
+    QMutexLocker locked(&m_lock);
+    const auto it = m_voices.constFind(voice);
+    if (it == m_voices.constEnd())
+        return false;
+    if (frameKind)
+        *frameKind = it->frameKind;
+    if (frameHandle)
+        *frameHandle = it->frameHandle;
+    return true;
 }
 
 } // namespace game

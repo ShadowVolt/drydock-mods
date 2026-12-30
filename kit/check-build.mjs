@@ -25,7 +25,8 @@ if (mod.preview) {
   const m = new WebAssembly.Module(readFileSync(join(folder, mod.preview)));
   for (const i of WebAssembly.Module.imports(m)) if (i.module !== 'osm' || i.kind !== 'function') wrong.push(`${mod.preview} imports ${i.module}.${i.name}`);
   const has = WebAssembly.Module.exports(m);
-  for (const n of wanted.split(',')) if (!has.some((e) => e.name === n && e.kind === 'function')) wrong.push(`${mod.preview} doesn't export ${n}`);
+  const wantedExports = (wanted || '').split(',').map((s) => s.trim()).filter(Boolean);
+  for (const n of wantedExports) if (!has.some((e) => e.name === n && e.kind === 'function')) wrong.push(`${mod.preview} doesn't export ${n}`);
   if (!has.some((e) => e.name === 'memory' && e.kind === 'memory')) wrong.push(`${mod.preview} doesn't export its memory`);
   said.push(`${mod.preview} ${kb(mod.preview)}, imports ${WebAssembly.Module.imports(m).map((i) => i.name).join(' ') || 'nothing'}`);
 }

@@ -16,8 +16,8 @@ namespace mods {
 class Packs
 {
 public:
-    static constexpr uint64_t kMaxPackBytes = 16ull * 1024ull * 1024ull;
-    static constexpr uint32_t kMaxFileBytes = 2u * 1024u * 1024u;
+    static constexpr uint64_t kMaxPackBytes = 32ull * 1024ull * 1024ull;
+    static constexpr uint32_t kMaxFileBytes = 4u * 1024u * 1024u;
 
     Packs() = default;
 

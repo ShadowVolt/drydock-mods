@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Makes the mods key, signs a mod or asset pack, and checks one (api/manifest.md, mod.sig). Node's own crypto, no other code.
+// Makes the mods key, signs a mod or asset pack (API 1.3), and checks one (api/manifest.md, mod.sig). Node's own crypto, no other code.
 //
 //   node tools/sign.mjs make-key <file>                       a new key, locked with a passphrase that is typed; prints the public half
 //   node tools/sign.mjs sign <mod folder>... --key <file>     fills in `files`, writes mod.json in its one form, writes mod.sig (one passphrase prompt)

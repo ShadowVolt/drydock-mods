@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "api": [1, 2],
   "kind": "mod",
+  "default_enabled": false,
   "displays": [],
   "uses": ["ship", "events", "contacts", "audio", "packs", "effects"],
   "native": "announcer.dll",

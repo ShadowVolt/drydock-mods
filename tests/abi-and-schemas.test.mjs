@@ -246,9 +246,12 @@ test('osm_image_decode is declared in api/osm.h (WASM import, OsmHost, wrapper) 
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l.endsWith(';'));
-  assert.equal(fields.length, 72);
+  assert.equal(fields.length, 106);
   assert.ok(fields[28].includes('(*ship_pace)'));
   assert.ok(fields[53].includes('(*image_decode)'));
+  assert.ok(fields[72].includes('(*archetype_from_species)'));
+  assert.ok(fields[104].includes('(*sound_play_in)'));
+  assert.ok(fields[105].includes('(*empire_person_name)'));
 
   assert.match(
     osmPreviewC,
@@ -424,7 +427,7 @@ test('models.schema.json rejects hyphenated rig IDs and accepts underscore IDs',
 test('API 1.2 ABI, OsmHost table, reserved sys, tag_id, and folder/pack-ref options', () => {
   const osmH = readText('api/osm.h');
   assert.match(osmH, /#define\s+OSM_API_MAJOR\s+1/);
-  assert.match(osmH, /#define\s+OSM_API_MINOR\s+2/);
+  assert.match(osmH, /#define\s+OSM_API_MINOR\s+3/);
   for (const sym of [
     'osm_rooms', 'osm_repair_needs', 'osm_shots', 'osm_weapons', 'osm_where',
     'osm_map_version', 'osm_map_stars', 'osm_map_lanes', 'osm_map_route', 'osm_map_here', 'osm_map_galaxy',
@@ -440,7 +443,7 @@ test('API 1.2 ABI, OsmHost table, reserved sys, tag_id, and folder/pack-ref opti
   assert.equal(layout.OsmDisplayInfo.building[0], 152);
   assert.equal(layout.OsmDisplayInfo.place[0], 156);
   assert.equal(layout.OsmDisplayInfo.holo[0], 168);
-  assert.equal(layout.OsmShipState.bytes, 448);
+  assert.equal(layout.OsmShipState.bytes, 600);
   assert.equal(layout.OsmContact.bytes, 172);
   assert.equal(layout.OsmSystem.bytes, 96);
   assert.equal(layout.OsmRoom.bytes, 68);
@@ -594,4 +597,107 @@ test('wrongIn accepts all 6 kit manifests and signMod/checkMod round-trip displa
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('API 1.3 ABI, 34 host calls, 17 new structs, osma spec, npc schema, default_enabled, runtime_hidden, and osmm v2', () => {
+  const osmH13 = readText('api/osm.h');
+  assert.match(osmH13, /#define\s+OSM_API_MAJOR\s+1/);
+  assert.match(osmH13, /#define\s+OSM_API_MINOR\s+3/);
+  const hostBody = osmH13.match(/typedef struct OsmHost \{([\s\S]*?)\} OsmHost;/);
+  assert.ok(hostBody, 'OsmHost struct found');
+  const fields = hostBody[1]
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.endsWith(';'));
+  assert.equal(fields.length, 106);
+  assert.ok(fields[72].includes('(*archetype_from_species)'));
+  assert.ok(fields[104].includes('(*sound_play_in)'));
+  assert.ok(fields[105].includes('(*empire_person_name)'));
+
+  for (const sym of [
+    'osm_archetype_from_species', 'osm_archetype_ready', 'osm_archetype_free', 'osm_clip_load', 'osm_actors_submit',
+    'osm_ship_walk_rooms', 'osm_ship_walk_edges', 'osm_ship_walk_spots', 'osm_ship_floor_sample', 'osm_ship_roster',
+    'osm_empire_person_name',
+    'osm_city_info', 'osm_city_buildings', 'osm_world_roads', 'osm_city_fences',
+    'osm_building_walk_rooms', 'osm_building_walk_edges', 'osm_building_walk_spots', 'osm_building_parts_tagged',
+    'osm_world_surface_sample', 'osm_world_frame',
+    'osm_server_actors', 'osm_server_actor_cue', 'osm_server_walker_mode',
+    'osm_player_view', 'osm_speech_bubble', 'osm_ui_prompt', 'osm_ui_card_open', 'osm_ui_card_close',
+    'osm_store_get', 'osm_store_set', 'osm_store_del', 'osm_store_list',
+    'osm_sound_play_in',
+  ]) {
+    assert.ok(osmH13.includes(`(${sym})`) || osmH13.includes(`import_name("${sym}")`), `Missing ${sym}`);
+  }
+
+  // Scratch stays compact at 4096 bytes.
+  assert.match(readText('api/osm_preview.c'), /scratch\[4096\]/);
+
+  // New structs in cases/layout.json.
+  const layout13 = readJson('cases/layout.json');
+  assert.equal(layout13.OsmShipState.bytes, 600);
+  for (const name of [
+    'OsmArchetypeDesc', 'OsmActorInstance', 'OsmFloorSample', 'OsmWalkRoom', 'OsmWalkEdge', 'OsmWalkSpot',
+    'OsmRosterEntry', 'OsmCityInfo', 'OsmBuildingInfo', 'OsmRoadSegment', 'OsmFenceSegment', 'OsmSurfaceSample',
+    'OsmWorldFrame', 'OsmServerActor', 'OsmActorCue', 'OsmPlayerView', 'OsmDialogueCard',
+  ]) {
+    assert.ok(layout13[name], `Missing ${name} in cases/layout.json`);
+    for (const [k, v] of Object.entries(layout13[name])) {
+      if (k === 'bytes') continue;
+      assert.ok(['u32', 'f32', 'text'].includes(v[1]), `${name}.${k} uses disallowed type ${v[1]}`);
+      assert.equal(v[0] % 4, 0, `${name}.${k} is not 4-byte aligned`);
+    }
+  }
+
+  // manifest.schema.json: default_enabled, npc in all 3 pack_type enums, 4 new uses, runtime_hidden.
+  const indexSchema = readJson('api/index.schema.json');
+  assert.deepEqual(manifestSchema.properties.pack_type.enum, ['voice', 'klaxon', 'models', 'displays', 'npc']);
+  assert.deepEqual(manifestSchema.properties.options.items.anyOf[2].properties.pack_type.enum, ['voice', 'klaxon', 'models', 'displays', 'npc']);
+  assert.deepEqual(manifestSchema.$defs.modParam.oneOf[7].properties.pack_type.enum, ['voice', 'klaxon', 'models', 'displays', 'npc']);
+  assert.deepEqual(indexSchema.properties.entries.items.properties.pack_type.enum, ['voice', 'klaxon', 'models', 'displays', 'npc']);
+  for (const u of ['actors', 'world', 'ui', 'storage']) {
+    assert.ok(manifestSchema.properties.uses.items.enum.includes(u), `Missing use '${u}' in manifest.schema.json`);
+    assert.ok(indexSchema.properties.entries.items.properties.uses.items.enum.includes(u), `Missing use '${u}' in index.schema.json`);
+  }
+  const optInManifest = baseManifest({
+    id: 'immersive-npcs',
+    api: [1, 3],
+    default_enabled: false,
+    uses: ['ship', 'events', 'combat', 'contacts', 'actors', 'world', 'ui', 'storage', 'audio'],
+    options: [
+      { id: 'npc-pack', name: 'NPC Pack', type: 'pack-ref', pack_type: 'npc' },
+    ],
+    objects: [
+      {
+        id: 'seat-marker',
+        name: 'Seat Marker',
+        description: 'Marks a seat.',
+        category: 'utility',
+        icon: 'marker',
+        placement: 'floor',
+        runtime_hidden: true,
+        gizmo: { kind: 'pin' },
+        tag: { family: 'custom', prefix: '#osm1-x-immersive-npcs-seat', format: '#osm1-x-immersive-npcs-seat-f{facing}' },
+        params: [{ id: 'facing', name: 'Facing', type: 'number', min: 0, max: 345, step: 15, default: 0, unit: 'deg' }],
+      },
+    ],
+  });
+  assert.deepEqual(validate(manifestSchema, optInManifest), []);
+  assert.deepEqual(wrongIn(optInManifest), []);
+  assert.deepEqual(validateSchema(manifestSchema, optInManifest), []);
+
+  // models.schema.json .osmm v2 rig fields.
+  const v2Model = {
+    rig_version: 2,
+    joints_max: 64,
+    rigs: [{ id: 'service_droid', rig_version: 2, clips: ['idle', 'walk'], nodes: [{ name: 'root' }] }],
+  };
+  assert.deepEqual(validate(modelsSchema, v2Model), []);
+
+  // api/npc.schema.json and api/osma.md exist and validate.
+  const npcSchema = readJson('api/npc.schema.json');
+  assert.deepEqual(validate(npcSchema, { id: 'starter_pack', name: 'Starter NPC Pack', version: '1.0.0', priority: 10, merge_mode: 'append' }), []);
+  const osmaMd = readText('api/osma.md');
+  assert.match(osmaMd, /OSMA/);
+  assert.match(osmaMd, /joint_mode/);
 });

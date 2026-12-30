@@ -3,7 +3,9 @@
 // inside a mixin too.
 #pragma once
 
+#include "draw/actors.h"
 #include "draw/lights.h"
+#include "draw/npc_hud.h"
 #include "draw/panel.h"
 #include "draw/particles.h"
 #include "draw/parts.h"
@@ -13,12 +15,16 @@
 #include "game/building.h"
 #include "game/hull.h"
 #include "game/music.h"
+#include "game/player_input.h"
+#include "game/server_actors.h"
 #include "game/ship.h"
 #include "game/starmap.h"
+#include "game/world_nav.h"
 #include "manifest.h"
 #include "osm.h"
 #include "osm_native.h"
 #include "packs.h"
+#include "storage.h"
 
 #include <QHash>
 #include <QMutex>
@@ -60,6 +66,13 @@ public:
         draw::Parts* parts = nullptr;
         draw::Viewscreen* viewscreen = nullptr;
         Packs* packs = nullptr;
+        // API 1.3 subsystems
+        Storage* storage = nullptr;
+        game::WorldNav* worldNav = nullptr;
+        game::ServerActors* serverActors = nullptr;
+        draw::Actors* actors = nullptr;
+        draw::NpcHud* npcHud = nullptr;
+        game::PlayerInput* playerInput = nullptr;
         std::function<double()> now;              // monotonic seconds for watchdogs
         QHash<QString, QString> options;          // what the player chose (mods.json); the rest by default
         std::function<void(const QString&)> log;  // from any thread; the mod's id goes before the line here

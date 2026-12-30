@@ -1353,6 +1353,86 @@ TEST(use_combat_gates_events_19_to_21)
     loader.stop();
 }
 
+namespace {
+QVector<uint32_t> g_eventsUiOnly;
+int g_shipDrawUi = 0;
+int g_shipDrawActors = 0;
+int g_shipDrawWorld = 0;
+int g_shipDrawStorage = 0;
+void evRecordUi(OsmShip, const OsmEvent* e) { if (e) g_eventsUiOnly.append(e->kind); }
+void countShipDrawUi(OsmShip, double) { ++g_shipDrawUi; }
+void countShipDrawActors(OsmShip, double) { ++g_shipDrawActors; }
+void countShipDrawWorld(OsmShip, double) { ++g_shipDrawWorld; }
+void countShipDrawStorage(OsmShip, double) { ++g_shipDrawStorage; }
+} // namespace
+
+TEST(use_ui_events_and_relaxed_ship_draw_gates)
+{
+    g_eventsOnly.clear();
+    g_eventsUiOnly.clear();
+    g_shipDrawUi = g_shipDrawActors = g_shipDrawWorld = g_shipDrawStorage = 0;
+    Log log;
+    Folder folder;
+    Loader loader(noGame(), folder.dir(), log.to());
+
+    OsmMod base = {};
+    base.size = sizeof(base);
+    base.start = evNoopStart;
+    base.stop = evNoopStop;
+    base.display_open = evNoopOpen;
+    base.display_close = evNoopClose;
+    base.display_draw = evNoopDraw;
+
+    Manifest mEvents = manifestWith(UseEvents);
+    mEvents.id = QStringLiteral("eventsonly");
+    OsmMod cEvents = base;
+    cEvents.event = evRecordOnly;
+    loader.registerModForTest(mEvents, cEvents);
+
+    Manifest mUi = manifestWith(UseUi);
+    mUi.id = QStringLiteral("uionly");
+    OsmMod cUi = base;
+    cUi.event = evRecordUi;
+    cUi.ship_draw = countShipDrawUi;
+    loader.registerModForTest(mUi, cUi);
+
+    Manifest mActors = manifestWith(UseActors);
+    mActors.id = QStringLiteral("actorsonly");
+    OsmMod cActors = base;
+    cActors.ship_draw = countShipDrawActors;
+    loader.registerModForTest(mActors, cActors);
+
+    Manifest mWorld = manifestWith(UseWorld);
+    mWorld.id = QStringLiteral("worldonly");
+    OsmMod cWorld = base;
+    cWorld.ship_draw = countShipDrawWorld;
+    loader.registerModForTest(mWorld, cWorld);
+
+    Manifest mStorage = manifestWith(UseStorage);
+    mStorage.id = QStringLiteral("storageonly");
+    OsmMod cStorage = base;
+    cStorage.ship_draw = countShipDrawStorage;
+    loader.registerModForTest(mStorage, cStorage);
+
+    QVector<ship::ShipEvent> events;
+    for (uint32_t kind : {uint32_t(OSM_EVENT_ALERT), uint32_t(OSM_EVENT_INTERACT), uint32_t(OSM_EVENT_UI_CHOICE)}) {
+        ship::ShipEvent se;
+        se.ship = 1;
+        se.event.size = sizeof(se.event);
+        se.event.kind = kind;
+        events.append(se);
+    }
+
+    loader.shown(1, designWith(1, {}), events, kNoEye, 1.0);
+    CHECK(g_eventsOnly == QVector<uint32_t>{uint32_t(OSM_EVENT_ALERT)});
+    CHECK(g_eventsUiOnly == QVector<uint32_t>({uint32_t(OSM_EVENT_INTERACT), uint32_t(OSM_EVENT_UI_CHOICE)}));
+    CHECK(g_shipDrawUi == 1 && g_shipDrawActors == 1 && g_shipDrawWorld == 1 && g_shipDrawStorage == 1);
+
+    loader.shipDraw(1, 2.5, true, false);
+    CHECK(g_shipDrawUi == 2 && g_shipDrawActors == 2 && g_shipDrawWorld == 2 && g_shipDrawStorage == 2);
+    loader.stop();
+}
+
 TEST(starmap_raw_traversal_and_wormholes)
 {
     game::StarMap map;

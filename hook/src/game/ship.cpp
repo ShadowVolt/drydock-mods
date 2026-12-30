@@ -114,6 +114,33 @@ void maskShotFromIfHidden(OsmShot* shot, bool attackerVisibleNonHiding)
     shot->from[2] = shot->to[2];
 }
 
+bool isShipLanded(bool onGround, double speedFps, bool inAtmosphere, bool inSpacecraft)
+{
+    return onGround && speedFps < kStands && inAtmosphere && !inSpacecraft;
+}
+
+uint32_t resolveShipFlags(const ShipFlagInputs& in)
+{
+    uint32_t flags = 0;
+    if (in.shipStructure == 4u) // SC_Station
+        flags |= OSM_SHIP_IS_STATION;
+    if (in.isPrivate)
+        flags |= OSM_SHIP_IS_PRIVATE;
+    if (in.isPirate)
+        flags |= OSM_SHIP_IS_PIRATE;
+    if (in.hasBar)
+        flags |= OSM_SHIP_HAS_BAR;
+    if (in.hasPantry)
+        flags |= OSM_SHIP_HAS_PANTRY;
+    if (in.hasGravLs)
+        flags |= OSM_SHIP_HAS_GRAV_LS;
+    if (in.onGround && in.inSpacecraft)
+        flags |= OSM_SHIP_DOCKED_IN_BAY;
+    if (in.directlyAboard)
+        flags |= OSM_SHIP_DIRECTLY_ABOARD;
+    return flags;
+}
+
 // All take the ship alone, but where it says so.
 struct Ships::Calls
 {
@@ -166,8 +193,21 @@ struct Ships::Calls
     QString (*commodityName)(const void*, int) = nullptr;
     void** gpAuGlobal = nullptr;
     bool (*isTurretPose)(const void*) = nullptr;
-    Point (*weaponEmitLoc)(const void*, quint16) = nullptr;
     float (*airPressure)(const void*, const QString&) = nullptr;
+    // API 1.3 optional verified getters.
+    bool (*inSpacecraft)(const void*) = nullptr;
+    const void* (*parent)(const void*) = nullptr;
+    int (*structure)(const void*) = nullptr;
+    unsigned int (*cargoCapVol)(const void*) = nullptr;
+    unsigned int (*cargoUsedVol)(const void*) = nullptr;
+    float (*stationTradeRange)(const void*) = nullptr;
+    uint32_t (*empireId)(const void*) = nullptr;
+    uint32_t (*cryoBerths)(const void*) = nullptr;
+    const void* (*lockDesign)(const void*) = nullptr;
+    void (*unlockDesign)(const void*) = nullptr;
+    const void* (*designParts)(const void*) = nullptr;
+    bool (*hasBar)(const void*) = nullptr;
+    bool (*hasPantry)(const void*) = nullptr;
     int atomNameEntry = -1;
 
     // By what is on, and what is there at all.
@@ -217,8 +257,20 @@ struct Ships::Calls
         take(game, commodityName, "_ZNK8AuGlobal13CommodityNameE11COMMODITYID");
         take(game, gpAuGlobal, "gp_AuGlobal");
         take(game, isTurretPose, "_ZNK10DaCreature12IsTurretPoseEv");
-        take(game, weaponEmitLoc, "_ZNK9AuScParts13WeaponEmitLocEt");
         take(game, airPressure, "_ZNK4DaSc11AirPressureERK7QString");
+        take(game, inSpacecraft, names::kAtomIsInSpacecraft);
+        take(game, parent, names::kAtomParent);
+        take(game, structure, names::kScStructure);
+        take(game, cargoCapVol, names::kScCargoCapacityVolume);
+        take(game, cargoUsedVol, names::kVesselCargoTotalVolume);
+        take(game, stationTradeRange, names::kVesselStationTradeRange);
+        take(game, empireId, names::kEmpireId);
+        take(game, cryoBerths, names::kScCryoBerths);
+        take(game, lockDesign, game::kLockDesign);
+        take(game, unlockDesign, game::kUnlockDesign);
+        take(game, designParts, game::kDesignParts);
+        take(game, hasBar, names::kScPartsHasBar);
+        take(game, hasPantry, names::kScPartsHasPantry);
         atomNameEntry = game.slotOf(names::kAtomTable, names::kAtomName);
         knowsOn = onGround && game.at().vesselCloaked && game.at().vesselMoored;
         for (int i = 0; i < 5; ++i) {
@@ -331,9 +383,12 @@ OsmShip Ships::drawn(const DaSc* ship, const Design& design, double now, bool co
             known.work = std::make_shared<Work>(m_game);
         work = known.work;
     }
-    const ShipCopy copy = copyOf(ship, design, now, contacts, work.get());
+    uint32_t parentAtom = 0;
+    ShipCopy copy = copyOf(ship, design, now, contacts, work.get(), &parentAtom);
 
     const QMutexLocker lock(&m_lock);
+    if (parentAtom)
+        copy.state.parent_ship = m_byAtom.value(parentAtom, 0);
     Known& known = m_ships[h];
     if (known.copied)
         for (const OsmEvent& e : eventsBetween(known.copy, copy))
@@ -478,17 +533,34 @@ bool Ships::where(OsmWhere* out) const
         out->size = sizeof(OsmWhere);
         return true;
     }
+    // Prefer the innermost OSM_SHIP_DIRECTLY_ABOARD ship over an ancestor station that also sets m_IsAboard.
+    QSet<OsmShip> parentShips;
+    for (auto it = m_ships.constBegin(); it != m_ships.constEnd(); ++it) {
+        if (it->copied && it->copy.aboard && it->copy.state.parent_ship != 0)
+            parentShips.insert(it->copy.state.parent_ship);
+    }
+    OsmShip chosen = 0;
+    int bestRank = -1;
     for (auto it = m_ships.constBegin(); it != m_ships.constEnd(); ++it) {
         if (!it->copied || !it->copy.aboard)
             continue;
         const OsmShipState& s = it->copy.state;
-        out->aboard = it.key();
-        out->at = ((s.has & OSM_HAS_ON) && (s.on & OSM_LANDED)) ? OSM_AT_PLANET : OSM_AT_SPACE;
-        out->breathable = ((s.has & OSM_HAS_ON) && (s.on & OSM_LIFE_SUPPORT)) ? 1u : 0u;
-        out->night = 0u;
-        return true;
+        const bool direct = (s.has & OSM_HAS_CREW_META) && (s.ship_flags & OSM_SHIP_DIRECTLY_ABOARD);
+        const bool leaf = !parentShips.contains(it.key());
+        const int rank = (direct ? 4 : 0) + (leaf ? 2 : 0) + (s.parent_ship != 0 ? 1 : 0);
+        if (rank > bestRank || (rank == bestRank && (chosen == 0 || it.key() < chosen))) {
+            bestRank = rank;
+            chosen = it.key();
+        }
     }
-    return false;
+    if (!chosen)
+        return false;
+    const OsmShipState& s = m_ships.constFind(chosen)->copy.state;
+    out->aboard = chosen;
+    out->at = ((s.has & OSM_HAS_ON) && (s.on & OSM_LANDED)) ? OSM_AT_PLANET : OSM_AT_SPACE;
+    out->breathable = ((s.has & OSM_HAS_ON) && (s.on & OSM_LIFE_SUPPORT)) ? 1u : 0u;
+    out->night = 0u;
+    return true;
 }
 
 void Ships::setSnapshotForTest(OsmShip ship, const ShipCopy& copy)
@@ -513,8 +585,10 @@ void Ships::setWhereForTest(const OsmWhere& where)
     m_hasExplicitWhere = true;
 }
 
-ShipCopy Ships::copyOf(const DaSc* ship, const Design& design, double now, bool contacts, Work* work) const
+ShipCopy Ships::copyOf(const DaSc* ship, const Design& design, double now, bool contacts, Work* work, uint32_t* parentAtomOut) const
 {
+    if (parentAtomOut)
+        *parentAtomOut = 0;
     const Calls& c = *m_calls;
     const Offsets& at = m_game.at();
     const bool hideUnnamed = m_hideUnnamedSystems.load(std::memory_order_relaxed);
@@ -523,6 +597,10 @@ ShipCopy Ships::copyOf(const DaSc* ship, const Design& design, double now, bool 
     copy.aboard = readAt<quint8>(ship, at.scIsAboard) != 0;
     OsmShipState& s = copy.state;
     s.size = sizeof s;
+
+    const bool inAtmo = c.inAtmosphere ? c.inAtmosphere(ship) : false;
+    const bool inSc = c.inSpacecraft ? c.inSpacecraft(ship) : false;
+    bool onGroundNow = false;
 
     if (c.alert) {
         s.alert = uint32_t(c.alert(ship));
@@ -543,8 +621,9 @@ ShipCopy Ships::copyOf(const DaSc* ship, const Design& design, double now, bool 
         s.on &= s.fitted; // until the design has come, the game gives some the benefit of the doubt
         s.on |= readAt<quint8>(ship, at.vesselCloaked) ? OSM_CLOAK : 0;
         s.on |= readAt<quint8>(ship, at.vesselMoored) ? OSM_MOORED : 0;
-        // The game says "on the ground" of what has run into something, too (daatom.h:3305-3317): a landed ship also stands still.
-        s.on |= c.onGround(ship) && speed < kStands ? OSM_LANDED : 0;
+        onGroundNow = c.onGround(ship);
+        // Gate OSM_LANDED by IsInAtmosphere() && !IsInSpacecraft() so bay-docked ships in deep space stay OSM_AT_SPACE.
+        s.on |= isShipLanded(onGroundNow, speed, inAtmo, inSc) ? OSM_LANDED : 0;
         if (c.hasLifeSupport && c.hasLifeSupport(ship)) {
             s.fitted |= OSM_LIFE_SUPPORT;
             if (c.lifeSupportWorking && c.lifeSupportWorking(ship))
@@ -975,6 +1054,99 @@ ShipCopy Ships::copyOf(const DaSc* ship, const Design& design, double now, bool 
     }
     if (hideUnnamed && s.ftl_dest[0] != '\0')
         putText(s.ftl_dest, scrubUnnamedSystem(QString::fromUtf8(s.ftl_dest)));
+
+    // API 1.3 trailing metadata (OSM_HAS_CREW_META). Populated strictly from verified names.h getters / builds.h offsets.
+    bool hasCrewMeta = false;
+    ShipFlagInputs fi;
+    if (c.structure) {
+        const int st = c.structure(ship);
+        if (st >= 0) {
+            s.ship_structure = uint32_t(st);
+            fi.shipStructure = s.ship_structure;
+            hasCrewMeta = true;
+        }
+    }
+    if (c.empireId) {
+        s.empire_id = c.empireId(ship);
+        hasCrewMeta = true;
+    }
+    if (c.cryoBerths) {
+        s.crew_capacity = c.cryoBerths(ship);
+        hasCrewMeta = true;
+    }
+    if (c.stationTradeRange) {
+        const float tr = c.stationTradeRange(ship);
+        if (std::isfinite(tr) && tr >= 0.f) {
+            s.trade_range_ft = tr;
+            hasCrewMeta = true;
+        }
+    }
+    if (c.cargoCapVol) {
+        s.cargo_cap = float(c.cargoCapVol(ship));
+        hasCrewMeta = true;
+    }
+    if (c.cargoUsedVol) {
+        s.cargo_used = float(c.cargoUsedVol(ship));
+        hasCrewMeta = true;
+    }
+    if (c.lockDesign && c.unlockDesign && c.designParts && (c.hasBar || c.hasPantry)) {
+        struct DesignUnlockGuard
+        {
+            void (*unlock)(const void*) = nullptr;
+            const void* shipPtr = nullptr;
+            ~DesignUnlockGuard()
+            {
+                if (unlock && shipPtr)
+                    unlock(shipPtr);
+            }
+        } unlockGuard{c.unlockDesign, ship};
+        const void* designPtr = c.lockDesign(ship);
+        if (designPtr) {
+            const void* scParts = c.designParts(designPtr);
+            if (scParts) {
+                fi.hasBar = c.hasBar && c.hasBar(scParts);
+                fi.hasPantry = c.hasPantry && c.hasPantry(scParts);
+                hasCrewMeta = true;
+            }
+        }
+    }
+    fi.hasGravLs = (s.fitted & OSM_LIFE_SUPPORT) != 0;
+    fi.onGround = onGroundNow;
+    fi.inSpacecraft = inSc;
+    if (copy.aboard) {
+        const DaPerson* const p = player();
+        if (p && c.parent) {
+            fi.directlyAboard = (c.parent(p) == static_cast<const void*>(ship));
+        } else if (p && at.atomParentId && at.atomId) {
+            fi.directlyAboard = (readAt<uint32_t>(p, at.atomParentId) == readAt<uint32_t>(ship, at.atomId));
+        }
+    }
+    if (inSc && c.parent && parentAtomOut) {
+        const void* parentAtom = c.parent(ship);
+        if (parentAtom && at.atomId)
+            *parentAtomOut = readAt<uint32_t>(parentAtom, at.atomId);
+        if (at.atomPosLock && at.atomPosMatrix) {
+            auto* lock = reinterpret_cast<QReadWriteLock*>(const_cast<char*>(reinterpret_cast<const char*>(ship) + at.atomPosLock));
+            double c16[16] = {};
+            {
+                QReadLocker locker(lock);
+                std::memcpy(c16, reinterpret_cast<const char*>(ship) + at.atomPosMatrix, sizeof(c16));
+            }
+            bool finite = true;
+            for (int i = 0; i < 16; ++i)
+                finite = finite && std::isfinite(c16[i]);
+            if (finite) {
+                // Convert column-major 4x4 transform into row-major 3x4 affine to_parent[12].
+                s.to_parent[0] = float(c16[0]);  s.to_parent[1] = float(c16[4]);  s.to_parent[2] = float(c16[8]);   s.to_parent[3] = float(c16[12]);
+                s.to_parent[4] = float(c16[1]);  s.to_parent[5] = float(c16[5]);  s.to_parent[6] = float(c16[9]);   s.to_parent[7] = float(c16[13]);
+                s.to_parent[8] = float(c16[2]);  s.to_parent[9] = float(c16[6]);  s.to_parent[10] = float(c16[10]); s.to_parent[11] = float(c16[14]);
+            }
+        }
+        hasCrewMeta = true;
+    }
+    s.ship_flags = resolveShipFlags(fi);
+    if (hasCrewMeta || s.ship_flags != 0)
+        s.has |= OSM_HAS_CREW_META;
 
     // Strict anti-cheat gating: OSM_HAS_TARGET and OSM_HAS_WEAPONS are ONLY populated when aboard and seated.
     const bool isSeated = isPlayerSeated(copy);

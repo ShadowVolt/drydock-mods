@@ -101,6 +101,15 @@ QString platformBinaryOf(const Manifest& m)
 
 } // namespace
 
+bool isModEnabled(const Manifest& mod, const Settings& settings)
+{
+    if (settings.off.contains(mod.id))
+        return false;
+    if (!mod.defaultEnabled)
+        return settings.on.contains(mod.id);
+    return true;
+}
+
 Settings readSettings(const QByteArray& json, QString* why)
 {
     why->clear();
@@ -116,6 +125,7 @@ Settings readSettings(const QByteArray& json, QString* why)
     const QJsonObject all = doc.object();
     QStringList wrong;
     s.off = stringsOf(all, "off", &wrong);
+    s.on = stringsOf(all, "on", &wrong);
     s.devFolders = stringsOf(all, "devFolders", &wrong);
     const QStringList servers = stringsOf(all, "servers", &wrong);
     for (const QString& one : servers) {
@@ -169,16 +179,33 @@ QByteArray writeSettings(const QByteArray& was, const QStringList& off)
     return QJsonDocument(all).toJson(QJsonDocument::Indented);
 }
 
+QByteArray writeSettings(const QByteArray& was, const QStringList& off, const QStringList& on)
+{
+    QJsonObject all = QJsonDocument::fromJson(was).object();
+    all.insert(QStringLiteral("off"), QJsonArray::fromStringList(off));
+    all.insert(QStringLiteral("on"), QJsonArray::fromStringList(on));
+    return QJsonDocument(all).toJson(QJsonDocument::Indented);
+}
+
 Loader::Loader(const Binding& game, const QDir& hookFolder, std::function<void(const QString&)> log, const QByteArray& publicKey)
     : m_game(game), m_folder(hookFolder), m_log(std::move(log)), m_publicKey(publicKey),
       m_useTrustedKeys(publicKey == QByteArray::fromHex(kModsKeyHex)),
-      m_thread(os::currentThreadId()), m_note(hookFolder), m_audio(&m_packs), m_painter(m_log)
+      m_thread(os::currentThreadId()), m_note(hookFolder), m_audio(&m_packs),
+      m_storage(QDir(hookFolder.filePath(QStringLiteral("storage")))), m_painter(m_log)
 {
+    m_actors.setPacks(&m_packs);
+    m_actors.setParts(&m_parts);
     m_mixins = std::make_unique<core::Mixins>(core::functionsOf(m_game), m_log);
     if (m_game.build()) {
         m_ships = std::make_unique<ship::Ships>(m_game);
         m_hulls = std::make_unique<ship::Hulls>(m_game, m_log);
     }
+    m_worldNav.setShips(m_ships.get());
+    m_worldNav.setBuildings(&m_buildings);
+    m_npcHud.setClock([this] { return nowSec(); });
+    m_playerInput.setOwnedHooks(&m_npcHud, [this](const QString& ownerMod, uint32_t kind, uint32_t actorId, uint32_t choice) {
+        dispatchUiEvent(ownerMod, kind, actorId, choice);
+    });
     m_clock.start();
     m_idle.setInterval(int(limits::kForgetAfter * 1000 / 2));
     QObject::connect(&m_idle, &QTimer::timeout, &m_idle, [this] { idle(); });
@@ -191,6 +218,10 @@ void Loader::stopModResources(const QString& id)
     m_audio.stopMod(id);
     m_lights.stopMod(id);
     m_parts.stopMod(id);
+    m_actors.stopMod(id);
+    m_npcHud.stopMod(id);
+    m_serverActors.stopMod(id);
+    m_storage.stopMod(id);
     m_shipDrawPace.remove(id);
 }
 
@@ -217,6 +248,7 @@ template <class F> void Loader::call(Running& mod, F&& f)
     }
     mod.isOut = true;
     stopModResources(mod.manifest.id);
+    refreshRuntimeHiddenPrefixes();
     m_log(QStringLiteral("%1: off until the next start, because it threw an error: %2").arg(mod.manifest.id, why));
 }
 
@@ -257,6 +289,45 @@ void Loader::applyPrivacySettings()
     if (m_ships)
         m_ships->setHideUnnamedSystems(m_settings.hideUnnamedSystems);
     m_starmap.setHideUnnamedSystems(m_settings.hideUnnamedSystems);
+}
+
+ship::Kinds Loader::currentKinds() const
+{
+    ship::Kinds kinds;
+    for (const auto& mod : m_running) {
+        if (mod->isOut)
+            continue;
+        for (const DisplayKind& d : mod->manifest.displays) {
+            if (!kinds.contains(d.kind))
+                kinds.insert(d.kind, d.hologram);
+            if (!mod->manifest.tagId.isEmpty())
+                kinds.insert(mod->manifest.tagId + QLatin1Char(':') + d.kind, d.hologram);
+            if (!mod->manifest.id.contains(QLatin1Char('-')))
+                kinds.insert(mod->manifest.id + QLatin1Char(':') + d.kind, d.hologram);
+        }
+    }
+    return kinds;
+}
+
+void Loader::refreshRuntimeHiddenPrefixes()
+{
+    QSet<QString> next;
+    for (const auto& mod : m_running) {
+        if (mod->isOut)
+            continue;
+        for (const QString& p : qAsConst(mod->manifest.runtimeHiddenPrefixes)) {
+            if (!p.isEmpty())
+                next.insert(p);
+        }
+    }
+    if (next == m_runtimeHiddenPrefixes) {
+        ship::setRuntimeHiddenPrefixes(next);
+        return;
+    }
+    m_runtimeHiddenPrefixes = std::move(next);
+    ship::setRuntimeHiddenPrefixes(m_runtimeHiddenPrefixes);
+    ++m_hiddenGen;
+    m_designsDirty = true;
 }
 
 QHash<QString, QString> Loader::resolveOptionsFor(const Manifest& mod) const
@@ -328,9 +399,9 @@ QVector<ui::ModEntry> Loader::modEntries() const
         return e;
     };
     for (const auto& mod : m_running)
-        out.append(toEntry(mod->manifest, mod->isSigned, mod->signerLabel, !m_settings.off.contains(mod->manifest.id)));
+        out.append(toEntry(mod->manifest, mod->isSigned, mod->signerLabel, isModEnabled(mod->manifest, m_settings)));
     for (const Found& f : m_skippedMods)
-        out.append(toEntry(f.manifest, f.isSigned, f.signerLabel, !m_settings.off.contains(f.manifest.id)));
+        out.append(toEntry(f.manifest, f.isSigned, f.signerLabel, isModEnabled(f.manifest, m_settings)));
     return out;
 }
 
@@ -356,13 +427,20 @@ void Loader::registerModForTest(const Manifest& manifest, const OsmMod& calls)
     Host::Needs needs;
     needs.ships = m_ships.get();
     needs.buildings = &m_buildings;
+    needs.parts = &m_parts;
+    needs.storage = &m_storage;
+    needs.serverActors = &m_serverActors;
+    needs.actors = &m_actors;
+    needs.npcHud = &m_npcHud;
     needs.now = [this] { return double(m_clock.nsecsElapsed()) / 1e9; };
     needs.log = m_log;
     mod->host = std::make_unique<Host>(manifest, std::move(needs));
     mod->since.start();
-    if (!mod->manifest.displays.isEmpty() || (mod->manifest.uses & (UseShip | UseShape | UseContacts | UseEvents | UseEffects | UseLights | UseParts | UseCombat | UseView | UseStarmap)))
+    if (!mod->manifest.displays.isEmpty() ||
+        (mod->manifest.uses & (UseShip | UseShape | UseContacts | UseEvents | UseEffects | UseLights | UseParts | UseCombat | UseView | UseStarmap | UseActors | UseWorld | UseUi | UseStorage)))
         m_wantsShips = true;
     m_running.push_back(std::move(mod));
+    refreshRuntimeHiddenPrefixes();
 }
 
 std::vector<Loader::Found> Loader::find(const QDir& mods)
@@ -429,9 +507,11 @@ std::vector<Loader::Found> Loader::find(const QDir& mods)
             leaveOut(QStringLiteral("its folder isn't named %1, as the mod is").arg(f.manifest.id));
             return;
         }
-        if (offByLabel || m_settings.off.contains(f.manifest.id)) {
+        if (offByLabel || !isModEnabled(f.manifest, m_settings)) {
+            const bool isOff = offByLabel || m_settings.off.contains(f.manifest.id);
             keepSkipped(std::move(f));
-            leaveOut(QStringLiteral("it is on `off` in mods.json"));
+            leaveOut(isOff ? QStringLiteral("it is on `off` in mods.json")
+                           : QStringLiteral("it is opt-in and not on `on` in mods.json"));
             return;
         }
         if (seenIds.contains(f.manifest.id)) {
@@ -651,6 +731,12 @@ void Loader::start(const QDir& mods)
         needs.parts = &m_parts;
         needs.viewscreen = &m_viewscreen;
         needs.packs = &m_packs;
+        needs.storage = &m_storage;
+        needs.worldNav = &m_worldNav;
+        needs.serverActors = &m_serverActors;
+        needs.actors = &m_actors;
+        needs.npcHud = &m_npcHud;
+        needs.playerInput = &m_playerInput;
         needs.now = [this] { return double(m_clock.nsecsElapsed()) / 1e9; };
         needs.options = resolveOptionsFor(f.manifest);
         needs.log = m_log;
@@ -673,7 +759,8 @@ void Loader::start(const QDir& mods)
     for (const auto& mod : m_running) {
         if (mod->isOut)
             continue;
-        if (!mod->manifest.displays.isEmpty() || (mod->manifest.uses & (UseShip | UseShape | UseContacts | UseEvents | UseEffects | UseLights | UseParts | UseCombat | UseView | UseStarmap)))
+        if (!mod->manifest.displays.isEmpty() ||
+            (mod->manifest.uses & (UseShip | UseShape | UseContacts | UseEvents | UseEffects | UseLights | UseParts | UseCombat | UseView | UseStarmap | UseActors | UseWorld | UseUi | UseStorage)))
             m_wantsShips = true;
         for (const DisplayKind& d : mod->manifest.displays) {
             if (!kinds.contains(d.kind))
@@ -687,8 +774,11 @@ void Loader::start(const QDir& mods)
                 kinds.insert(mod->manifest.id + QLatin1Char(':') + d.kind, d.hologram);
         }
     }
-    if (m_game.build())
+    refreshRuntimeHiddenPrefixes();
+    if (m_game.build()) {
         m_designs = std::make_unique<ship::DesignBook>(m_game, kinds);
+        m_designsDirty = false;
+    }
 }
 
 Loader::Running* Loader::modFor(const QString& kind, const QString& tagId) const
@@ -759,6 +849,10 @@ void Loader::draw(const DaSc* ship, const double pmv[16])
         m_particles.step(dt);
 
     forget(m_ships->beginFrame(now));
+    if (m_designsDirty && m_game.build()) {
+        m_designs = std::make_unique<ship::DesignBook>(m_game, currentKinds());
+        m_designsDirty = false;
+    }
     bool isFresh = false;
     const ship::Design& design = m_designs->of(ship, &isFresh);
     if (isFresh)
@@ -789,7 +883,7 @@ void Loader::shipDraw(OsmShip ship, double now, bool aboard, bool cloakedExterna
     if (m_isOff || !ship || (!aboard && cloakedExternal))
         return;
     for (const auto& mod : m_running) {
-        if (mod->isOut || !mod->calls.ship_draw || !(mod->manifest.uses & UseEffects))
+        if (mod->isOut || !mod->calls.ship_draw || !(mod->manifest.uses & (UseEffects | UseActors | UseWorld | UseUi | UseStorage)))
             continue;
         ShipDrawPace& p = m_shipDrawPace[mod->manifest.id][ship];
         const uint32_t pace = mod->host->shipPaceOf(ship);
@@ -804,6 +898,71 @@ void Loader::shipDraw(OsmShip ship, double now, bool aboard, bool cloakedExterna
         p.drawn = now;
         call(*mod, [&] { mod->calls.ship_draw(ship, double(mod->since.nsecsElapsed()) / 1e9); });
     }
+}
+
+void Loader::worldTick(double now)
+{
+    if (m_isOff)
+        return;
+    (void)now;
+    for (const auto& mod : m_running) {
+        if (mod->isOut || !mod->calls.world_tick)
+            continue;
+        if (!(mod->manifest.uses & (UseEffects | UseActors | UseWorld | UseUi | UseStorage)))
+            continue;
+        call(*mod, [&] { mod->calls.world_tick(double(mod->since.nsecsElapsed()) / 1e9); });
+    }
+}
+
+void Loader::buildingDraw(OsmBuilding building, double now)
+{
+    if (m_isOff || !building)
+        return;
+    (void)now;
+    for (const auto& mod : m_running) {
+        if (mod->isOut || !mod->calls.building_draw)
+            continue;
+        if (!(mod->manifest.uses & (UseEffects | UseActors | UseWorld | UseUi | UseStorage)))
+            continue;
+        call(*mod, [&] { mod->calls.building_draw(building, double(mod->since.nsecsElapsed()) / 1e9); });
+    }
+}
+
+void Loader::dispatchUiEvent(const QString& ownerMod, uint32_t kind, uint32_t actorId, uint32_t choice)
+{
+    if (m_isOff || ownerMod.isEmpty() || (kind != OSM_EVENT_INTERACT && kind != OSM_EVENT_UI_CHOICE))
+        return;
+    OsmEvent ev = {};
+    ev.size = sizeof(ev);
+    ev.kind = kind;
+    ev.part = actorId;
+    ev.contact = actorId;
+    ev.value = (kind == OSM_EVENT_UI_CHOICE) ? float(choice) : 0.f;
+    for (const auto& mod : m_running) {
+        if (mod->isOut || mod->manifest.id != ownerMod)
+            continue;
+        if (!(mod->manifest.uses & UseUi) || !mod->calls.event)
+            return;
+        call(*mod, [&] { mod->calls.event(0, &ev); });
+        return;
+    }
+}
+
+void Loader::dispatchUiEvent(uint32_t kind, uint32_t actorId, uint32_t choice)
+{
+    if (m_isOff || (kind != OSM_EVENT_INTERACT && kind != OSM_EVENT_UI_CHOICE))
+        return;
+    QString ownerMod;
+    if (kind == OSM_EVENT_INTERACT) {
+        const draw::NpcHud::PromptEntry prompt = m_npcHud.activePrompt();
+        if (prompt.actorId == actorId && !prompt.modId.isEmpty())
+            ownerMod = prompt.modId;
+    } else {
+        const draw::NpcHud::CardEntry card = m_npcHud.activeCard();
+        if (card.cardId != 0u && card.actorId == actorId && !card.modId.isEmpty())
+            ownerMod = card.modId;
+    }
+    dispatchUiEvent(ownerMod, kind, actorId, choice);
 }
 
 QVector<draw::Shown> Loader::shown(OsmShip ship, const ship::Design& design, const QVector<ship::ShipEvent>& events, const double pmv[16], double now)
@@ -898,12 +1057,18 @@ QVector<draw::Shown> Loader::shown(OsmShip ship, const ship::Design& design, con
 
 void Loader::openAndClose(OsmShip ship, const ship::Design& design, const double* eye)
 {
-    const auto known = m_open.constFind(ship);
-    if (known != m_open.constEnd() && known->design == design.id && known->parts == design.parts)
+    const auto known = m_open.find(ship);
+    if (known != m_open.end() && known->design == design.id && known->parts == design.parts) {
+        if (known->hiddenGen != m_hiddenGen) {
+            known->hiddenGen = m_hiddenGen;
+            m_parts.registerRuntimeHidden(ship, design.runtimeHiddenParts);
+        }
         return;
+    }
     closeAll(ship);
 
     m_parts.registerShipParts(ship, design.taggedParts);
+    m_parts.registerRuntimeHidden(ship, design.runtimeHiddenParts);
     if (!design.partGeoms.isEmpty()) {
         QHash<uint16_t, draw::PartGeomData> geomMap;
         geomMap.reserve(design.partGeoms.size());
@@ -915,6 +1080,7 @@ void Loader::openAndClose(OsmShip ship, const ship::Design& design, const double
     OnShip on;
     on.design = design.id;
     on.parts = design.parts;
+    on.hiddenGen = m_hiddenGen;
     for (const ship::Face& face : design.faces) {
         Open d;
         if (!face.tag.pack.isEmpty()) {
@@ -1000,13 +1166,17 @@ void Loader::giveEvents(const QVector<ship::ShipEvent>& events)
         const bool isCombat = e.event.kind == OSM_EVENT_WEAPONS_FIRED ||
                               e.event.kind == OSM_EVENT_TURRETS_FIRED ||
                               e.event.kind == OSM_EVENT_UNDER_FIRE;
+        const bool isUi = e.event.kind == OSM_EVENT_INTERACT || e.event.kind == OSM_EVENT_UI_CHOICE;
         const auto on = m_open.constFind(e.ship);
         for (const auto& mod : m_running) {
-            if (!(mod->manifest.uses & UseEvents) ||
-                (isContact && !(mod->manifest.uses & UseContacts)) ||
-                (isCombat && !(mod->manifest.uses & UseCombat)))
+            if (!mod->calls.event)
                 continue;
-            if (!mod->manifest.displays.isEmpty() &&
+            if (isUi ? !(mod->manifest.uses & UseUi)
+                     : (!(mod->manifest.uses & UseEvents) ||
+                        (isContact && !(mod->manifest.uses & UseContacts)) ||
+                        (isCombat && !(mod->manifest.uses & UseCombat))))
+                continue;
+            if (!isUi && !mod->manifest.displays.isEmpty() &&
                 (on == m_open.constEnd() || std::none_of(on->displays.cbegin(), on->displays.cend(), [&](const Open& d) { return d.mod == mod.get(); })))
                 continue;
             call(*mod, [&] { mod->calls.event(e.ship, &e.event); });
@@ -1046,6 +1216,8 @@ void Loader::buildingDrawn(const void* bd, const float origin[3], const double p
         return;
     if (origin)
         m_buildings.setOrigin(building, origin);
+
+    buildingDraw(building, now);
 
     auto known = m_openBuildings.find(building);
     if (known == m_openBuildings.end() || known->design != designId || known->parts != packedParts.size()) {
@@ -1240,6 +1412,7 @@ void Loader::forget(const QVector<OsmShip>& gone)
         m_lights.forgetShip(ship);
         m_parts.forgetShip(ship);
         m_viewscreen.forgetShip(ship);
+        m_worldNav.forgetShip(ship);
         for (auto it = m_shipDrawPace.begin(); it != m_shipDrawPace.end(); ++it)
             it->remove(ship);
     }
@@ -1254,23 +1427,48 @@ void Loader::idle()
     forget(m_ships->beginFrame(double(m_clock.nsecsElapsed()) / 1e9));
 }
 
+void Loader::stopMod(const QString& modId)
+{
+    for (auto& mod : m_running) {
+        if (mod->manifest.id != modId)
+            continue;
+        if (!mod->isOut && mod->calls.stop)
+            call(*mod, [&] { mod->calls.stop(); });
+        mod->isOut = true;
+        break;
+    }
+    stopModResources(modId);
+    refreshRuntimeHiddenPrefixes();
+}
+
 void Loader::stop()
 {
     m_idle.stop();
     m_isOff = true;
+    m_playerInput.clearBinding();
+    m_playerInput.setHooks(nullptr, {});
+    m_actors.setFrameContext(nullptr, nullptr);
+    m_worldNav.setFrameContext(nullptr, nullptr);
     const QList<OsmShip> ships = m_open.keys();
-    for (const OsmShip ship : ships)
+    for (const OsmShip ship : ships) {
+        m_parts.registerRuntimeHidden(ship, {});
         closeAll(ship);
+    }
     const QList<OsmBuilding> bds = m_openBuildings.keys();
     for (const OsmBuilding bd : bds)
         closeAllBuilding(bd);
     m_music.shutdown();
     m_viewscreen.cleanup();
     for (auto mod = m_running.rbegin(); mod != m_running.rend(); ++mod) {
-        call(**mod, [&] { (*mod)->calls.stop(); });
+        if ((*mod)->calls.stop)
+            call(**mod, [&] { (*mod)->calls.stop(); });
         stopModResources((*mod)->manifest.id);
         (*mod)->isOut = true;
     }
+    m_runtimeHiddenPrefixes.clear();
+    ship::setRuntimeHiddenPrefixes({});
+    m_designsDirty = false;
+    m_storage.flushAll();
     clearDisplayPacks();
 }
 

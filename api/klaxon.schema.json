@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "klaxon.json",
-  "description": "Maps alert klaxon and bridge SFX event IDs to arrays of WAV/OGG clip filenames inside a klaxon asset pack (max 2 MB/clip, 16 MB/pack).",
+  "description": "Maps alert klaxon and bridge SFX event IDs to arrays of WAV/OGG clip filenames inside a klaxon asset pack (max 4 MB/clip, 32 MB/pack).",
   "type": "object",
   "additionalProperties": false,
   "properties": {

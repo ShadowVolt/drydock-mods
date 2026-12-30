@@ -82,6 +82,153 @@ constexpr const char* kMeshType = "_ZNK8AuScMesh4TypeEv";
 constexpr const char* kMeshExtents = "_ZNK12AuScMeshBase12ModelExtentsER7AuPointS1_";
 constexpr const char* kMeshSystem = "_ZNK12AuScMeshBase13SightedSystemEt";
 
+// API 1.3 verified out-of-line & weak symbols (present in Win 2.0.9, Win 2.0.9.1, Win 2.0.9.6, Linux 2.0.9.6).
+constexpr const char* kAtomRenderSc =
+    "_ZN6DaAtom8RenderScERK11AuMatrix4x4R16AuAtomRenderInfoR17AuModelMatrixHashPK8DaPersonR10DaAtomListSB_SB_SB_SB_SB_10RENDERPASS";
+constexpr const char* kEndSunShadowMap = "_ZN6AuGLSL15EndSunShadowMapERK19AuSunShadowCascadesS2_";
+constexpr const char* kEndLightShadowMaps = "_ZN6AuGLSL18EndLightShadowMapsERK17AuLightShadowMaps";
+constexpr const char* kGlobeRenderSunShadowDepth =
+    "_ZN12DaWorldGlobe20RenderSunShadowDepthER16AuAtomRenderInfoR17AuModelMatrixHashPK8DaPersonR15AuSunShadowPass";
+constexpr const char* kRingRenderSunShadowDepth =
+    "_ZN18DaWorldRingSection20RenderSunShadowDepthER16AuAtomRenderInfoR17AuModelMatrixHashPK8DaPersonR15AuSunShadowPass";
+constexpr const char* kCreatureRenderSunShadowDepth =
+    "_ZN10DaCreature20RenderSunShadowDepthER16AuAtomRenderInfoR17AuModelMatrixHashPK8DaPersonR15AuSunShadowPass";
+constexpr const char* kCreatureRenderLast =
+    "_ZN10DaCreature10RenderLastERK11AuMatrix4x4R16AuAtomRenderInfoR17AuModelMatrixHashPK8DaPersonR10DaAtomListSB_SB_SB_SB_SB_";
+constexpr const char* kNpcRenderEnvObj =
+    "_ZN5DaNpc23RenderEnvironmentObjectERK11AuMatrix4x4R16AuAtomRenderInfoR17AuModelMatrixHashPK8DaPersonR15AuRenderLastMap10RENDERPASSR10DaAtomListSE_SE_SE_SE_SE_";
+constexpr const char* kCreatureRenderEnvObj =
+    "_ZN10DaCreature23RenderEnvironmentObjectERK11AuMatrix4x4R16AuAtomRenderInfoR17AuModelMatrixHashPK8DaPersonR15AuRenderLastMap10RENDERPASSR10DaAtomListSE_SE_SE_SE_SE_";
+constexpr const char* kRenderInteractPrompt = "_ZN14AuDesignerView20RenderInteractPromptEv";
+constexpr const char* kUpdateInteract = "_ZN14AuDesignerView14UpdateInteractEP8DaPersonR19DiControlInputArrayRK4AuIdjbRK7AuPointi";
+constexpr const char* kPersonInteractPrompt = "_ZNK8DaPerson14InteractPromptERK4AuIdjRK7AuPointbR7QString";
+constexpr const char* kScPartsOldPlan = "_ZNK9AuScParts7OldPlanEv";
+constexpr const char* kAtomIsInAtmosphere = "_ZNK6DaAtom14IsInAtmosphereEv";
+constexpr const char* kAtomIsInSpacecraft = "_ZNK6DaAtom14IsInSpacecraftEv";
+constexpr const char* kAtomParent = "_ZNK6DaAtom6ParentEv";
+constexpr const char* kAtomLocation = "_ZNK6DaAtom8LocationEv";
+constexpr const char* kAtomRotation = "_ZNK6DaAtom8RotationEv";
+constexpr const char* kClientLockEtheriumDelete = "_ZN14AuClientGlobal18LockEtheriumDeleteEv";
+constexpr const char* kClientUnlockEtheriumDelete = "_ZN14AuClientGlobal20UnlockEtheriumDeleteEv";
+constexpr const char* kEmpireCapitolSpecies = "_ZNK8DgEmpire14CapitolSpeciesEv";
+constexpr const char* kGlobeQuerySunlight = "_ZNK12DaWorldGlobe13QuerySunlightERK7AuPoint";
+constexpr const char* kGlobeCompassVectors = "_ZNK12DaWorldGlobe14CompassVectorsERK7AuPointRS0_S3_S3_";
+constexpr const char* kGlobeWindAt = "_ZNK12DaWorldGlobe6WindAtERK10AuGlobeLLF";
+constexpr const char* kGlobeWeatherAt = "_ZNK12DaWorldGlobe9WeatherAtERK10AuGlobeLLFfRfS3_S3_";
+constexpr const char* kGlobeWxProfile = "_ZNK12DaWorldGlobe9WxProfileEv";
+constexpr const char* kRingQuerySunlight = "_ZNK18DaWorldRingSection13QuerySunlightERK7AuPoint";
+constexpr const char* kRingWindAt = "_ZNK18DaWorldRingSection6WindAtERK10AuGlobeLLF";
+constexpr const char* kRingWeatherAt = "_ZNK18DaWorldRingSection9WeatherAtERK10AuGlobeLLFfRfS3_S3_";
+constexpr const char* kRingWxProfile = "_ZNK18DaWorldRingSection9WxProfileEv";
+constexpr const char* kWorldSeaDepthAt = "_ZNK9DaWorldLL10SeaDepthAtERK7AuPoint";
+constexpr const char* kWorldRoadNetSurfaceAt =
+    "_ZNK9DaWorldLL16RoadNetSurfaceAtERK20AuGeologicalFeaturesRK9AuGlobeLLRfRhRbPhd";
+constexpr const char* kWorldRoadNetTubeFloorAt =
+    "_ZNK9DaWorldLL18RoadNetTubeFloorAtERK20AuGeologicalFeaturesRK9AuGlobeLLRd";
+constexpr const char* kWorldTerrainAltitudeMSLPave =
+    "_ZNK9DaWorldLL22TerrainAltitudeMSLPaveERK9AuGlobeLLRbRiS3_S3_RN5AuDef13WORLDTEX_TYPEER11COMMODITYIDRdS9_SA_";
+constexpr const char* kSphereSurfaceAltitudeMSL = "_ZNK13DaWorldSphere18SurfaceAltitudeMSLERK9AuGlobeLL";
+constexpr const char* kRingSurfaceAltitudeMSL = "_ZNK18DaWorldRingSection18SurfaceAltitudeMSLERK9AuGlobeLL";
+constexpr const char* kSphereLocOfLL = "_ZNK13DaWorldSphere7LocOfLLERK9AuGlobeLL";
+constexpr const char* kSphereLLOfLoc = "_ZNK13DaWorldSphere7LLOfLocER9AuGlobeLLRK7AuPoint";
+constexpr const char* kRingLocOfLL = "_ZNK18DaWorldRingSection7LocOfLLERK9AuGlobeLL";
+constexpr const char* kRingLLOfLoc = "_ZNK18DaWorldRingSection7LLOfLocER9AuGlobeLLRK7AuPoint";
+constexpr const char* kWxHazardAt = "_ZN10AuWxHazard2AtERK7DaWorldxRfRb";
+constexpr const char* kWxProfileOf = "_ZN11AuWxProfile2OfERK7DaWorld";
+constexpr const char* kWxProfileCondition = "_ZNK11AuWxProfile9ConditionEfffRf";
+constexpr const char* kBdFloorHt = "_ZNK4DaBd7FloorHtERK7AuPointS2_RdRbS4_RS0_bPK6DaAtom";
+constexpr const char* kBdDesignClosestEntrance =
+    "_ZNK10AuBdDesign15ClosestEntranceER7AuPointRtS2_RKS0_bbRK15AuDoorStateHashRK10AuLiftHash";
+constexpr const char* kBdLockDesign = "_ZNK4DaBd10LockDesignEv";
+constexpr const char* kBdUnlockDesign = "_ZNK4DaBd12UnlockDesignEv";
+constexpr const char* kBdCreateDeviceObjects = "_ZN4DaBd19CreateDeviceObjectsER16AuAtomRenderInfo";
+constexpr const char* kBdDesignId = "_ZNK4DaBd8DesignIdEv";
+constexpr const char* kBdDesignParts = "_ZNK10AuBdDesign5PartsEv";
+constexpr const char* kBdCapitolId = "_ZNK4DaBd9CapitolIdEv";
+constexpr const char* kBdFenceSegments = "_ZNK4DaBd13FenceSegmentsER14AuSegmentArray";
+constexpr const char* kBdFenceSegmentsHash = "_ZNK4DaBd13FenceSegmentsER5QHashIj14AuSegmentArrayE";
+constexpr const char* kBdInteriorAmbientLight = "_ZNK4DaBd20InteriorAmbientLightERK7QStringRfS3_S3_Rb";
+constexpr const char* kBdIsMilitary = "_ZNK4DaBd10IsMilitaryEv";
+constexpr const char* kBdIsPlatform = "_ZNK4DaBd10IsPlatformEv";
+constexpr const char* kBdAirPressure = "_ZNK4DaBd11AirPressureERK7QString";
+constexpr const char* kBdIsInsideAirBreathable = "_ZNK4DaBd21IsInsideAirBreathableEv";
+constexpr const char* kBdStructure = "_ZNK4DaBd9StructureEv";
+constexpr const char* kBdIsVisibleNearWorld = "_ZNK4DaBd18IsVisibleNearWorldEv";
+constexpr const char* kBdResidentSpecies = "_ZNK4DaBd15ResidentSpeciesEv";
+constexpr const char* kScInteriorAmbientLight = "_ZNK4DaSc20InteriorAmbientLightERK7QStringRfS3_S3_Rb";
+constexpr const char* kScCryoBerths = "_ZNK4DaSc10CryoBerthsEv";
+constexpr const char* kScStructure = "_ZNK4DaSc9StructureEv";
+constexpr const char* kScCargoCapacityVolume = "_ZNK4DaSc19CargoCapacityVolumeEv";
+constexpr const char* kVesselCargoTotalVolume = "_ZNK8DaVessel16CargoTotalVolumeEv";
+constexpr const char* kVesselStationTradeRange = "_ZNK8DaVessel17StationTradeRangeEv";
+constexpr const char* kScPartsRoomIsSunlit = "_ZNK9AuScParts12RoomIsSunlitERK7QString";
+constexpr const char* kScPartsRoomLight = "_ZNK9AuScParts9RoomLightERK7QString";
+constexpr const char* kScPartsHasBar = "_ZNK9AuScParts6HasBarEv";
+constexpr const char* kScPartsHasPantry = "_ZNK9AuScParts9HasPantryEv";
+constexpr const char* kScOldPlanRoomIsSunlit = "_ZNK11AuScOldPlan12RoomIsSunlitEi";
+constexpr const char* kScOldPlanRoomLight = "_ZNK11AuScOldPlan9RoomLightEi";
+constexpr const char* kDesignRoomVoidIsSunlit = "_ZNK8AuDesign16RoomVoidIsSunlitEt";
+constexpr const char* kDesignRoomLight = "_ZNK8AuDesign9RoomLightERK7QString";
+constexpr const char* kWorldCachedRoadNet = "_ZNK9DaWorldLL13CachedRoadNetEv";
+constexpr const char* kWorldEnclosureContaining = "_ZNK9DaWorldLL19EnclosureContainingERK7AuPoint";
+constexpr const char* kCreatureCurrentHitPoints = "_ZNK10DaCreature16CurrentHitPointsEv";
+constexpr const char* kCreatureMaxHitPoints = "_ZNK10DaCreature12MaxHitPointsEv";
+constexpr const char* kCreatureSpecies = "_ZNK10DaCreature7SpeciesEv";
+constexpr const char* kCreatureSpeciesName = "_ZNK10DaCreature11SpeciesNameEv";
+constexpr const char* kCreatureIsAlert = "_ZNK10DaCreature7IsAlertEv";
+constexpr const char* kCreatureIsBodyDead = "_ZNK10DaCreature10IsBodyDeadEv";
+constexpr const char* kCreatureIsBodyDying = "_ZNK10DaCreature11IsBodyDyingEv";
+constexpr const char* kCreatureIsCrouched = "_ZNK10DaCreature10IsCrouchedEv";
+constexpr const char* kCreatureIsProne = "_ZNK10DaCreature7IsProneEv";
+constexpr const char* kCreatureIsSwimming = "_ZNK10DaCreature10IsSwimmingEv";
+constexpr const char* kCreatureIsFlying = "_ZNK10DaCreature8IsFlyingEv";
+constexpr const char* kCreatureIsInBerth = "_ZNK10DaCreature9IsInBerthEv";
+constexpr const char* kCreatureIsClimbingLadder = "_ZNK10DaCreature16IsClimbingLadderEv";
+constexpr const char* kSentientIsAlert = "_ZNK10DaSentient7IsAlertEv";
+constexpr const char* kSentientSpokeRecently = "_ZNK10DaSentient13SpokeRecentlyEi";
+constexpr const char* kPersonIsInvisibleOffLine = "_ZNK8DaPerson18IsInvisibleOffLineEv";
+constexpr const char* kSpeciesName = "_ZNK9AuSpecies4NameEv";
+constexpr const char* kSpeciesDestroy = "_ZN9AuSpeciesD1Ev";
+constexpr const char* kBdCityName = "_ZNK4DaBd8CityNameEv";
+constexpr const char* kBdReportLast = "_ZNK4DaBd10ReportLastER12AuCityReport";
+constexpr const char* kCityReportCtor = "_ZN12AuCityReportC1Ev";
+constexpr const char* kCityReportDtor = "_ZN12AuCityReportD1Ev";
+constexpr const char* kCityReportMorale = "_ZNK12AuCityReport6MoraleEv";
+constexpr const char* kOldPlanRoomName = "_ZNK11AuScOldPlan8RoomNameEi";
+constexpr const char* kOldPlanRoomAccess = "_ZNK11AuScOldPlan10RoomAccessEi";
+constexpr const char* kOldPlanHullExtents = "_ZNK11AuScOldPlan11HullExtentsER7AuPointS1_";
+constexpr const char* kOldPlanModelRoomIdAt = "_ZNK14AuOldPlanModel8RoomIdAtERK7AuPoint";
+constexpr const char* kScPartsRoomVoidGravityUp = "_ZNK9AuScParts17RoomVoidGravityUpEtRK10AuLiftHash";
+constexpr const char* kScPartsRoomVoidIsSunlit = "_ZNK9AuScParts16RoomVoidIsSunlitEt";
+constexpr const char* kScPartsRoomLightId = "_ZNK9AuScParts9RoomLightEt";
+constexpr const char* kScPartsRoomVoidContainingLoc = "_ZNK9AuScParts21RoomVoidContainingLocERK7AuPoint";
+constexpr const char* kScFloorHt = "_ZNK4DaSc7FloorHtERK7AuPointS2_RdRbS4_RS0_bPK6DaAtom";
+constexpr const char* kScIsPathBlocked = "_ZN4DaSc13IsPathBlockedERK7AuPointS2_RS0_S3_PK6DaAtom";
+constexpr const char* kNameListClientChoices = "_ZN15AuNameListCombo13ClientChoicesEj";
+constexpr const char* kNameListChoicesDtor = "_ZN17AuNameListChoicesD1Ev";
+constexpr const char* kNameListChoicesResolve = "_ZNK17AuNameListChoices7ResolveEyyyPNS_5LEVELE";
+constexpr const char* kNameListRefDtor = "_ZN13AuNameListRefD1Ev";
+constexpr const char* kNameListRefList = "_ZNK13AuNameListRef4ListEv";
+constexpr const char* kNameListPersonName = "_ZNK10AuNameList10PersonNameER6AuDiceNS_3SEXE";
+constexpr const char* kNameListClassic = "_ZN10AuNameList7ClassicEv";
+constexpr const char* kGlobeRadius = "_ZNK12DaWorldGlobe11GlobeRadiusEv";
+constexpr const char* kRingCompassVectors = "_ZNK18DaWorldRingSection14CompassVectorsERK7AuPointRS0_S3_S3_";
+constexpr const char* kNpcRole = "_ZNK5DaNpc7NpcRoleEv";
+constexpr const char* kNpcSetIndestructible = "_ZN5DaNpc17SetIndestructibleEb";
+constexpr const char* kNpcSetCompanion = "_ZN5DaNpc12SetCompanionERK4AuId";
+constexpr const char* kCitizenAssignedShip = "_ZNK9DaCitizen12AssignedShipEv";
+constexpr const char* kCitizenLockGearForRead = "_ZNK9DaCitizen15LockGearForReadEv";
+constexpr const char* kCitizenUnlockGear = "_ZNK9DaCitizen10UnlockGearEv";
+constexpr const char* kSentientOrder = "_ZNK10DaSentient5OrderEv";
+constexpr const char* kSentientOrderTarget = "_ZNK10DaSentient11OrderTargetEv";
+constexpr const char* kNpcTable = "_ZTV5DaNpc";
+constexpr const char* kCreatureTable = "_ZTV10DaCreature";
+constexpr const char* kWorldGlobeTable = "_ZTV12DaWorldGlobe";
+constexpr const char* kWorldRingSectionTable = "_ZTV18DaWorldRingSection";
+constexpr const char* kWorldSphereTable = "_ZTV13DaWorldSphere";
+constexpr const char* kBdTable = "_ZTV4DaBd";
+constexpr const char* kClientGlobalTable = "_ZTV14AuClientGlobal";
+
 // All of the above.
 constexpr const char* const kAll[] = {
     kName, kDesignName, kAlertCondition, kFuelPercent, kFuelCapacity, kCapacitorLevel, kCapacitorMax, kDesignHitsStructural, kHitsDamageStructural, kSystemIds, kSystemHits,

@@ -4,7 +4,7 @@
 #
 #   kit/build.sh [folder ...]
 #     With no arguments, builds the full kit:
-#     displays announcer part-fx immersion voice-default
+#     displays announcer part-fx immersion voice-default immersive-npcs
 #
 # A mod's folder has mod.json and its .c and .cpp files. Out come build/mods/<id>/ with mod.json and the built
 # binaries for the selected targets; not signed (tools/sign.mjs). A mod without `preview` in mod.json gets no .wasm.
@@ -190,13 +190,19 @@ build() {
     fi
     return 0
   fi
-  for f in "$dir"/*.cpp; do [ -e "$f" ] && files+=("$f"); done
-  for f in "$dir"/*.c; do [ -e "$f" ] && cs+=("$f"); done
+  for f in "$dir"/*.cpp "$dir"/src/*.cpp; do [ -e "$f" ] && files+=("$f"); done
+  for f in "$dir"/*.c "$dir"/src/*.c; do [ -e "$f" ] && cs+=("$f"); done
   [ $((${#files[@]} + ${#cs[@]})) -gt 0 ] || { echo "$dir has no source" >&2; exit 1; }
 
   local exports="$base_exports"
   if grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+OSM_HAS_SHIP_DRAW([[:space:]]|$)' "${files[@]}" "${cs[@]}" 2>/dev/null; then
     exports="$exports,osm_ship_draw"
+  fi
+  if grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+OSM_HAS_WORLD_TICK([[:space:]]|$)' "${files[@]}" "${cs[@]}" 2>/dev/null; then
+    exports="$exports,osm_world_tick"
+  fi
+  if grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+OSM_HAS_BUILDING_DRAW([[:space:]]|$)' "${files[@]}" "${cs[@]}" 2>/dev/null; then
+    exports="$exports,osm_building_draw"
   fi
 
   local to="$out/$id" tmp
@@ -237,6 +243,23 @@ build() {
 
   rm -rf "$tmp"
   cp "$dir/mod.json" "$to/mod.json"
+  if [ -d "$dir/assets" ]; then
+    for f in "$dir/assets"/*; do
+      [ -e "$f" ] || continue
+      if [ -d "$f" ]; then
+        echo "kit/build.sh: subdirectories are not allowed inside assets/ (found $(basename "$f") in $id)" >&2
+        exit 1
+      fi
+      [ -f "$f" ] || continue
+      local base="$(basename "$f")"
+      local so_out="${native_linux:-$id.so}"
+      if [ "$base" = "mod.json" ] || [ "$base" = "mod.sig" ] || [ "$base" = "$native" ] || [ "$base" = "$so_out" ] || [ "$base" = "$preview" ] || { [ -z "${TARGETS:-}" ] && [ -e "$to/$base" ]; }; then
+        echo "kit/build.sh: asset filename collision for $base in $id" >&2
+        exit 1
+      fi
+      cp "$f" "$to/$base"
+    done
+  fi
   if [ "$id" = "announcer" ]; then
     for f in "$dir"/*.ogg "$dir/klaxon.json"; do [ -e "$f" ] && cp "$f" "$to/"; done
   elif [ "$id" = "immersion" ]; then
@@ -265,7 +288,7 @@ build() {
 }
 
 if [ $# -eq 0 ]; then
-  set -- displays announcer part-fx immersion voice-default
+  set -- displays announcer part-fx immersion voice-default immersive-npcs
   if { [ "$want_dll" = 1 ] && [ -n "${QT_SDK:-}" ] && [ -n "${CLIENT_DIR:-}" ]; } || [ "$want_so" = 1 ]; then
     set -- "$@" drydock-client
   fi

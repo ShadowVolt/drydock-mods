@@ -13,8 +13,10 @@
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QSet>
 #include <QVector>
 
+#include <array>
 #include <cstdint>
 
 class Binding;
@@ -37,6 +39,76 @@ struct SystemPart
 uint32_t systemOfType(int type);
 // OsmStation.kind of a part of this type, 0 for what is no station. A console and a station of the same work are one kind.
 uint32_t stationOfType(int type);
+
+// True for AuScPart::Part_Room (5) or Part_RoomVoid (72); false for DoorJig (2) / WindowJig (3) / others.
+bool isRoomPartType(int type);
+
+// True for station, console, post, parking, berth, launcher/landing, game table, item, and vehicle spot parts.
+bool isWalkSpotPartType(int partType);
+
+struct ParsedPathSeg
+{
+    uint16_t cost = 0;
+    uint16_t liftId = 0;
+    bool isLadder = false;
+    std::array<float, 3> p0 = {};
+    std::array<float, 3> p1 = {};
+    QString stop1;
+    QString stop2;
+};
+
+struct ParsedLiftStop
+{
+    QString name;
+    double matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+};
+
+struct ParsedWalkPart
+{
+    uint8_t type = 0;        // AuScPart::PART_TYPE
+    uint8_t version = 0;
+    bool isHidden = false;   // BIT_HIDE (0x01)
+    bool isOmitted = false;  // BIT_Omit (0x04)
+    QString group;
+    // Part_RoomVoid (72)
+    uint16_t voidPartId = 0;
+    uint8_t gravityType = 1; // G_Natural=0, G_Artificial=1, G_None=2
+    std::array<float, 3> gravityUp = {0.f, 0.f, 1.f};
+    uint8_t access = 0;
+    // Part_PathWalk (73) / Part_PathLadder (74)
+    uint16_t pathPartId = 0;
+    ParsedPathSeg pathSeg;
+    std::array<float, 3> facing = {0.f, 1.f, 0.f};
+    // Part_Door (6)
+    uint8_t doorState = 0;
+    uint8_t doorBits = 0;
+    QString doorStopName;
+    std::array<float, 3> opLoc1 = {};
+    std::array<float, 3> opLoc2 = {};
+    // Part_Lift (9)
+    QString liftStop;
+    QVector<ParsedLiftStop> liftStops;
+    QVector<ParsedPathSeg> liftPaths;
+};
+
+// Shared QDataStream::Qt_4_1 parser for AuScPart::Pack() walk/room/path/door/lift parts (PART_SERIALIZE_VER = 0x11).
+bool parsePackedWalkPart(const QByteArray& packed, ParsedWalkPart* out);
+
+// Returns the room_id of the smallest-volume room bbox containing `pos`, or 0 if none contains it.
+uint32_t smallestContainingRoomId(const QVector<OsmWalkRoom>& rooms, const float pos[3]);
+
+// Appends OsmWalkEdge entries parsed from a walk part (PathWalk 73, PathLadder 74, Door 6, Lift 9).
+void appendWalkEdgesForPart(uint16_t partId, const ParsedWalkPart& parsed, bool hasExtents,
+                            const float bboxMin[3], const float bboxMax[3],
+                            uint32_t* nextEdgeId, QVector<OsmWalkEdge>* edgesOut);
+
+// True when a part belongs in Design::runtimeHiddenParts (outside kMaxAnimatedPerShip).
+// Hides BIT_HIDE `#osm1-x-sys-<key>` meshes and any part carrying a registered runtime_hidden prefix token.
+bool isRuntimeHiddenPart(int partType, const QString& group, bool isBitHide, const QSet<QString>& runtimeHiddenPrefixes);
+
+// Optional process-wide prefix table populated from manifests with objects[].runtime_hidden == true.
+void setRuntimeHiddenPrefixes(const QSet<QString>& prefixes);
+QSet<QString> runtimeHiddenPrefixes();
 
 // Where a system sits. The part that its id names: a console, turret, launcher or landing system, and for a transporter and a surgery unit their station. For a weapon bay and an FTL drive the panel that is tied to the part its id
 // names. Without one, the part of the kind with the lowest id. Null where there is none, as for hull, fuel and hold. Drydock has the same rule (preview/mod_ship.rs, place_of).
@@ -61,6 +133,7 @@ struct Design
     QVector<SystemPart> systems;    // by part id
     QVector<OsmStation> stations;   // by part id; `who` is OSM_NOBODY
     QVector<OsmTaggedPart> taggedParts; // by part id (any #osd/#osm token)
+    QSet<uint32_t> runtimeHiddenParts;  // API 1.3 authoring markers hidden outside kMaxAnimatedPerShip
     QHash<uint16_t, PartGeometry> partGeoms; // extracted geometry for #osm1-anim parts
 };
 

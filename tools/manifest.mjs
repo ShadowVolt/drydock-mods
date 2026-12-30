@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Checks a mod.json against api/manifest.schema.json (API 1.2), and puts it into its canonical signing form.
+// Checks a mod.json against api/manifest.schema.json (API 1.3), and puts it into its canonical signing form.
 import { readFileSync } from 'node:fs';
 
 const schema = JSON.parse(readFileSync(new URL('../api/manifest.schema.json', import.meta.url), 'utf8'));
@@ -7,6 +7,20 @@ const schema = JSON.parse(readFileSync(new URL('../api/manifest.schema.json', im
 export const RESERVED_DISPLAY_PACK_IDS = new Set(['anim', 'light', 'model', 'x', 'sys']);
 export const MODEL_PACK_ID_RE = /^[a-z][a-z0-9]{1,39}$/;
 export const TAG_ID_RE = /^[a-z][a-z0-9]{1,15}$/;
+
+/** Enforces the strict flat folder rule (no path separators, traversal segments, or NUL bytes). */
+export function isFlatFilename(name) {
+  return (
+    typeof name === 'string' &&
+    name.length > 0 &&
+    !name.includes('/') &&
+    !name.includes('\\') &&
+    !name.includes('..') &&
+    !name.includes('\0') &&
+    !/^[a-zA-Z]:/.test(name) &&
+    name !== '.'
+  );
+}
 
 const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 const kinds = {
@@ -110,7 +124,7 @@ export function wrongIn(manifest) {
   }
   if (manifest.mixins.length && !manifest.uses.includes('mixins')) wrong.push('mixins: "mixins" isn\'t in uses');
 
-  // API 1.1: kind, pack_type, native_linux, reserved display pack IDs, and non-hyphenated models pack IDs.
+  // API 1.1-1.3: kind, pack_type (voice/klaxon/models/displays/npc), default_enabled, runtime_hidden, native_linux, reserved IDs.
   const kind = manifest.kind ?? 'mod';
   if (kind === 'assets') {
     if (manifest.native !== null) wrong.push('assets pack must set native to null');
@@ -120,8 +134,18 @@ export function wrongIn(manifest) {
   } else {
     if (manifest.native === null && !manifest.native_linux) wrong.push('mod must specify native or native_linux');
   }
-  if (manifest.pack_type === 'models' && !MODEL_PACK_ID_RE.test(manifest.id)) {
-    wrong.push(`models pack id "${manifest.id}" must not contain hyphens`);
+  if ((manifest.pack_type === 'models' || manifest.pack_type === 'displays') && !MODEL_PACK_ID_RE.test(manifest.id)) {
+    wrong.push(`${manifest.pack_type} pack id "${manifest.id}" must not contain hyphens`);
+  }
+  for (const field of ['native', 'native_linux', 'preview']) {
+    if (typeof manifest[field] === 'string' && !isFlatFilename(manifest[field])) {
+      wrong.push(`${field} "${manifest[field]}" must be a flat filename with no path separators`);
+    }
+  }
+  for (const name of Object.keys(manifest.files ?? {})) {
+    if (!isFlatFilename(name)) {
+      wrong.push(`files.${name}: must be a flat filename with no path separators`);
+    }
   }
   if (RESERVED_DISPLAY_PACK_IDS.has(manifest.id)) {
     wrong.push(`id "${manifest.id}" is reserved and cannot be used as a mod or pack id`);

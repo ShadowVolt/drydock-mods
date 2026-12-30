@@ -139,8 +139,8 @@ TEST(wave2_image_decode_validation)
     const QByteArray trunc = png2.left(png2.size() / 2);
     CHECK(api.image_decode(api.self, reinterpret_cast<const uint8_t*>(trunc.constData()), uint32_t(trunc.size()), &w, &h, rgba, sizeof(rgba)) == 0);
 
-    // Oversized 2048x2048 PNG IHDR must be rejected cleanly.
-    const QByteArray big = makePng(2048, 8);
+    // Oversized 4096x8 PNG IHDR must be rejected cleanly.
+    const QByteArray big = makePng(4096, 8);
     CHECK(api.image_decode(api.self, reinterpret_cast<const uint8_t*>(big.constData()), uint32_t(big.size()), &w, &h, nullptr, 0) == 0);
 }
 

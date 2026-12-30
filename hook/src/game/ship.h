@@ -32,6 +32,25 @@ QStringList missing(const Binding& game);
 // currently present as a non-hiding contact in the ship's latest contacts.
 void maskShotFromIfHidden(OsmShot* shot, bool attackerVisibleNonHiding);
 
+// API 1.3 pure helpers:
+// True only when resting on the ground, nearly stationary (< 1.8 ft/s), inside an atmosphere,
+// AND not inside a parent spacecraft (bay-docked ships in space are NOT OSM_LANDED).
+bool isShipLanded(bool onGround, double speedFps, bool inAtmosphere, bool inSpacecraft);
+
+struct ShipFlagInputs
+{
+    uint32_t shipStructure = 0; // SC_Hull=0, SC_Starship=1, SC_Spaceship=2, SC_Station=4
+    bool isPrivate = false;
+    bool isPirate = false;
+    bool hasBar = false;
+    bool hasPantry = false;
+    bool hasGravLs = false;
+    bool onGround = false;
+    bool inSpacecraft = false;
+    bool directlyAboard = false;
+};
+uint32_t resolveShipFlags(const ShipFlagInputs& in);
+
 struct ShipEvent
 {
     OsmShip ship;
@@ -95,7 +114,7 @@ private:
         std::shared_ptr<Work> work;
     };
     OsmShip handleLocked(uint32_t atom);
-    ShipCopy copyOf(const DaSc* ship, const Design& design, double now, bool contacts, Work* work) const;
+    ShipCopy copyOf(const DaSc* ship, const Design& design, double now, bool contacts, Work* work, uint32_t* parentAtomOut) const;
 
     const Binding& m_game;
     const std::unique_ptr<const Calls> m_calls;

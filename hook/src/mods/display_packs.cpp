@@ -536,12 +536,12 @@ bool checkPngHeader(const uint8_t* data, size_t len, uint32_t& outW, uint32_t& o
     const uint32_t w = readBe32(data + 16);
     const uint32_t h = readBe32(data + 20);
     if (w == 0 || h == 0 || w > kMaxDisplayImageDim || h > kMaxDisplayImageDim) {
-        err = "PNG dimensions out of allowed range (1..1024)";
+        err = "PNG dimensions out of allowed range (1..2048)";
         return false;
     }
     const uint64_t bytes = uint64_t(w) * uint64_t(h) * 4ull;
     if (bytes > kMaxDisplayImageBytes) {
-        err = "PNG decoded size exceeds 4 MB cap";
+        err = "PNG decoded size exceeds 16 MB cap";
         return false;
     }
     outW = w;
@@ -593,12 +593,12 @@ bool decodePngBytes(const std::vector<uint8_t>& bytes, DisplayImage& out, std::s
     const int iw = img.width();
     const int ih = img.height();
     if (iw <= 0 || ih <= 0 || uint32_t(iw) > kMaxDisplayImageDim || uint32_t(ih) > kMaxDisplayImageDim) {
-        err = "PNG dimensions out of allowed range (1..1024)";
+        err = "PNG dimensions out of allowed range (1..2048)";
         return false;
     }
     const uint64_t need = uint64_t(iw) * uint64_t(ih) * 4ull;
     if (need > kMaxDisplayImageBytes) {
-        err = "PNG decoded size exceeds 4 MB cap";
+        err = "PNG decoded size exceeds 16 MB cap";
         return false;
     }
     QImage rgba = img.convertToFormat(QImage::Format_RGBA8888);

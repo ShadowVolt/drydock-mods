@@ -173,6 +173,11 @@ bool InGameSettings::injectIntoDialog(QWidget* dialog)
         if (v.isString())
             offSet.insert(v.toString());
     }
+    QSet<QString> onSet;
+    for (const QJsonValue& v : current.value(QStringLiteral("on")).toArray()) {
+        if (v.isString())
+            onSet.insert(v.toString());
+    }
     const QJsonObject currentOptions = current.value(QStringLiteral("options")).toObject();
     const QJsonObject currentOwners = current.value(QStringLiteral("display_owners")).toObject();
     const bool currentHideUnnamed = current.value(QStringLiteral("hide_unnamed_systems")).toBool(false);
@@ -180,17 +185,20 @@ bool InGameSettings::injectIntoDialog(QWidget* dialog)
     struct UiState
     {
         QHash<QString, QCheckBox*> enabledBoxes;
+        QHash<QString, bool> initialChecked;
         QHash<QString, QHash<QString, QComboBox*>> comboOptions;
         QHash<QString, QHash<QString, QString>> folderOptions;
         QHash<QString, QComboBox*> ownerCombos;
         QCheckBox* hideUnnamedCheck = nullptr;
         QLabel* statusLabel = nullptr;
         QSet<QString> initialOff;
+        QSet<QString> initialOn;
         QJsonObject initialOptions;
         QJsonObject initialOwners;
     };
     auto state = std::make_shared<UiState>();
     state->initialOff = offSet;
+    state->initialOn = onSet;
     state->initialOptions = currentOptions;
     state->initialOwners = currentOwners;
 
@@ -266,6 +274,7 @@ bool InGameSettings::injectIntoDialog(QWidget* dialog)
         enabledBox->setChecked(isEnabled);
         headerRow->addWidget(enabledBox);
         state->enabledBoxes.insert(entry.id, enabledBox);
+        state->initialChecked.insert(entry.id, isEnabled);
 
         if (entry.isCodeMod) {
             auto* restartNote = new QLabel(QStringLiteral("(Takes effect on restart)"), card);
@@ -381,19 +390,35 @@ bool InGameSettings::injectIntoDialog(QWidget* dialog)
     rootLayout->addLayout(footer);
 
     QObject::connect(saveBtn, &QPushButton::clicked, tabRoot, [this, state]() {
-        // Preserve any entries in `off` for mods not currently listed.
+        // Preserve any entries in `off` and `on` for mods not currently listed.
         QSet<QString> newOff = state->initialOff;
+        QSet<QString> newOn = state->initialOn;
+        QHash<QString, bool> nextChecked;
         for (auto it = state->enabledBoxes.cbegin(); it != state->enabledBoxes.cend(); ++it) {
-            if (it.value()->isChecked())
-                newOff.remove(it.key());
-            else
-                newOff.insert(it.key());
+            const QString& id = it.key();
+            const bool checked = it.value()->isChecked();
+            const bool wasChecked = state->initialChecked.value(id, checked);
+            nextChecked.insert(id, checked);
+            if (checked) {
+                newOff.remove(id);
+                if (!wasChecked || state->initialOn.contains(id))
+                    newOn.insert(id);
+            } else {
+                newOn.remove(id);
+                if (wasChecked || state->initialOff.contains(id))
+                    newOff.insert(id);
+            }
         }
         QStringList offList = newOff.values();
         offList.sort();
         QJsonArray offArr;
         for (const QString& id : offList)
             offArr.append(id);
+        QStringList onList = newOn.values();
+        onList.sort();
+        QJsonArray onArr;
+        for (const QString& id : onList)
+            onArr.append(id);
 
         // Preserve existing options for mods/options not shown.
         QJsonObject newOpts = state->initialOptions;
@@ -422,6 +447,7 @@ bool InGameSettings::injectIntoDialog(QWidget* dialog)
 
         QJsonObject patch;
         patch.insert(QStringLiteral("off"), offArr);
+        patch.insert(QStringLiteral("on"), onArr);
         patch.insert(QStringLiteral("options"), newOpts);
         patch.insert(QStringLiteral("display_owners"), newOwners);
         patch.insert(QStringLiteral("hide_unnamed_systems"), state->hideUnnamedCheck->isChecked());
@@ -430,6 +456,8 @@ bool InGameSettings::injectIntoDialog(QWidget* dialog)
         if (saveSettingsToDisk(patch, &err)) {
             state->statusLabel->setText(QStringLiteral("Saved."));
             state->initialOff = newOff;
+            state->initialOn = newOn;
+            state->initialChecked = nextChecked;
             state->initialOptions = newOpts;
             state->initialOwners = newOwners;
         } else {

@@ -296,7 +296,7 @@ int Binding::slotOf(const char* vtable, const char* function) const
             return -1;
         const quintptr end = (vt.size > 2 * sizeof(void*)) ? vt.addr + quintptr(vt.size) : 0;
         int slot = -1;
-        for (int i = 0; i < 256; ++i) {
+        for (int i = 0; i < 1024; ++i) {
             const quintptr slotAddr = first + quintptr(i) * sizeof(void*);
             if (end != 0 && slotAddr + sizeof(void*) > end)
                 break;
@@ -541,6 +541,144 @@ void Binding::checkRest()
              int32At(airCode, airLock[0] + 3) == m_at.scAirLock &&
              int32At(airCode, airHash[0] + 3) == m_at.scAirPressures,
         "DaSc::m_AirPressures", {&m_at.scAirLock, &m_at.scAirPressures});
+
+    // API 1.3 ambient-walker predicate & interact-HUD offsets.
+    const QByteArray parentCode = code("_ZNK6DaAtom6ParentEv").left(0x70);
+    const QVector<int> parentId = find(parentCode, "8b 83 ?? ?? 00 00");
+    keep(parentId.size() == 1 && int32At(parentCode, parentId[0] + 2) == m_at.atomParentId,
+         "DaAtom::m_ParentId", {&m_at.atomParentId});
+
+    const QByteArray stSysCode = code("_ZNK10DaCreature12StationSysIdEv").left(0x40);
+    const QVector<int> stLock = find(stSysCode, "4c 8d a9 ?? ?? 00 00");
+    const QVector<int> stId = find(stSysCode, "41 0f b7 9c 24 ?? ?? 00 00");
+    keep(stLock.size() == 1 && stId.size() == 1 &&
+             int32At(stSysCode, stLock[0] + 3) == m_at.creatureStationLock &&
+             int32At(stSysCode, stId[0] + 5) == m_at.creatureStationId,
+         "DaCreature::m_StationId", {&m_at.creatureStationLock, &m_at.creatureStationId});
+
+    const QByteArray ordCode = code("_ZNK10DaSentient5OrderEv").left(0x40);
+    const QVector<int> ordLock = find(ordCode, "4c 8d a1 ?? ?? 00 00");
+    const QVector<int> ordVec = find(ordCode, "48 8b 8b ?? ?? 00 00");
+    keep(ordLock.size() == 1 && ordVec.size() == 1 &&
+             int32At(ordCode, ordLock[0] + 3) == m_at.sentientOrderLock &&
+             int32At(ordCode, ordVec[0] + 3) == m_at.sentientOrders,
+         "DaSentient::m_AIOrders", {&m_at.sentientOrderLock, &m_at.sentientOrders});
+
+    const QByteArray asgnCode = code("_ZNK9DaCitizen12AssignedShipEv").left(0x10);
+    const QVector<int> asgnOff = find(asgnCode, "8b 92 ?? ?? 00 00");
+    keep(asgnOff.size() == 1 && int32At(asgnCode, asgnOff[0] + 2) == m_at.citizenAssignedShip,
+         "DaCitizen::m_AssignedShip", {&m_at.citizenAssignedShip});
+
+    const QByteArray gearCode = code("_ZNK9DaCitizen15LockGearForReadEv").left(0x28);
+    const QVector<int> gearLock = find(gearCode, "48 8d 89 ?? ?? 00 00");
+    const QVector<int> gearObj = find(gearCode, "48 8d 83 ?? ?? 00 00");
+    keep(gearLock.size() == 1 && gearObj.size() == 1 &&
+             int32At(gearCode, gearLock[0] + 3) == m_at.citizenGearLock &&
+             int32At(gearCode, gearObj[0] + 3) == m_at.citizenGear,
+         "DaCitizen::m_Gear", {&m_at.citizenGearLock, &m_at.citizenGear});
+
+    const QByteArray indCode = code("_ZN5DaNpc17SetIndestructibleEb").left(0x10);
+    const QVector<int> indOff = find(indCode, "88 91 ?? ?? 00 00");
+    keep(indOff.size() == 1 && int32At(indCode, indOff[0] + 2) == m_at.npcIndestructible,
+         "DaNpc::m_Indestructible", {&m_at.npcIndestructible});
+
+    const QByteArray roleCode = code("_ZNK5DaNpc7NpcRoleEv").left(0x10);
+    const QVector<int> roleOff = find(roleCode, "0f b6 81 ?? ?? 00 00");
+    keep(roleOff.size() == 1 && int32At(roleCode, roleOff[0] + 3) == m_at.npcRole,
+         "DaNpc::m_Role", {&m_at.npcRole});
+
+    const QByteArray compCode = code("_ZN5DaNpc12SetCompanionERK4AuId").left(0x38);
+    const QVector<int> compLock = find(compCode, "4c 8d a9 ?? ?? 00 00");
+    const QVector<int> compId = find(compCode, "41 89 84 24 ?? ?? 00 00");
+    keep(compLock.size() == 1 && compId.size() == 1 &&
+             int32At(compCode, compLock[0] + 3) == m_at.npcLock &&
+             int32At(compCode, compId[0] + 4) == m_at.npcCompanion,
+         "DaNpc::m_Companion", {&m_at.npcLock, &m_at.npcCompanion});
+
+    const QByteArray riCode = code("_ZN14AuDesignerView20RenderInteractPromptEv").left(0x98);
+    const QVector<int> riPtr = find(riCode, "48 8b 81 ?? ?? 00 00 0f b6 68 ??");
+    const QVector<int> ipLock = find(riCode, "4c 8d a1 ?? ?? 00 00");
+    const QVector<int> ipStr = find(riCode, "48 8b 93 ?? ?? 00 00");
+    keep(riPtr.size() == 1 &&
+             int32At(riCode, riPtr[0] + 3) == m_at.designerRenderInfo &&
+             quint8(riCode.at(riPtr[0] + 10)) == m_at.ariShowHud,
+         "AuDesignerView::m_RenderInfo", {&m_at.designerRenderInfo, &m_at.ariShowHud});
+    keep(ipLock.size() == 1 && ipStr.size() == 1 &&
+             int32At(riCode, ipLock[0] + 3) == m_at.designerInteractPromptLock &&
+             int32At(riCode, ipStr[0] + 3) == m_at.designerInteractPrompt,
+         "AuDesignerView::m_InteractPrompt", {&m_at.designerInteractPromptLock, &m_at.designerInteractPrompt});
+
+    // API 1.3 world/building/roster offsets.
+    const QByteArray bdRxCode = code("_ZN4DaBd8RxUpdateER11QDataStreamb").left(0x600);
+    const QVector<int> bdAir = find(bdRxCode, "83 e2 01 41 88 95 ?? ?? 00 00 89 c2 66 c1 ea 0c 83 e2 01 41 88 95 ?? ?? 00 00");
+    keep(bdAir.size() == 1 && int32At(bdRxCode, bdAir[0] + 6) == m_at.bdHasAir &&
+             int32At(bdRxCode, bdAir[0] + 22) == m_build->at.bdPowerSupplyShort,
+         "DaBd::m_HasAir", {&m_at.bdHasAir});
+
+    const QByteArray pwrShortCode = code("_ZN4DaBd19SetPowerSupplyShortEb").left(0x20);
+    const QVector<int> pwrShort = find(pwrShortCode, "38 91 ?? ?? 00 00 74 ?? 48 8b 01 88 91 ?? ?? 00 00");
+    keep(pwrShort.size() == 1 && int32At(pwrShortCode, pwrShort[0] + 2) == m_at.bdPowerSupplyShort &&
+             int32At(pwrShortCode, pwrShort[0] + 13) == m_at.bdPowerSupplyShort,
+         "DaBd::m_PowerSupplyShort", {&m_at.bdPowerSupplyShort});
+
+    const QByteArray bdCapCode = code("_ZNK4DaBd9CapitolIdEv").left(0x58);
+    const QVector<int> bdInd = find(bdCapCode, "83 ba ?? ?? 00 00 7b");
+    const QVector<int> bdLck = find(bdCapCode, "4c 8d aa ?? ?? 00 00");
+    const QVector<int> bdCap = find(bdCapCode, "8b 9b ?? ?? 00 00");
+    keep(bdInd.size() == 1 && int32At(bdCapCode, bdInd[0] + 2) == m_at.bdIndustryType,
+         "DaBd::m_IndustryType", {&m_at.bdIndustryType});
+    keep(bdLck.size() == 1 && bdCap.size() == 1 &&
+             int32At(bdCapCode, bdLck[0] + 3) == m_at.bdLock &&
+             int32At(bdCapCode, bdCap[0] + 2) == m_at.bdCapitolId,
+         "DaBd::m_CapitolId", {&m_at.bdLock, &m_at.bdCapitolId});
+
+    const QByteArray bdPlatCode = code("_ZNK9DaWorldLL17FindBdsOnPlatformERK4AuIdR10DaAtomList").left(0x100);
+    const QVector<int> bdPlat = find(bdPlatCode, "4c 8d a0 ?? ?? 00 00 4c 89 e1 ff 15 ?? ?? ?? ?? 8b bb ?? ?? 00 00");
+    keep(bdPlat.size() == 1 && int32At(bdPlatCode, bdPlat[0] + 3) == m_build->at.bdLock &&
+             int32At(bdPlatCode, bdPlat[0] + 18) == m_at.bdPlatformId,
+         "DaBd::m_PlatformId", {&m_at.bdPlatformId});
+
+    const QByteArray bdResCode = code("_ZNK4DaBd22ResidentsReadyToDepartEb").left(0x80);
+    const QVector<int> bdRes = find(bdResCode, "41 0f b7 bd ?? ?? 00 00");
+    keep(bdRes.size() == 1 && int32At(bdResCode, bdRes[0] + 4) == m_at.bdResidents,
+         "DaBd::m_Residents", {&m_at.bdResidents});
+
+    const QByteArray bdWrkCode = code("_ZN4DaBd15UnemployWorkersEv").left(0x60);
+    const QVector<int> bdWrk = find(bdWrkCode, "0f b7 b3 ?? ?? 00 00");
+    keep(bdWrk.size() == 1 && int32At(bdWrkCode, bdWrk[0] + 3) == m_at.bdWorkers,
+         "DaBd::m_Workers", {&m_at.bdWorkers});
+
+    const QByteArray bdAirCode = code("_ZNK4DaBd11AirPressureERK7QString").left(0x40);
+    const QVector<int> bdAirLck = find(bdAirCode, "4c 8d b1 ?? ?? 00 00");
+    const QVector<int> bdAirHash = find(bdAirCode, "48 8b 9e ?? ?? 00 00");
+    keep(bdAirLck.size() == 1 && bdAirHash.size() == 1 &&
+             int32At(bdAirCode, bdAirLck[0] + 3) == m_at.bdAirLock &&
+             int32At(bdAirCode, bdAirHash[0] + 3) == m_at.bdAirPressures,
+         "DaBd::m_AirPressures", {&m_at.bdAirLock, &m_at.bdAirPressures});
+
+    const QByteArray vRosterCode = code("_ZN8DaVessel15ReconcileRosterEv").left(0x48);
+    const QVector<int> vRoster = find(vRosterCode, "4c 8d b1 ?? ?? 00 00 4d 8d a5 ?? ?? 00 00");
+    keep(vRoster.size() == 1 && int32At(vRosterCode, vRoster[0] + 3) == m_at.vesselRosterLock &&
+             int32At(vRosterCode, vRoster[0] + 10) == m_at.vesselRoster,
+         "DaVessel::m_Roster", {&m_at.vesselRosterLock, &m_at.vesselRoster});
+
+    const QByteArray wGeoCode = code("_ZN9DaWorldLL23DeleteGeologicalFeatureERK10AuGlobeLLF").left(0x60);
+    const QVector<int> wGeoLck = find(wGeoCode, "4c 8d b1 ?? ?? 00 00");
+    const QVector<int> wGeoObj = find(wGeoCode, "4c 8d be ?? ?? 00 00");
+    keep(wGeoLck.size() == 1 && wGeoObj.size() == 1 &&
+             int32At(wGeoCode, wGeoLck[0] + 3) == m_at.worldGeologyLock &&
+             int32At(wGeoCode, wGeoObj[0] + 3) == m_at.worldGeologicalFeatures,
+         "DaWorldLL::m_GeologicalFeatures", {&m_at.worldGeologyLock, &m_at.worldGeologicalFeatures});
+
+    const QByteArray wEncCode = code("_ZNK9DaWorldLL12HasEnclosureEv").left(0x50);
+    const QVector<int> wEncLck = find(wEncCode, "4c 8d a1 ?? ?? 00 00");
+    const QVector<int> wEncPtr = find(wEncCode, "48 83 bb ?? ?? 00 00 00");
+    const QVector<int> wEncVal = find(wEncCode, "80 bb ?? ?? 00 00 00");
+    keep(wEncLck.size() == 1 && wEncPtr.size() == 1 && wEncVal.size() == 1 &&
+             int32At(wEncCode, wEncLck[0] + 3) == m_at.worldEnclosureLock &&
+             int32At(wEncCode, wEncPtr[0] + 3) == m_at.worldEnclosures &&
+             int32At(wEncCode, wEncVal[0] + 2) == m_at.worldEnclosuresValid,
+         "DaWorldLL::m_Enclosures", {&m_at.worldEnclosureLock, &m_at.worldEnclosures, &m_at.worldEnclosuresValid});
 #elif defined(__linux__)
     if (!m_build)
         return;
@@ -575,5 +713,45 @@ void Binding::checkRest()
          {&m_at.vesselDamageLock, &m_at.vesselDamage});
     keep(isSaneOffset(m_at.scAirLock) && isSaneOffset(m_at.scAirPressures), "DaSc::m_AirPressures",
          {&m_at.scAirLock, &m_at.scAirPressures});
+    keep(isSaneOffset(m_at.atomParentId), "DaAtom::m_ParentId", {&m_at.atomParentId});
+    keep(isSaneOffset(m_at.creatureStationLock) && isSaneOffset(m_at.creatureStationId), "DaCreature::m_StationId",
+         {&m_at.creatureStationLock, &m_at.creatureStationId});
+    keep(isSaneOffset(m_at.sentientOrderLock) && isSaneOffset(m_at.sentientOrders), "DaSentient::m_AIOrders",
+         {&m_at.sentientOrderLock, &m_at.sentientOrders});
+    keep(isSaneOffset(m_at.citizenAssignedShip), "DaCitizen::m_AssignedShip", {&m_at.citizenAssignedShip});
+    keep(isSaneOffset(m_at.citizenGearLock) && isSaneOffset(m_at.citizenGear), "DaCitizen::m_Gear",
+         {&m_at.citizenGearLock, &m_at.citizenGear});
+    keep(isSaneOffset(m_at.npcIndestructible), "DaNpc::m_Indestructible", {&m_at.npcIndestructible});
+    keep(isSaneOffset(m_at.npcRole), "DaNpc::m_Role", {&m_at.npcRole});
+    keep(isSaneOffset(m_at.npcLock) && isSaneOffset(m_at.npcCompanion), "DaNpc::m_Companion",
+         {&m_at.npcLock, &m_at.npcCompanion});
+    keep(isSaneOffset(m_at.designerRenderInfo) && isSaneOffset(m_at.ariShowHud), "AuDesignerView::m_RenderInfo",
+         {&m_at.designerRenderInfo, &m_at.ariShowHud});
+    keep(isSaneOffset(m_at.designerInteractPromptLock) && isSaneOffset(m_at.designerInteractPrompt),
+         "AuDesignerView::m_InteractPrompt", {&m_at.designerInteractPromptLock, &m_at.designerInteractPrompt});
+    keep(isSaneOffset(m_at.bdHasAir), "DaBd::m_HasAir", {&m_at.bdHasAir});
+    keep(isSaneOffset(m_at.bdPowerSupplyShort), "DaBd::m_PowerSupplyShort", {&m_at.bdPowerSupplyShort});
+    keep(isSaneOffset(m_at.bdIndustryType), "DaBd::m_IndustryType", {&m_at.bdIndustryType});
+    keep(isSaneOffset(m_at.bdLock) && isSaneOffset(m_at.bdCapitolId), "DaBd::m_CapitolId", {&m_at.bdLock, &m_at.bdCapitolId});
+    keep(isSaneOffset(m_build->at.bdLock) && isSaneOffset(m_at.bdPlatformId), "DaBd::m_PlatformId", {&m_at.bdPlatformId});
+    keep(isSaneOffset(m_at.bdResidents), "DaBd::m_Residents", {&m_at.bdResidents});
+    keep(isSaneOffset(m_at.bdWorkers), "DaBd::m_Workers", {&m_at.bdWorkers});
+    keep(isSaneOffset(m_at.bdAirLock) && isSaneOffset(m_at.bdAirPressures), "DaBd::m_AirPressures", {&m_at.bdAirLock, &m_at.bdAirPressures});
+    keep(isSaneOffset(m_at.vesselRosterLock) && isSaneOffset(m_at.vesselRoster), "DaVessel::m_Roster", {&m_at.vesselRosterLock, &m_at.vesselRoster});
+    keep(isSaneOffset(m_at.worldGeologyLock) && isSaneOffset(m_at.worldGeologicalFeatures), "DaWorldLL::m_GeologicalFeatures",
+         {&m_at.worldGeologyLock, &m_at.worldGeologicalFeatures});
+    keep(isSaneOffset(m_at.worldEnclosureLock) && isSaneOffset(m_at.worldEnclosures) && isSaneOffset(m_at.worldEnclosuresValid),
+         "DaWorldLL::m_Enclosures", {&m_at.worldEnclosureLock, &m_at.worldEnclosures, &m_at.worldEnclosuresValid});
+    keep(isSaneOffset(m_at.bdConstructionLock) && isSaneOffset(m_at.bdConstructPtr), "DaBd::m_pConstruct",
+         {&m_at.bdConstructionLock, &m_at.bdConstructPtr});
+    keep(isSaneOffset(m_at.bdDesignLock) && isSaneOffset(m_at.bdDesignReport) && isSaneOffset(m_at.bdDoorStates) && isSaneOffset(m_at.bdLifts),
+         "DaBd::m_DesignReport", {&m_at.bdDesignLock, &m_at.bdDesignReport, &m_at.bdDoorStates, &m_at.bdLifts});
+    keep(isSaneOffset(m_at.worldCachedRoadNetLock) && isSaneOffset(m_at.worldCachedRoadNet), "DaWorldLL::m_CachedRoadNet",
+         {&m_at.worldCachedRoadNetLock, &m_at.worldCachedRoadNet});
+    keep(isSaneOffset(m_at.sentientAlertLock) && isSaneOffset(m_at.sentientAlert), "DaSentient::m_Alert",
+         {&m_at.sentientAlertLock, &m_at.sentientAlert});
+    keep(isSaneOffset(m_at.sentientSpokeLock) && isSaneOffset(m_at.sentientLastSpoke), "DaSentient::m_LastSpoke",
+         {&m_at.sentientSpokeLock, &m_at.sentientLastSpoke});
+    keep(isSaneOffset(m_at.creatureBody), "DaCreature::m_pBody", {&m_at.creatureBody});
 #endif
 }

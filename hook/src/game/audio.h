@@ -21,10 +21,11 @@ class Audio
 {
 public:
     static constexpr uint32_t kMaxSfxVoicesPerMod = 8;
+    static constexpr uint32_t kMaxSpatialAmbientChatterVoices = 16;
     static constexpr uint32_t kMaxVoiceChannelsPerMod = 1;
     static constexpr uint32_t kMaxKlaxonChannelsPerMod = 1;
-    static constexpr uint32_t kMaxClipBytes = 2u * 1024u * 1024u;
-    static constexpr uint64_t kMaxPackBytes = 16ull * 1024ull * 1024ull;
+    static constexpr uint32_t kMaxClipBytes = 4u * 1024u * 1024u;
+    static constexpr uint64_t kMaxPackBytes = 32ull * 1024ull * 1024ull;
     static constexpr double kMuteTimeoutSec = 1.0;
 
     explicit Audio(const mods::Packs* packs = nullptr);
@@ -32,9 +33,15 @@ public:
 
     void setPacks(const mods::Packs* packs);
 
+    // Thread-safe cache of active column-major 4x4 modelview matrix for (frameKind, frameHandle).
+    // Distinguishes e.g. OSM_FRAME_SHIP handle 1 from OSM_FRAME_BUILDING handle 1.
+    void setFrameMatrix(uint32_t frameKind, uint32_t frameHandle, const double model[16]);
+    static void transformToListenerSpace(const double model[16], const float local[3], float out[3]);
+
     OsmSound load(const QString& modId, const QString& packId, const QString& file, uint32_t channel);
     OsmSound loadBytes(const QString& modId, const QString& packId, const QString& file, const QByteArray& bytes, uint32_t channel);
     uint32_t play(const QString& modId, OsmSound sound, OsmShip ship, const float at[3], float gain, float pitch, uint32_t loop);
+    uint32_t playIn(const QString& modId, OsmSound sound, uint32_t frameKind, uint32_t frameHandle, const float at[3], float gain, float pitch, uint32_t flags);
     void stop(const QString& modId, uint32_t voice);
     void set(const QString& modId, uint32_t voice, float gain, float pitch);
     void freeSound(const QString& modId, OsmSound sound);
@@ -48,6 +55,8 @@ public:
     uint32_t activeVoiceCount(const QString& modId, uint32_t channel) const;
     bool isPlaying(uint32_t voice) const;
     bool isVoiceActive() const;
+    bool lastVoicePosition(uint32_t voice, float out[3]) const;
+    bool voiceFrame(uint32_t voice, uint32_t* frameKind, uint32_t* frameHandle) const;
 
 private:
     struct SoundRecord
@@ -64,6 +73,9 @@ private:
         QString modId;
         OsmSound sound = 0;
         OsmShip ship = 0;
+        uint32_t frameKind = 0;
+        uint32_t frameHandle = 0;
+        float listenerPos[3] = {};
         uint32_t channel = OSM_AUDIO_SFX;
         uint32_t alSource = 0;
         float gain = 1.f;
@@ -71,6 +83,10 @@ private:
         bool loop = false;
         double startedAt = 0.0;
         double durationSec = 0.0;
+    };
+    struct FrameMatrix
+    {
+        double m[16] = {};
     };
     struct MuteEntry
     {
@@ -83,6 +99,9 @@ private:
     void deleteAlBufferLocked(uint32_t buf);
     uint32_t channelCap(uint32_t channel) const;
     uint32_t countVoicesLocked(const QString& modId, uint32_t channel) const;
+    uint32_t countSpatialAmbientChatterLocked() const;
+    uint32_t playInternal(const QString& modId, OsmSound sound, OsmShip ship, uint32_t frameKind, uint32_t frameHandle,
+                          const float at[3], bool transformFrame, float gain, float pitch, uint32_t loop);
     bool isVoicePlayingLocked(const VoiceRecord& v, bool hasOpenAl) const;
 
     const mods::Packs* m_packs = nullptr;
@@ -109,6 +128,7 @@ private:
     QHash<uint32_t, VoiceRecord> m_voices;
     QHash<QString, uint64_t> m_packBytes; // key: modId + '\0' + packId
     QHash<QString, QHash<OsmShip, MuteEntry>> m_mutes; // modId -> ship -> MuteEntry
+    QHash<uint64_t, FrameMatrix> m_frameMatrices; // (uint64_t(frameKind) << 32) | frameHandle
 };
 
 } // namespace game

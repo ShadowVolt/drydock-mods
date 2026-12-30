@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Clean-room procedural mono 16-bit PCM WAV generator for default alerts and bridge SFX.
-// Zero third-party audio or downloads. All clips stay well under the 2 MB per-clip budget.
+// Zero third-party audio or downloads. All clips stay well under the 4 MB per-clip budget.
 //
 // Usage: node tools/synth-audio.mjs [outDir]
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const SAMPLE_RATE = 22050;
-export const MAX_CLIP_BYTES = 2 * 1024 * 1024;
+export const MAX_CLIP_BYTES = 4 * 1024 * 1024;
 const TWO_PI = Math.PI * 2;
 
 // Deterministic PRNG so synthesized WAV output is byte-reproducible.

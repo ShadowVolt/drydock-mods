@@ -52,7 +52,7 @@ static bool testPngDecoder(const uint8_t* data,
     }
     const uint32_t w = (uint32_t(data[16]) << 24) | (uint32_t(data[17]) << 16) | (uint32_t(data[18]) << 8) | uint32_t(data[19]);
     const uint32_t h = (uint32_t(data[20]) << 24) | (uint32_t(data[21]) << 16) | (uint32_t(data[22]) << 8) | uint32_t(data[23]);
-    if (w == 0 || h == 0 || w > 1024 || h > 1024) {
+    if (w == 0 || h == 0 || w > 2048 || h > 2048) {
         err = "bad dimensions";
         return false;
     }
@@ -254,8 +254,8 @@ int main()
     writeFile(tmp / "displays.json", missingImgJson);
     EXPECT(!mods::loadDisplayPack(tmp.string(), "mypack1", dummy, err));
 
-    // 5. Reject oversized PNG (2048x2048 > 1024x1024 cap).
-    writeBytes(tmp / "huge.png", makeMinimalPngHeader(2048, 2048));
+    // 5. Reject oversized PNG (4096x4096 > 2048x2048 cap).
+    writeBytes(tmp / "huge.png", makeMinimalPngHeader(4096, 4096));
     const std::string hugeImgJson = R"({
       "displays": [
         {

@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "npc-pack.json",
+  "description": "Metadata and optional flat-folder asset mappings for a community NPC expansion pack (pack_type: \"npc\", API 1.3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "version"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{1,39}$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+    "version": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$" },
+    "priority": { "type": "integer", "minimum": -1000, "maximum": 1000 },
+    "merge_mode": { "enum": ["append", "override"] },
+    "species": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+    },
+    "cultures": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+    },
+    "dialogue_files": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/file" }
+    },
+    "name_pools": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/file" }
+    },
+    "outfits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "civilian": { "$ref": "#/$defs/file" },
+        "uniform": { "$ref": "#/$defs/file" },
+        "vacsuit": { "$ref": "#/$defs/file" },
+        "armor": { "$ref": "#/$defs/file" },
+        "workwear": { "$ref": "#/$defs/file" }
+      }
+    },
+    "clips": {
+      "type": "object",
+      "maxProperties": 64,
+      "propertyNames": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
+      "additionalProperties": { "$ref": "#/$defs/file" }
+    },
+    "rigs": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/file" }
+    },
+    "props": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/file" }
+    },
+    "audio": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/file" }
+    }
+  },
+  "$defs": {
+    "file": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$" }
+  }
+}
