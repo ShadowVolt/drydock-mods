@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Host C++17 unit test runner for kit/immersive-npcs.
-# Usage: bash kit/immersive-npcs/tests/run.sh [identity|nav|dialogue|all]
+# Usage: bash kit/immersive-npcs/tests/run.sh [identity|nav|dialogue|routine|all]
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -11,9 +11,9 @@ root="$(dirname "$kit_dir")"
 
 target="${1:-all}"
 case "$target" in
-  identity|nav|dialogue|all) ;;
+  identity|nav|dialogue|routine|all) ;;
   *)
-    echo "Usage: $0 [identity|nav|dialogue|all]" >&2
+    echo "Usage: $0 [identity|nav|dialogue|routine|all]" >&2
     exit 2
     ;;
 esac
@@ -102,7 +102,7 @@ for (const u of expectedUses) {
 }
 assert.equal(manifest.uses.length, expectedUses.length, `unexpected extra uses: ${manifest.uses.join(', ')}`);
 
-// All 8 mod options.
+// All 9 mod options.
 const expectedOptions = {
   'density': { default: 'medium', values: ['low', 'medium', 'high', 'crowded'] },
   'ship-npcs': { default: 'on', values: ['on', 'off'] },
@@ -112,8 +112,9 @@ const expectedOptions = {
   'shadows': { default: 'near', values: ['near', 'off'] },
   'interact-key': { default: 'auto-e', values: ['auto-e', 'b', 'k', 'l', 'f6'] },
   'server-city-walkers': { default: 'off', values: ['off', 'takeover', 'hide'] },
+  'day-cycle': { default: '36m', values: ['24m', '36m', '60m', 'realtime'] },
 };
-assert.equal(manifest.options.length, 8, 'expected exactly 8 options');
+assert.equal(manifest.options.length, 9, 'expected exactly 9 options');
 for (const [optId, spec] of Object.entries(expectedOptions)) {
   const opt = manifest.options.find((o) => o.id === optId);
   assert.ok(opt, `missing option "${optId}"`);
@@ -197,6 +198,14 @@ for (const suffix of ['seat', 'work', 'wp', 'zone']) {
       assert.fail(`marker ${want} unexpected facing param type ${facing.type}`);
     }
   }
+  if (suffix === 'zone') {
+    const rule = (obj.params ?? []).find((p) => p.id === 'rule');
+    assert.ok(rule && rule.type === 'choice', `marker ${want} must declare choice rule param`);
+    const ruleVals = new Set((rule.choices ?? []).map((c) => c.value));
+    for (const reqRule of ['private', 'crew', 'busy', 'quiet', 'gather', 'meal', 'sleep']) {
+      assert.ok(ruleVals.has(reqRule), `marker ${want} missing rule choice "${reqRule}"`);
+    }
+  }
 }
 
 for (const beh of manifest.behaviors) {
@@ -244,8 +253,13 @@ if [ "$target" = "nav" ] || [ "$target" = "all" ]; then
       "$here/nav_and_sim_test.cpp" \
       "$mod_dir/src/nav_ship.cpp" \
       "$mod_dir/src/nav_city.cpp" \
+      "$mod_dir/src/sim_clock.cpp" \
+      "$mod_dir/src/routine.cpp" \
+      "$mod_dir/src/social.cpp" \
+      "$mod_dir/src/prop_cache.cpp" \
       "$mod_dir/src/sim_crowd.cpp" \
-      "$mod_dir/src/identity.cpp"
+      "$mod_dir/src/identity.cpp" \
+      "$mod_dir/src/pack_loader.cpp"
   elif [ "$target" = "nav" ]; then
     echo "[run.sh] nav_and_sim_test.cpp not found" >&2
     exit 1
@@ -263,11 +277,35 @@ if [ "$target" = "dialogue" ] || [ "$target" = "all" ]; then
       "$mod_dir/src/pack_loader.cpp" \
       "$mod_dir/src/nav_ship.cpp" \
       "$mod_dir/src/nav_city.cpp" \
+      "$mod_dir/src/sim_clock.cpp" \
+      "$mod_dir/src/routine.cpp" \
+      "$mod_dir/src/social.cpp" \
+      "$mod_dir/src/prop_cache.cpp" \
       "$mod_dir/src/sim_crowd.cpp"
   elif [ -f "$here/dialogue_test.cpp" ]; then
     run_cpp_suite dialogue "$here/dialogue_test.cpp" "$mod_dir/src/dialogue.cpp"
   elif [ "$target" = "dialogue" ]; then
     echo "[run.sh] dialogue_and_sound_test.cpp not found" >&2
+    exit 1
+  fi
+fi
+
+if [ "$target" = "routine" ] || [ "$target" = "all" ]; then
+  if [ -f "$here/routine_test.cpp" ]; then
+    run_cpp_suite routine \
+      "$here/routine_test.cpp" \
+      "$mod_dir/src/sim_clock.cpp" \
+      "$mod_dir/src/routine.cpp" \
+      "$mod_dir/src/social.cpp" \
+      "$mod_dir/src/prop_cache.cpp" \
+      "$mod_dir/src/nav_ship.cpp" \
+      "$mod_dir/src/nav_city.cpp" \
+      "$mod_dir/src/sim_crowd.cpp" \
+      "$mod_dir/src/dialogue.cpp" \
+      "$mod_dir/src/identity.cpp" \
+      "$mod_dir/src/pack_loader.cpp"
+  elif [ "$target" = "routine" ]; then
+    echo "[run.sh] routine_test.cpp not found" >&2
     exit 1
   fi
 fi

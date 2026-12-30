@@ -190,6 +190,9 @@ bool parseMarkerGroup(const char* group, ParsedMarker& out) {
                     else if (val == "crew") out.zone_rule = ZoneRule::CrewOnly;
                     else if (val == "busy") out.zone_rule = ZoneRule::Busy;
                     else if (val == "quiet") out.zone_rule = ZoneRule::Quiet;
+                    else if (val == "gather") out.zone_rule = ZoneRule::Gather;
+                    else if (val == "meal") out.zone_rule = ZoneRule::Meal;
+                    else if (val == "sleep") out.zone_rule = ZoneRule::Sleep;
                 } else if (key == 'r' && parseUintPrefix(val.c_str(), num)) {
                     out.radius_ft = static_cast<float>(std::max<uint32_t>(2u, std::min<uint32_t>(num, 64u)));
                 }
@@ -757,6 +760,58 @@ const ShipRoomGrid* ShipNav::ensureRoomGrid(const ShipNavData& nav, uint32_t roo
             }
         }
     }
+
+    // Compute transit-only no-dwell mask:
+    // 1 for any walkable cell within 5.0 ft of any edge endpoint touching this room,
+    // or any 1-cell-wide walkable bottleneck whose opposite orthogonal neighbors are both blocked.
+    g.no_dwell.assign(total, 0u);
+    std::vector<float> edge_pts;
+    for (const auto& e : nav.edges) {
+        if (e.from_room == r.room_id) {
+            edge_pts.push_back(e.p0[0]);
+            edge_pts.push_back(e.p0[1]);
+            edge_pts.push_back(e.p0[2]);
+        }
+        if (e.to_room == r.room_id) {
+            edge_pts.push_back(e.p1[0]);
+            edge_pts.push_back(e.p1[1]);
+            edge_pts.push_back(e.p1[2]);
+        }
+    }
+    auto isBlockedCell = [&](int32_t cx, int32_t cy) -> bool {
+        return !gridInBounds(g, cx, cy) || g.walkable[static_cast<size_t>(cy * g.width + cx)] == 0u;
+    };
+    const size_t ep_count = edge_pts.size() / 3u;
+    for (int32_t y = 0; y < g.height; ++y) {
+        for (int32_t x = 0; x < g.width; ++x) {
+            const size_t idx = static_cast<size_t>(y * g.width + x);
+            if (g.walkable[idx] == 0u) continue;
+
+            if ((isBlockedCell(x - 1, y) && isBlockedCell(x + 1, y)) ||
+                (isBlockedCell(x, y - 1) && isBlockedCell(x, y + 1))) {
+                g.no_dwell[idx] = 1u;
+                continue;
+            }
+
+            if (ep_count == 0u) continue;
+            float cu = 0.0f, cv = 0.0f;
+            gridCellCenter(g, x, y, cu, cv);
+            const float ch = g.floor_h[idx];
+            for (size_t k = 0; k < ep_count; ++k) {
+                const float ep[3] = { edge_pts[k * 3u], edge_pts[k * 3u + 1u], edge_pts[k * 3u + 2u] };
+                const float eu = dotVec(ep, g.right);
+                const float ev = dotVec(ep, g.forward);
+                const float eh = dotVec(ep, g.up);
+                const float du = cu - eu;
+                const float dv = cv - ev;
+                if (std::fabs(ch - eh) <= 6.0f && (du * du + dv * dv) <= 25.0f) {
+                    g.no_dwell[idx] = 1u;
+                    break;
+                }
+            }
+        }
+    }
+
     g.has_floor_data = true;
     return &g;
 }
@@ -1111,32 +1166,36 @@ void ShipNav::applyTaggedMarkers(ShipNavData& data, const std::vector<OsmTaggedP
         };
 
         if (pm.kind == ParsedMarker::Zone) {
+            const uint32_t zone_rid = findContainingRoom(data, mid, 0.0f);
             ShipZoneMarker zm;
             zm.part_id = tp.part;
             zm.rule = pm.zone_rule;
             zm.pos[0] = floor_pos[0]; zm.pos[1] = floor_pos[1]; zm.pos[2] = floor_pos[2];
             zm.radius_ft = pm.radius_ft;
-            zm.room_id = rid;
+            zm.room_id = (zone_rid != 0u) ? zone_rid : rid;
             data.zones.push_back(zm);
 
-            // Private and CrewOnly must not bleed across bulkheads into neighboring rooms.
+            // Any zone marker placed inside a room scopes strictly to that room so rules never
+            // bleed across bulkheads into neighboring rooms; only markers outside all rooms fall
+            // back to radius matching.
             const bool strict_room = (pm.zone_rule == ZoneRule::Private || pm.zone_rule == ZoneRule::CrewOnly);
             for (auto& room : data.rooms) {
                 bool applies = false;
-                if (strict_room) {
-                    if (rid != 0u) {
-                        applies = (room.room_id == rid);
-                    } else {
-                        applies = (vecDist(floor_pos, room.center) <= pm.radius_ft);
-                    }
+                if (zone_rid != 0u) {
+                    applies = (room.room_id == zone_rid);
+                } else if (strict_room) {
+                    applies = (vecDist(floor_pos, room.center) <= pm.radius_ft);
                 } else {
-                    applies = (room.room_id == rid || sphereIntersectsBox(floor_pos, pm.radius_ft, room.bbox_min, room.bbox_max));
+                    applies = sphereIntersectsBox(floor_pos, pm.radius_ft, room.bbox_min, room.bbox_max);
                 }
                 if (!applies) continue;
                 if (pm.zone_rule == ZoneRule::Private) room.is_private = true;
                 else if (pm.zone_rule == ZoneRule::CrewOnly) room.is_crew_only = true;
                 else if (pm.zone_rule == ZoneRule::Busy) room.is_busy = true;
                 else if (pm.zone_rule == ZoneRule::Quiet) room.is_quiet = true;
+                else if (pm.zone_rule == ZoneRule::Gather) room.is_gather_zone = true;
+                else if (pm.zone_rule == ZoneRule::Meal) room.is_meal_zone = true;
+                else if (pm.zone_rule == ZoneRule::Sleep) room.is_sleep_zone = true;
             }
             continue;
         }
@@ -1377,6 +1436,7 @@ ShipNavData ShipNav::buildFromRaw(
     }
 
     applyTaggedMarkers(data, raw_tagged);
+    computeRoomSuitability(data, 0u, nullptr, nullptr);
     return data;
 }
 
@@ -1438,6 +1498,50 @@ const ShipNavData* ShipNav::getOrBuild(OsmShip ship, uint64_t design_id,
     ShipNavData built = buildFromRaw(design_id, ship, raw_rooms, raw_edges, raw_spots, raw_tagged);
     if (synthesized) built.is_old_plan = true;
 
+    if (ship != 0u) {
+        uint32_t ship_flags = 0u;
+        std::vector<OsmStation> raw_stations;
+        std::vector<OsmSystem> raw_systems;
+#if !defined(__wasm__)
+        if (osm_host && osm_host->ship_state)
+#endif
+        {
+            OsmShipState st = {};
+            if (osm_ship_state(ship, &st) && (st.has & OSM_HAS_CREW_META) != 0u) {
+                ship_flags = st.ship_flags;
+            }
+        }
+#if !defined(__wasm__)
+        if (osm_host && osm_host->stations)
+#endif
+        {
+            const uint32_t rep = osm_stations(ship, nullptr, sizeof(OsmStation), 0);
+            const uint32_t cnt = std::min<uint32_t>(rep, 256u);
+            if (cnt > 0u) {
+                raw_stations.resize(cnt);
+                const uint32_t got = osm_stations(ship, raw_stations.data(), sizeof(OsmStation), cnt);
+                raw_stations.resize(std::min<uint32_t>(got, cnt));
+            }
+        }
+#if !defined(__wasm__)
+        if (osm_host && osm_host->systems)
+#endif
+        {
+            const uint32_t rep = osm_systems(ship, nullptr, sizeof(OsmSystem), 0);
+            const uint32_t cnt = std::min<uint32_t>(rep, 256u);
+            if (cnt > 0u) {
+                raw_systems.resize(cnt);
+                const uint32_t got = osm_systems(ship, raw_systems.data(), sizeof(OsmSystem), cnt);
+                raw_systems.resize(std::min<uint32_t>(got, cnt));
+            }
+        }
+        if (ship_flags != 0u || !raw_stations.empty() || !raw_systems.empty()) {
+            computeRoomSuitability(built, ship_flags,
+                                   raw_stations.empty() ? nullptr : &raw_stations,
+                                   raw_systems.empty() ? nullptr : &raw_systems);
+        }
+    }
+
     if (design_id == 0) {
         built.revision = m_transient.revision + 1u;
         built.air_revision = m_transient.air_revision + 1u;
@@ -1465,6 +1569,62 @@ bool ShipNav::updateRoomAir(uint64_t design_id, uint32_t room_id, float air) {
     ++it->second.air_revision;
     roomAirRevTable()[design_id][room_id] = nextRoomAirRev();
     return true;
+}
+
+bool ShipNav::refreshLiveRoomConditions(OsmShip ship, uint64_t design_id) {
+    if (!ship) return false;
+    ShipNavData* data = nullptr;
+    if (design_id == 0u) {
+        if (m_transient.rooms.empty()) return false;
+        data = &m_transient;
+    } else {
+        const auto it = m_cache.find(design_id);
+        if (it == m_cache.end()) return false;
+        data = &it->second;
+    }
+#if !defined(__wasm__)
+    if (!osm_host || !osm_host->ship_walk_rooms) return false;
+#endif
+    std::vector<OsmWalkRoom> raw_rooms;
+    boundedWalkRooms(ship, raw_rooms);
+    if (raw_rooms.empty()) return false;
+
+    static constexpr float kDefaultUp[3] = { 0.0f, 0.0f, 1.0f };
+    bool any_changed = false;
+    for (const auto& rr : raw_rooms) {
+        const auto rit = data->room_index_by_id.find(rr.room_id);
+        if (rit == data->room_index_by_id.end() || rit->second >= data->rooms.size()) continue;
+        ShipRoomNode& room = data->rooms[rit->second];
+
+        const float next_air = std::isfinite(rr.air)
+            ? std::max(0.0f, std::min(2.0f, rr.air))
+            : room.air;
+        float next_up[3];
+        normalizeOrFallback(rr.gravity_up, kDefaultUp, next_up);
+
+        const bool air_changed = (std::fabs(room.air - next_air) > 0.01f);
+        const bool grav_type_changed = (room.gravity_type != rr.gravity_type);
+        const bool light_changed = (room.light_state != rr.light_state);
+        const bool grav_up_changed =
+            (std::fabs(room.gravity_up[0] - next_up[0]) > 0.01f) ||
+            (std::fabs(room.gravity_up[1] - next_up[1]) > 0.01f) ||
+            (std::fabs(room.gravity_up[2] - next_up[2]) > 0.01f);
+
+        if (air_changed || grav_type_changed || light_changed || grav_up_changed) {
+            room.air = next_air;
+            room.gravity_type = rr.gravity_type;
+            room.light_state = rr.light_state;
+            std::memcpy(room.gravity_up, next_up, sizeof(room.gravity_up));
+            if (air_changed) {
+                roomAirRevTable()[design_id][rr.room_id] = nextRoomAirRev();
+            }
+            any_changed = true;
+        }
+    }
+    if (any_changed) {
+        ++data->air_revision;
+    }
+    return any_changed;
 }
 
 bool ShipNav::updateEdgeState(uint64_t design_id, uint32_t edge_id, bool open, bool locked) {
@@ -1880,6 +2040,924 @@ bool ShipNav::findPath(const ShipNavData& nav,
     std::memcpy(end_wp.gravity_up, nav.rooms[goal_idx].gravity_up, sizeof(end_wp.gravity_up));
     appendIntraRoomPath(nav, goal_idx, cur_pos, goal_pos, end_wp, true, out_path);
     return true;
+}
+
+namespace {
+
+uint32_t mixSeed32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float minDistToOccupiedList(const float p[3], const std::vector<float>& occupied_xyz) {
+    float best = 1.0e30f;
+    const size_t n = occupied_xyz.size() / 3u;
+    for (size_t i = 0; i < n; ++i) {
+        const float q[3] = {
+            occupied_xyz[i * 3u],
+            occupied_xyz[i * 3u + 1u],
+            occupied_xyz[i * 3u + 2u]
+        };
+        const float d = vecDist(p, q);
+        if (d < best) best = d;
+    }
+    return best;
+}
+
+void computeRoomTangentBounds(const ShipRoomNode& r,
+                              const float right[3],
+                              const float fwd[3],
+                              const float up[3],
+                              float& u_min, float& u_max,
+                              float& v_min, float& v_max,
+                              float& h_min, float& h_max) {
+    u_min = v_min = h_min = 1.0e30f;
+    u_max = v_max = h_max = -1.0e30f;
+    for (int ix = 0; ix < 2; ++ix) {
+        for (int iy = 0; iy < 2; ++iy) {
+            for (int iz = 0; iz < 2; ++iz) {
+                const float c[3] = {
+                    ix ? r.bbox_max[0] : r.bbox_min[0],
+                    iy ? r.bbox_max[1] : r.bbox_min[1],
+                    iz ? r.bbox_max[2] : r.bbox_min[2]
+                };
+                if (!isFiniteVec3(c)) continue;
+                const float u = dotVec(c, right);
+                const float v = dotVec(c, fwd);
+                const float h = dotVec(c, up);
+                u_min = std::min(u_min, u); u_max = std::max(u_max, u);
+                v_min = std::min(v_min, v); v_max = std::max(v_max, v);
+                h_min = std::min(h_min, h); h_max = std::max(h_max, h);
+            }
+        }
+    }
+    if (u_min > u_max) { u_min = u_max = 0.0f; }
+    if (v_min > v_max) { v_min = v_max = 0.0f; }
+    if (h_min > h_max) { h_min = h_max = 0.0f; }
+}
+
+bool isNearRoomEdgeEndpoint(const ShipNavData& nav, uint32_t room_id,
+                            const float right[3], const float fwd[3], const float up[3],
+                            const float pos[3], float radius_ft) {
+    const float r2 = radius_ft * radius_ft;
+    const float pu = dotVec(pos, right);
+    const float pv = dotVec(pos, fwd);
+    const float ph = dotVec(pos, up);
+    for (const auto& e : nav.edges) {
+        if (e.from_room == room_id) {
+            const float du = pu - dotVec(e.p0, right);
+            const float dv = pv - dotVec(e.p0, fwd);
+            const float dh = std::fabs(ph - dotVec(e.p0, up));
+            if (dh <= 6.0f && (du * du + dv * dv) <= r2) return true;
+        }
+        if (e.to_room == room_id) {
+            const float du = pu - dotVec(e.p1, right);
+            const float dv = pv - dotVec(e.p1, fwd);
+            const float dh = std::fabs(ph - dotVec(e.p1, up));
+            if (dh <= 6.0f && (du * du + dv * dv) <= r2) return true;
+        }
+    }
+    return false;
+}
+
+void projectToTangentDir(const float delta[3], const float up[3],
+                         const float fallback[3], float out[3]) {
+    const float d = dotVec(delta, up);
+    const float proj[3] = {
+        delta[0] - up[0] * d,
+        delta[1] - up[1] * d,
+        delta[2] - up[2] * d
+    };
+    normalizeOrFallback(proj, fallback, out);
+}
+
+bool isWorkStationKind(uint32_t kind) {
+    switch (kind) {
+        case OSM_STATION_COMMAND:
+        case OSM_STATION_HELM:
+        case OSM_STATION_NAVIGATION:
+        case OSM_STATION_SENSORS:
+        case OSM_STATION_SHIELDS:
+        case OSM_STATION_FIRE_CONTROL:
+        case OSM_STATION_ENGINEER:
+        case OSM_STATION_POWER_RELAY:
+        case OSM_STATION_SURGERY:
+        case OSM_STATION_TURRET:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isWorkSystemKind(uint32_t kind) {
+    switch (kind) {
+        case OSM_SYSTEM_CONSOLE:
+        case OSM_SYSTEM_DRIVE:
+        case OSM_SYSTEM_VEHICLE_LAUNCH:
+        case OSM_SYSTEM_LIFE_SUPPORT:
+        case OSM_SYSTEM_POWER_PLANT:
+        case OSM_SYSTEM_SENSORS:
+        case OSM_SYSTEM_SHIELDS:
+        case OSM_SYSTEM_SURGERY:
+        case OSM_SYSTEM_TURRET:
+        case OSM_SYSTEM_WEAPON:
+        case OSM_SYSTEM_FTL:
+        case OSM_SYSTEM_CAPACITOR:
+        case OSM_SYSTEM_VEHICLE_LANDING:
+            return true;
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
+void ShipNav::computeRoomSuitability(ShipNavData& nav,
+                                     uint32_t ship_flags,
+                                     const std::vector<OsmStation>* stations,
+                                     const std::vector<OsmSystem>* systems) {
+    const size_t n = nav.rooms.size();
+    nav.room_suitability.assign(n, RoomSuitability{});
+    if (n == 0u) return;
+
+    struct SpotTally {
+        uint32_t marker_seats = 0;
+        uint32_t vanilla_seats = 0;
+        uint32_t marker_works = 0;
+        uint32_t vanilla_works = 0;
+        uint32_t berths = 0;
+        uint32_t game_tables = 0;
+        uint32_t citizen_posts = 0;
+        uint32_t item_spots = 0;
+        uint32_t station_spots = 0;
+        uint32_t vehicle_bays = 0;
+    };
+    std::vector<SpotTally> tallies(n);
+
+    for (const auto& sp : nav.spots) {
+        const auto it = nav.room_index_by_id.find(sp.room_id);
+        if (it == nav.room_index_by_id.end()) continue;
+        SpotTally& t = tallies[it->second];
+        if (sp.spot_kind == kSpotSeat) {
+            if (sp.from_marker) ++t.marker_seats;
+            else ++t.vanilla_seats;
+        } else if (sp.spot_kind == kSpotWork) {
+            if (sp.from_marker) ++t.marker_works;
+            else ++t.vanilla_works;
+        } else if (sp.spot_kind == kSpotBerth) {
+            ++t.berths;
+        } else if (sp.spot_kind == kSpotGameTable || sp.spot_kind == kPartGameTable) {
+            ++t.game_tables;
+        } else if (isCitizenPostKind(sp.spot_kind)) {
+            ++t.citizen_posts;
+        } else if (sp.spot_kind == kSpotItem) {
+            ++t.item_spots;
+        } else if (sp.spot_kind == kSpotStation) {
+            ++t.station_spots;
+        } else if (sp.spot_kind == kSpotVehicleBay || sp.spot_kind == kPartVehicleBay) {
+            ++t.vehicle_bays;
+        }
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        ShipRoomNode& r = nav.rooms[i];
+        RoomSuitability& s = nav.room_suitability[i];
+        const SpotTally& t = tallies[i];
+
+        s.room_id = r.room_id;
+        s.berth_count = t.berths;
+        s.seat_count = t.marker_seats + t.vanilla_seats;
+        s.work_spot_count = t.marker_works + t.vanilla_works;
+
+        // Tier 3 geometry measurements (arbitrary gravity_up tangent plane).
+        float right[3], fwd[3], up[3];
+        buildTangentBasis(r.gravity_up, nullptr, right, fwd, up);
+        float u_min = 0.0f, u_max = 0.0f, v_min = 0.0f, v_max = 0.0f, h_min = 0.0f, h_max = 0.0f;
+        computeRoomTangentBounds(r, right, fwd, up, u_min, u_max, v_min, v_max, h_min, h_max);
+        const float span_u = std::max(0.0f, u_max - u_min);
+        const float span_v = std::max(0.0f, v_max - v_min);
+        const float min_dim = std::min(span_u, span_v);
+        const float max_dim = std::max(span_u, span_v);
+        const float aspect = (min_dim > 0.1f) ? (max_dim / min_dim) : 1.0f;
+
+        bool has_grid = false;
+        uint8_t max_wall_dist = 0u;
+        if (nav.room_grids && i < nav.room_grids->size()) {
+            const ShipRoomGrid& g = (*nav.room_grids)[i];
+            if (g.built && g.has_floor_data && !g.walkable.empty()) {
+                has_grid = true;
+                uint32_t walk_cells = 0u;
+                const bool has_wd = (g.wall_dist.size() == g.walkable.size());
+                for (size_t k = 0; k < g.walkable.size(); ++k) {
+                    if (g.walkable[k] == 0u) continue;
+                    ++walk_cells;
+                    if (has_wd && g.wall_dist[k] > max_wall_dist) {
+                        max_wall_dist = g.wall_dist[k];
+                    }
+                }
+                s.walkable_sqft = static_cast<float>(walk_cells) * g.cell_size * g.cell_size;
+            }
+        }
+        if (!has_grid) {
+            // Tier 3 intentionally uses bbox dimensions lazily before ShipRoomGrid is built
+            // to preserve zero-stall ship load times (room grids populate on demand).
+            s.walkable_sqft = span_u * span_v;
+        }
+        if (!std::isfinite(s.walkable_sqft) || s.walkable_sqft < 0.0f) {
+            s.walkable_sqft = 0.0f;
+        }
+
+        const int32_t area_cap = static_cast<int32_t>(std::lround(s.walkable_sqft / 40.0f));
+        const uint32_t clamped_cap = static_cast<uint32_t>(std::max<int32_t>(2, std::min<int32_t>(16, area_cap)));
+        s.soft_capacity = clamped_cap + s.seat_count;
+
+        const uint32_t degree = (i < nav.adj_edges.size()) ? static_cast<uint32_t>(nav.adj_edges[i].size()) : 0u;
+
+        // Tier 1: Explicit author markers.
+        if (r.is_private) {
+            s.transit_only = true;
+            s.gather_score = -10000.0f;
+            s.meal_score = -10000.0f;
+            s.sleep_score = -10000.0f;
+            s.work_score = -10000.0f;
+            continue;
+        }
+
+        const bool has_t1_override = r.is_gather_zone || r.is_meal_zone || r.is_sleep_zone ||
+                                     r.is_busy || t.marker_seats > 0u || t.marker_works > 0u;
+        if (r.is_gather_zone || r.is_busy) s.gather_score += 100.0f;
+        if (r.is_meal_zone) s.meal_score += 100.0f;
+        if (r.is_sleep_zone) s.sleep_score += 100.0f;
+        if (r.is_quiet) {
+            s.gather_score -= 50.0f;
+            s.sleep_score += 20.0f;
+        }
+        if (t.marker_seats > 0u) {
+            const float boost = 40.0f * static_cast<float>(t.marker_seats);
+            s.meal_score += boost;
+            s.gather_score += boost;
+        }
+        if (t.vanilla_seats > 0u) {
+            const float boost = 20.0f * static_cast<float>(t.vanilla_seats);
+            s.meal_score += boost;
+            s.gather_score += boost;
+        }
+        if (t.marker_works > 0u) {
+            s.work_score += 40.0f * static_cast<float>(t.marker_works);
+        }
+        if (t.vanilla_works > 0u) {
+            s.work_score += 20.0f * static_cast<float>(t.vanilla_works);
+        }
+
+        // Tier 2: Real game furnishings, parts, stations, systems & ship flags.
+        const bool has_t2_override = (t.berths > 0u || t.game_tables > 0u);
+        if (t.game_tables > 0u) {
+            const float boost = 80.0f * static_cast<float>(t.game_tables);
+            s.gather_score += boost;
+            s.meal_score += boost;
+        }
+        if (t.citizen_posts > 0u) {
+            s.gather_score += 50.0f * static_cast<float>(t.citizen_posts);
+        }
+        if (t.berths > 0u) {
+            s.sleep_score += 60.0f * static_cast<float>(t.berths);
+        }
+        if (t.item_spots > 0u) {
+            const float boost = 25.0f * static_cast<float>(t.item_spots);
+            if (s.seat_count > 0u || t.game_tables > 0u) {
+                s.meal_score += boost;
+            } else {
+                s.work_score += boost;
+            }
+        }
+        if ((ship_flags & OSM_SHIP_HAS_BAR) != 0u && r.room_class == RoomClass::Bar) {
+            s.gather_score += 25.0f;
+            s.meal_score += 25.0f;
+        }
+        if ((ship_flags & OSM_SHIP_HAS_PANTRY) != 0u &&
+            (r.room_class == RoomClass::Mess || r.room_class == RoomClass::Bar)) {
+            s.meal_score += 25.0f;
+        }
+
+        bool saw_station_or_sys_work = false;
+        if (stations != nullptr) {
+            for (const auto& st : *stations) {
+                if (!isFiniteVec3(st.at) || !isRoomHit(r, st.at, 1.0f)) continue;
+                if (st.kind == OSM_STATION_TRANSPORTER) {
+                    r.is_transporter_room = true;
+                    s.transit_only = true;
+                } else if (isWorkStationKind(st.kind)) {
+                    s.work_score += 45.0f;
+                    s.gather_score -= 30.0f;
+                    saw_station_or_sys_work = true;
+                }
+            }
+        }
+        if (systems != nullptr) {
+            for (const auto& sys : *systems) {
+                if (sys.placed == 0u || !isFiniteVec3(sys.at) || !isRoomHit(r, sys.at, 1.0f)) continue;
+                if (sys.kind == OSM_SYSTEM_TRANSPORTER) {
+                    r.is_transporter_room = true;
+                    s.transit_only = true;
+                } else if (isWorkSystemKind(sys.kind)) {
+                    s.work_score += 45.0f;
+                    s.gather_score -= 30.0f;
+                    saw_station_or_sys_work = true;
+                }
+            }
+        }
+        if (!saw_station_or_sys_work) {
+            if (t.station_spots > 0u) {
+                s.work_score += 45.0f * static_cast<float>(t.station_spots);
+                s.gather_score -= 30.0f * static_cast<float>(t.station_spots);
+            }
+            if (t.vehicle_bays > 0u) {
+                s.work_score += 45.0f * static_cast<float>(t.vehicle_bays);
+                s.gather_score -= 30.0f * static_cast<float>(t.vehicle_bays);
+            }
+        }
+
+        if (r.is_transporter_room || r.is_lift_room) {
+            s.transit_only = true;
+        }
+
+        // Tier 3: Geometry, corridor/transit detection, openness & centrality.
+        // Intentionally uses bbox dimensions lazily before ShipRoomGrid is built to preserve zero-stall ship load times.
+        const bool is_narrow = has_grid ? (max_wall_dist <= 2u) : (min_dim < 8.0f);
+        const bool is_elongated = (aspect > 3.2f && degree >= 2u);
+        if (!s.transit_only && (is_narrow || is_elongated) && !has_t1_override && !has_t2_override) {
+            s.transit_only = true;
+        }
+
+        if (!s.transit_only && s.walkable_sqft >= 150.0f) {
+            s.gather_score += 40.0f;
+            if (r.light_state != 0u) s.gather_score += 15.0f;
+            if (r.sunlit != 0u) s.gather_score += 15.0f;
+            s.gather_score += static_cast<float>(std::min<uint32_t>(20u, degree * 5u));
+        }
+
+        // Tier 4: RoomClass keyword refiner (+35).
+        switch (r.room_class) {
+            case RoomClass::Mess:
+                s.meal_score += 35.0f;
+                s.gather_score += 35.0f;
+                break;
+            case RoomClass::Bar:
+                s.meal_score += 35.0f;
+                s.gather_score += 35.0f;
+                break;
+            case RoomClass::Lounge:
+                s.gather_score += 35.0f;
+                break;
+            case RoomClass::Quarters:
+                s.sleep_score += 35.0f;
+                break;
+            case RoomClass::Bridge:
+            case RoomClass::Ops:
+            case RoomClass::Engineering:
+            case RoomClass::Cargo:
+            case RoomClass::Hangar:
+            case RoomClass::Medical:
+                s.work_score += 35.0f;
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+uint32_t ShipNav::pickBestRoomForGoal(const ShipNavData& nav,
+                                      SpaceGoal goal,
+                                      uint32_t seed,
+                                      const std::unordered_map<uint32_t, uint32_t>* room_occupancy,
+                                      uint32_t tie_room_id,
+                                      uint32_t avoid_room_id) {
+    const size_t n = nav.rooms.size();
+    if (n == 0u) return 0u;
+
+    const bool has_suit = (nav.room_suitability.size() == n);
+    auto scoreFor = [&](size_t idx, bool allow_transit, bool allow_avoid, float& out_score) -> bool {
+        const ShipRoomNode& r = nav.rooms[idx];
+        if (r.is_private || r.is_transporter_room || r.is_lift_room) return false;
+        if (!allow_avoid && avoid_room_id != 0u && r.room_id == avoid_room_id) return false;
+
+        RoomSuitability fallback_suit;
+        fallback_suit.room_id = r.room_id;
+        fallback_suit.soft_capacity = 4u;
+        const RoomSuitability& s = has_suit ? nav.room_suitability[idx] : fallback_suit;
+        if (!allow_transit && s.transit_only) return false;
+
+        float base = 0.0f;
+        switch (goal) {
+            case SpaceGoal::Gather: base = s.gather_score; break;
+            case SpaceGoal::Meal:   base = s.meal_score;   break;
+            case SpaceGoal::Sleep:  base = s.sleep_score;  break;
+            case SpaceGoal::Work:   base = s.work_score;   break;
+        }
+        if (!std::isfinite(base)) base = 0.0f;
+
+        uint32_t occ = 0u;
+        if (room_occupancy != nullptr) {
+            const auto oit = room_occupancy->find(r.room_id);
+            if (oit != room_occupancy->end()) occ = oit->second;
+        }
+        const uint32_t cap = std::max<uint32_t>(1u, s.soft_capacity);
+
+        float score = base;
+        if (tie_room_id != 0u && tie_room_id == r.room_id) {
+            score += 20.0f;
+        }
+        if (occ >= 1u && occ <= 4u) {
+            score += 8.0f;
+        }
+        if (occ >= cap) {
+            score -= 60.0f * static_cast<float>(occ - cap + 1u);
+        }
+        // Tiny deterministic tie-breaker so identically scored rooms distribute evenly.
+        const float tie_eps = static_cast<float>(mixSeed32(seed ^ (r.room_id * 2654435761u)) % 1000u) * 1.0e-4f;
+        out_score = score + tie_eps;
+        return std::isfinite(out_score);
+    };
+
+    for (int pass = 0; pass < 3; ++pass) {
+        const bool allow_transit = (pass == 2);
+        const bool allow_avoid = (pass >= 1);
+        uint32_t best_rid = 0u;
+        float best_score = -1.0e30f;
+        for (size_t i = 0; i < n; ++i) {
+            float sc = 0.0f;
+            if (!scoreFor(i, allow_transit, allow_avoid, sc)) continue;
+            if (best_rid == 0u || sc > best_score) {
+                best_score = sc;
+                best_rid = nav.rooms[i].room_id;
+            }
+        }
+        if (best_rid != 0u) return best_rid;
+    }
+    return 0u;
+}
+
+bool ShipNav::isCellNoDwell(const ShipNavData& nav, uint32_t room_id, const float pos[3]) {
+    if (!pos || !isFiniteVec3(pos)) return false;
+    const auto it = nav.room_index_by_id.find(room_id);
+    if (it == nav.room_index_by_id.end()) return false;
+    const uint32_t room_idx = it->second;
+    const ShipRoomNode& r = nav.rooms[room_idx];
+
+    const ShipRoomGrid* g = ensureRoomGrid(nav, room_idx);
+    if (g && g->has_floor_data && g->no_dwell.size() == g->walkable.size()) {
+        const int32_t gx = gridWorldToX(*g, pos);
+        const int32_t gy = gridWorldToY(*g, pos);
+        if (gridInBounds(*g, gx, gy)) {
+            const size_t idx = static_cast<size_t>(gy * g->width + gx);
+            if (g->no_dwell[idx] != 0u) return true;
+        }
+        return isNearRoomEdgeEndpoint(nav, room_id, g->right, g->forward, g->up, pos, 5.0f);
+    }
+
+    float right[3], fwd[3], up[3];
+    buildTangentBasis(r.gravity_up, nullptr, right, fwd, up);
+    return isNearRoomEdgeEndpoint(nav, room_id, right, fwd, up, pos, 5.0f);
+}
+
+bool ShipNav::sampleOpenFloorGatherSpot(const ShipNavData& nav,
+                                        uint32_t room_id,
+                                        uint32_t seed,
+                                        const std::vector<float>& occupied_xyz,
+                                        const float* tie_pos,
+                                        OpenFloorSpot& out) {
+    out = OpenFloorSpot{};
+    const auto it = nav.room_index_by_id.find(room_id);
+    if (it == nav.room_index_by_id.end()) return false;
+    const uint32_t room_idx = it->second;
+    const ShipRoomNode& r = nav.rooms[room_idx];
+
+    const ShipRoomGrid* g = ensureRoomGrid(nav, room_idx);
+    const bool has_grid = (g && g->has_floor_data && !g->walkable.empty());
+
+    float right[3], fwd[3], up[3];
+    if (has_grid) {
+        std::memcpy(right, g->right, sizeof(right));
+        std::memcpy(fwd, g->forward, sizeof(fwd));
+        std::memcpy(up, g->up, sizeof(up));
+    } else {
+        buildTangentBasis(r.gravity_up, nullptr, right, fwd, up);
+    }
+
+    float u_min = 0.0f, u_max = 0.0f, v_min = 0.0f, v_max = 0.0f, h_min = 0.0f, h_max = 0.0f;
+    computeRoomTangentBounds(r, right, fwd, up, u_min, u_max, v_min, v_max, h_min, h_max);
+    float floor_anchor[3];
+    roomFloorAnchor(r, floor_anchor);
+    const float default_h = dotVec(floor_anchor, up);
+
+    auto makePosUV = [&](float u, float v, float& out_h, float pos_out[3], bool require_clear_nodwell) -> bool {
+        if (has_grid) {
+            const int32_t gx = static_cast<int32_t>(std::floor((u - g->origin_u) / g->cell_size));
+            const int32_t gy = static_cast<int32_t>(std::floor((v - g->origin_v) / g->cell_size));
+            if (!gridInBounds(*g, gx, gy)) return false;
+            const size_t idx = static_cast<size_t>(gy * g->width + gx);
+            if (g->walkable[idx] == 0u) return false;
+            if (require_clear_nodwell && g->no_dwell.size() == g->walkable.size() && g->no_dwell[idx] != 0u) {
+                return false;
+            }
+            out_h = g->floor_h[idx];
+            gridPosOf(*g, u, v, out_h, pos_out);
+            if (require_clear_nodwell && isNearRoomEdgeEndpoint(nav, room_id, right, fwd, up, pos_out, 5.0f)) {
+                return false;
+            }
+            return true;
+        }
+        const float margin = 1.5f;
+        if (u < u_min + margin || u > u_max - margin || v < v_min + margin || v > v_max - margin) {
+            return false;
+        }
+        out_h = default_h;
+        pos_out[0] = right[0] * u + fwd[0] * v + up[0] * out_h;
+        pos_out[1] = right[1] * u + fwd[1] * v + up[1] * out_h;
+        pos_out[2] = right[2] * u + fwd[2] * v + up[2] * out_h;
+        if (require_clear_nodwell && isNearRoomEdgeEndpoint(nav, room_id, right, fwd, up, pos_out, 5.0f)) {
+            return false;
+        }
+        return true;
+    };
+
+    // Gather walkable floor candidates (both deep ring centers and general solo spots).
+    struct FloorCand {
+        float u = 0.0f;
+        float v = 0.0f;
+        float h = 0.0f;
+        float pos[3] = { 0.0f, 0.0f, 0.0f };
+        uint8_t wd = 2u;
+        bool no_dwell = false;
+    };
+    std::vector<FloorCand> cands;
+    if (has_grid) {
+        const bool has_wd = (g->wall_dist.size() == g->walkable.size());
+        const bool has_nd = (g->no_dwell.size() == g->walkable.size());
+        for (int32_t y = 0; y < g->height; ++y) {
+            for (int32_t x = 0; x < g->width; ++x) {
+                const size_t idx = static_cast<size_t>(y * g->width + x);
+                if (g->walkable[idx] == 0u) continue;
+                FloorCand c;
+                gridCellCenter(*g, x, y, c.u, c.v);
+                c.h = g->floor_h[idx];
+                gridPosOf(*g, c.u, c.v, c.h, c.pos);
+                c.wd = has_wd ? g->wall_dist[idx] : (g->walkable[idx] == 1u ? 3u : 1u);
+                c.no_dwell = (has_nd && g->no_dwell[idx] != 0u) ||
+                             isNearRoomEdgeEndpoint(nav, room_id, right, fwd, up, c.pos, 5.0f);
+                cands.push_back(c);
+            }
+        }
+    } else {
+        const float span_u = std::max(0.0f, u_max - u_min);
+        const float span_v = std::max(0.0f, v_max - v_min);
+        const float step = std::max(2.5f, std::max(span_u, span_v) / 20.0f);
+        const float inset = std::min(2.0f, 0.2f * std::min(span_u, span_v));
+        const int32_t nu = std::max<int32_t>(1, static_cast<int32_t>(std::floor((span_u - 2.0f * inset) / step)) + 1);
+        const int32_t nv = std::max<int32_t>(1, static_cast<int32_t>(std::floor((span_v - 2.0f * inset) / step)) + 1);
+        for (int32_t iy = 0; iy < nv; ++iy) {
+            const float tv = (nv == 1) ? 0.5f : (static_cast<float>(iy) / static_cast<float>(nv - 1));
+            const float v = (v_min + inset) + tv * std::max(0.0f, span_v - 2.0f * inset);
+            for (int32_t ix = 0; ix < nu; ++ix) {
+                const float tu = (nu == 1) ? 0.5f : (static_cast<float>(ix) / static_cast<float>(nu - 1));
+                const float u = (u_min + inset) + tu * std::max(0.0f, span_u - 2.0f * inset);
+                FloorCand c;
+                c.u = u; c.v = v; c.h = default_h;
+                c.pos[0] = right[0] * u + fwd[0] * v + up[0] * c.h;
+                c.pos[1] = right[1] * u + fwd[1] * v + up[1] * c.h;
+                c.pos[2] = right[2] * u + fwd[2] * v + up[2] * c.h;
+                const float wall_clear = std::min(std::min(u - u_min, u_max - u),
+                                                  std::min(v - v_min, v_max - v));
+                c.wd = (wall_clear >= 4.5f) ? 3u : ((wall_clear >= 2.2f) ? 2u : 1u);
+                c.no_dwell = isNearRoomEdgeEndpoint(nav, room_id, right, fwd, up, c.pos, 5.0f);
+                cands.push_back(c);
+            }
+        }
+    }
+
+    if (cands.empty()) return false;
+
+    // Deterministically choose ring centers on deep walkable cells separated by >= 10.0 ft.
+    struct RingCenter {
+        float u = 0.0f;
+        float v = 0.0f;
+        float h = 0.0f;
+        float pos[3] = { 0.0f, 0.0f, 0.0f };
+        float radius = 3.8f;
+        float theta0 = 0.0f;
+        uint32_t ring_id = 0u;
+    };
+    const float center_u = 0.5f * (u_min + u_max);
+    const float center_v = 0.5f * (v_min + v_max);
+    std::vector<size_t> deep_order;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (cands[i].no_dwell || cands[i].wd < 3u) continue;
+        // Keep ring centers at least 8.5 ft from doorways so ring members clear the 5.0 ft mask.
+        if (isNearRoomEdgeEndpoint(nav, room_id, right, fwd, up, cands[i].pos, 8.5f)) continue;
+        deep_order.push_back(i);
+    }
+    std::sort(deep_order.begin(), deep_order.end(), [&](size_t a, size_t b) {
+        const float da = (cands[a].u - center_u) * (cands[a].u - center_u) +
+                         (cands[a].v - center_v) * (cands[a].v - center_v);
+        const float db = (cands[b].u - center_u) * (cands[b].u - center_u) +
+                         (cands[b].v - center_v) * (cands[b].v - center_v);
+        if (std::fabs(da - db) > 0.25f) return da < db;
+        return a < b;
+    });
+
+    std::vector<RingCenter> rings;
+    for (size_t ci : deep_order) {
+        const FloorCand& c = cands[ci];
+        bool far_enough = true;
+        for (const auto& rc : rings) {
+            const float du = c.u - rc.u;
+            const float dv = c.v - rc.v;
+            if (du * du + dv * dv < 100.0f) { // >= 10.0 ft separation
+                far_enough = false;
+                break;
+            }
+        }
+        if (!far_enough) continue;
+        RingCenter rc;
+        rc.u = c.u; rc.v = c.v; rc.h = c.h;
+        std::memcpy(rc.pos, c.pos, sizeof(rc.pos));
+        rc.ring_id = ((room_id & 0xFFFFu) << 8) | static_cast<uint32_t>(rings.size() + 1u);
+        if (rc.ring_id == 0u) rc.ring_id = static_cast<uint32_t>(rings.size() + 1u);
+        rc.radius = 3.2f + static_cast<float>(mixSeed32(rc.ring_id ^ 0x1357u) % 161u) * 0.01f;
+        rc.theta0 = static_cast<float>(mixSeed32(rc.ring_id ^ 0x2468u) % 360u) * (kPi / 180.0f);
+        rings.push_back(rc);
+        if (rings.size() >= 8u) break;
+    }
+
+    auto countRingOccupants = [&](const RingCenter& rc) -> uint32_t {
+        uint32_t cnt = 0u;
+        const size_t nocc = occupied_xyz.size() / 3u;
+        const float max_r = rc.radius + 2.0f;
+        for (size_t k = 0; k < nocc; ++k) {
+            const float q[3] = { occupied_xyz[k * 3u], occupied_xyz[k * 3u + 1u], occupied_xyz[k * 3u + 2u] };
+            if (vecDist(q, rc.pos) <= max_r) ++cnt;
+        }
+        return cnt;
+    };
+
+    int32_t tie_ring_idx = -1;
+    if (tie_pos != nullptr && isFiniteVec3(tie_pos)) {
+        float best_d = 1.0e30f;
+        for (size_t ri = 0; ri < rings.size(); ++ri) {
+            const float d = vecDist(tie_pos, rings[ri].pos);
+            if (d <= rings[ri].radius + 2.5f && d < best_d && countRingOccupants(rings[ri]) < 4u) {
+                best_d = d;
+                tie_ring_idx = static_cast<int32_t>(ri);
+            }
+        }
+    }
+
+    // ~70% conversation rings (or joining a social tie's open ring), ~30% solo idlers/browsers.
+    const bool want_ring = (tie_ring_idx >= 0) || (((seed * 7u + (seed >> 3)) % 10u) < 7u);
+    if (want_ring && !rings.empty()) {
+        std::vector<size_t> ring_order;
+        if (tie_ring_idx >= 0) {
+            ring_order.push_back(static_cast<size_t>(tie_ring_idx));
+        }
+        // Prefer rings that already have 1..3 members so small 2-4 person clusters form naturally.
+        for (size_t ri = 0; ri < rings.size(); ++ri) {
+            if (static_cast<int32_t>(ri) == tie_ring_idx) continue;
+            const uint32_t occ = countRingOccupants(rings[ri]);
+            if (occ >= 1u && occ < 4u) ring_order.push_back(ri);
+        }
+        for (size_t ri = 0; ri < rings.size(); ++ri) {
+            if (static_cast<int32_t>(ri) == tie_ring_idx) continue;
+            if (countRingOccupants(rings[ri]) == 0u) ring_order.push_back(ri);
+        }
+
+        for (size_t ri : ring_order) {
+            const RingCenter& rc = rings[ri];
+            if (countRingOccupants(rc) >= 4u) continue;
+            const uint32_t slot_start = mixSeed32(seed ^ rc.ring_id) % 4u;
+            for (uint32_t s_off = 0; s_off < 4u; ++s_off) {
+                const uint32_t slot = (slot_start + s_off) % 4u;
+                const float ang = rc.theta0 + static_cast<float>(slot) * (0.5f * kPi);
+                const float su = rc.u + rc.radius * std::cos(ang);
+                const float sv = rc.v + rc.radius * std::sin(ang);
+                float sh = rc.h;
+                float spos[3] = { 0.0f, 0.0f, 0.0f };
+                if (!makePosUV(su, sv, sh, spos, true)) continue;
+                if (minDistToOccupiedList(spos, occupied_xyz) < 2.5f) continue;
+
+                const float to_center[3] = {
+                    rc.pos[0] - spos[0],
+                    rc.pos[1] - spos[1],
+                    rc.pos[2] - spos[2]
+                };
+                out.pos[0] = spos[0]; out.pos[1] = spos[1]; out.pos[2] = spos[2];
+                projectToTangentDir(to_center, up, fwd, out.facing);
+                out.is_ring = true;
+                out.ring_id = rc.ring_id;
+                if (nav.ship != 0u) {
+                    snapToShipFloor(nav.ship, out.pos, up, 2.0f, 3.0f);
+                }
+                return true;
+            }
+        }
+    }
+
+    // Solo idler / browser placement: >= 6.0 ft from occupied_xyz, biased to sunlit/perimeter cells.
+    auto pickSoloFrom = [&](float min_sep, bool require_no_dwell, bool prefer_perimeter) -> bool {
+        std::vector<size_t> pool;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            const FloorCand& c = cands[i];
+            if (require_no_dwell && c.no_dwell) continue;
+            if (prefer_perimeter && c.wd != 2u) continue;
+            if (min_sep > 0.0f && minDistToOccupiedList(c.pos, occupied_xyz) < min_sep) continue;
+            pool.push_back(i);
+        }
+        if (pool.empty()) return false;
+        const size_t pick = pool[mixSeed32(seed ^ 0x9E3779B9u) % pool.size()];
+        const FloorCand& c = cands[pick];
+        out.pos[0] = c.pos[0]; out.pos[1] = c.pos[1]; out.pos[2] = c.pos[2];
+        const float to_center[3] = {
+            r.center[0] - c.pos[0],
+            r.center[1] - c.pos[1],
+            r.center[2] - c.pos[2]
+        };
+        projectToTangentDir(to_center, up, fwd, out.facing);
+        out.is_ring = false;
+        out.ring_id = 0u;
+        if (nav.ship != 0u) {
+            snapToShipFloor(nav.ship, out.pos, up, 2.0f, 3.0f);
+        }
+        return true;
+    };
+
+    const bool prefer_perim_first = (r.sunlit != 0u) || ((mixSeed32(seed) % 3u) != 0u);
+    if (prefer_perim_first && pickSoloFrom(6.0f, true, true)) return true;
+    if (pickSoloFrom(6.0f, true, false)) return true;
+    if (pickSoloFrom(3.0f, true, false)) return true;
+    if (pickSoloFrom(0.0f, true, false)) return true;
+    return pickSoloFrom(0.0f, false, false);
+}
+
+bool ShipNav::sampleWorkPerimeterSpot(const ShipNavData& nav,
+                                      uint32_t room_id,
+                                      uint32_t seed,
+                                      const std::vector<float>& occupied_xyz,
+                                      OpenFloorSpot& out) {
+    out = OpenFloorSpot{};
+    const auto it = nav.room_index_by_id.find(room_id);
+    if (it == nav.room_index_by_id.end()) return false;
+    const uint32_t room_idx = it->second;
+    const ShipRoomNode& r = nav.rooms[room_idx];
+
+    const ShipRoomGrid* g = ensureRoomGrid(nav, room_idx);
+    const bool has_grid = (g && g->has_floor_data && !g->walkable.empty());
+
+    float right[3], fwd[3], up[3];
+    if (has_grid) {
+        std::memcpy(right, g->right, sizeof(right));
+        std::memcpy(fwd, g->forward, sizeof(fwd));
+        std::memcpy(up, g->up, sizeof(up));
+    } else {
+        buildTangentBasis(r.gravity_up, nullptr, right, fwd, up);
+    }
+
+    struct WorkCand {
+        float pos[3] = { 0.0f, 0.0f, 0.0f };
+        float facing[3] = { 0.0f, 1.0f, 0.0f };
+        uint8_t tier = 0u; // 0 = wall_dist==2 & !no_dwell, 1 = wall_dist==1 & !no_dwell, 2 = deep & !no_dwell, 3 = any
+    };
+    std::vector<WorkCand> cands;
+
+    if (has_grid) {
+        const bool has_wd = (g->wall_dist.size() == g->walkable.size());
+        const bool has_nd = (g->no_dwell.size() == g->walkable.size());
+        static constexpr int32_t kDx8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+        static constexpr int32_t kDy8[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+
+        for (int32_t y = 0; y < g->height; ++y) {
+            for (int32_t x = 0; x < g->width; ++x) {
+                const size_t idx = static_cast<size_t>(y * g->width + x);
+                if (g->walkable[idx] == 0u) continue;
+                float cu = 0.0f, cv = 0.0f;
+                gridCellCenter(*g, x, y, cu, cv);
+                WorkCand wc;
+                gridPosOf(*g, cu, cv, g->floor_h[idx], wc.pos);
+                const uint8_t wd = has_wd ? g->wall_dist[idx] : (g->walkable[idx] == 1u ? 3u : 1u);
+                const bool nd = (has_nd && g->no_dwell[idx] != 0u) ||
+                                isNearRoomEdgeEndpoint(nav, room_id, right, fwd, up, wc.pos, 5.0f);
+                if (nd) wc.tier = 3u;
+                else if (wd == 2u) wc.tier = 0u;
+                else if (wd == 1u) wc.tier = 1u;
+                else wc.tier = 2u;
+
+                // Outward facing toward nearest wall/bulkhead from local wall_dist gradient.
+                float gu = 0.0f, gv = 0.0f;
+                if (has_wd) {
+                    for (int d = 0; d < 8; ++d) {
+                        const int32_t nx = x + kDx8[d];
+                        const int32_t ny = y + kDy8[d];
+                        const uint8_t nwd = gridInBounds(*g, nx, ny)
+                            ? g->wall_dist[static_cast<size_t>(ny * g->width + nx)]
+                            : 0u;
+                        if (nwd < wd) {
+                            const float w = static_cast<float>(wd - nwd) / ((d >= 4) ? 1.41421356f : 1.0f);
+                            gu += static_cast<float>(kDx8[d]) * w;
+                            gv += static_cast<float>(kDy8[d]) * w;
+                        }
+                    }
+                }
+                const float glen = std::sqrt(gu * gu + gv * gv);
+                if (glen > 1.0e-4f) {
+                    const float dir[3] = {
+                        right[0] * (gu / glen) + fwd[0] * (gv / glen),
+                        right[1] * (gu / glen) + fwd[1] * (gv / glen),
+                        right[2] * (gu / glen) + fwd[2] * (gv / glen)
+                    };
+                    projectToTangentDir(dir, up, fwd, wc.facing);
+                } else {
+                    const float out_vec[3] = {
+                        wc.pos[0] - r.center[0],
+                        wc.pos[1] - r.center[1],
+                        wc.pos[2] - r.center[2]
+                    };
+                    projectToTangentDir(out_vec, up, fwd, wc.facing);
+                }
+                cands.push_back(wc);
+            }
+        }
+    } else {
+        float u_min = 0.0f, u_max = 0.0f, v_min = 0.0f, v_max = 0.0f, h_min = 0.0f, h_max = 0.0f;
+        computeRoomTangentBounds(r, right, fwd, up, u_min, u_max, v_min, v_max, h_min, h_max);
+        float floor_anchor[3];
+        roomFloorAnchor(r, floor_anchor);
+        const float fh = dotVec(floor_anchor, up);
+
+        const float span_u = std::max(0.0f, u_max - u_min);
+        const float span_v = std::max(0.0f, v_max - v_min);
+        const float inset = std::min(3.5f, 0.25f * std::min(span_u, span_v));
+        const float pu0 = u_min + inset;
+        const float pu1 = u_max - inset;
+        const float pv0 = v_min + inset;
+        const float pv1 = v_max - inset;
+
+        auto addEdge = [&](float ua, float va, float ub, float vb, const float wall_dir[3]) {
+            const float len = std::hypot(ub - ua, vb - va);
+            const int32_t steps = std::max<int32_t>(1, static_cast<int32_t>(std::floor(len / 2.5f)));
+            for (int32_t s = 0; s <= steps; ++s) {
+                const float t = (steps == 0) ? 0.5f : (static_cast<float>(s) / static_cast<float>(steps));
+                const float u = ua + (ub - ua) * t;
+                const float v = va + (vb - va) * t;
+                WorkCand wc;
+                wc.pos[0] = right[0] * u + fwd[0] * v + up[0] * fh;
+                wc.pos[1] = right[1] * u + fwd[1] * v + up[1] * fh;
+                wc.pos[2] = right[2] * u + fwd[2] * v + up[2] * fh;
+                projectToTangentDir(wall_dir, up, fwd, wc.facing);
+                const bool nd = isNearRoomEdgeEndpoint(nav, room_id, right, fwd, up, wc.pos, 5.0f);
+                wc.tier = nd ? 3u : 0u;
+                cands.push_back(wc);
+            }
+        };
+
+        const float neg_r[3] = { -right[0], -right[1], -right[2] };
+        const float neg_f[3] = { -fwd[0], -fwd[1], -fwd[2] };
+        addEdge(pu0, pv0, pu0, pv1, neg_r);
+        addEdge(pu1, pv0, pu1, pv1, right);
+        addEdge(pu0, pv0, pu1, pv0, neg_f);
+        addEdge(pu0, pv1, pu1, pv1, fwd);
+    }
+
+    if (cands.empty()) return false;
+
+    auto trySelect = [&](uint8_t max_tier, float min_sep) -> bool {
+        std::vector<size_t> pool;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].tier > max_tier) continue;
+            if (min_sep > 0.0f && minDistToOccupiedList(cands[i].pos, occupied_xyz) < min_sep) continue;
+            pool.push_back(i);
+        }
+        if (pool.empty()) return false;
+        const size_t pick = pool[mixSeed32(seed ^ 0xA5A55A5Au) % pool.size()];
+        std::memcpy(out.pos, cands[pick].pos, sizeof(out.pos));
+        std::memcpy(out.facing, cands[pick].facing, sizeof(out.facing));
+        out.is_ring = false;
+        out.ring_id = 0u;
+        if (nav.ship != 0u) {
+            snapToShipFloor(nav.ship, out.pos, up, 2.0f, 3.0f);
+        }
+        return true;
+    };
+
+    // Prefer wall_dist == 2 (tier 0) with >= 6 ft separation before relaxing tier or spacing.
+    if (trySelect(0u, 6.0f)) return true;
+    if (trySelect(1u, 6.0f)) return true;
+    if (trySelect(2u, 6.0f)) return true;
+    if (trySelect(0u, 3.0f)) return true;
+    if (trySelect(2u, 3.0f)) return true;
+    if (trySelect(2u, 0.0f)) return true;
+    return trySelect(3u, 0.0f);
 }
 
 } // namespace npc

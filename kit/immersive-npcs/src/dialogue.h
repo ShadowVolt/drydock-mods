@@ -6,6 +6,7 @@
 #include "identity.h"
 #include "osm.h"
 #include "pack_loader.h"
+#include "routine.h"
 #include "sim_crowd.h"
 
 #include <cstdint>
@@ -49,6 +50,18 @@ struct WorldSnapshot {
     uint32_t actor_count = 0;
 };
 
+struct RoutineContext {
+    bool valid = false;
+    PackageKind active_package = PackageKind::FallbackIdle;
+    uint8_t watch_idx = 0;
+    float local_hour_24 = 12.0f;
+    std::string activity_label;
+    std::string home_label;
+    std::string work_label;
+    std::string companion_name;
+    std::string recent_event_note;
+};
+
 struct DialogueRequest {
     uint32_t actor_id = 0;
     uint32_t npc_id = 0;
@@ -63,6 +76,7 @@ struct DialogueRequest {
     ShipOrder current_order = ShipOrder::CarryOn;
     std::vector<std::string> recent_memory;
     WorldSnapshot live_world_snapshot;
+    RoutineContext routine;
     std::string player_input;
 };
 
@@ -158,6 +172,16 @@ public:
                              const OsmEvent& ev,
                              bool is_cloaked,
                              double now_s);
+
+    // Named social-tie banter routed strictly through bubble-only channel & dedup ring.
+    bool tryEmitNamedBanter(uint32_t speaker_actor_id,
+                            uint32_t room_id,
+                            const char* room_name,
+                            const std::string& line,
+                            bool is_cloaked,
+                            bool is_night,
+                            bool is_quiet_room,
+                            double now_s);
 
     void clearBubbles();
     void reset();

@@ -21,6 +21,15 @@ enum class DomainKind : uint8_t {
     Undersea = 3
 };
 
+enum class CityBuildingCategory : uint8_t {
+    Home = 0,
+    TavernLeisure = 1,
+    CivicCommercial = 2,
+    Industrial = 3,
+    Military = 4,
+    Infrastructure = 5
+};
+
 constexpr uint8_t kCellOpen = 0u;
 constexpr uint8_t kCellRoadShoulder = 1u;
 constexpr uint8_t kCellYard = 2u;
@@ -83,6 +92,14 @@ struct DomainLink {
     float from_pos[3] = { 0.0f, 0.0f, 0.0f };
     NavDomainKey to;
     float to_pos[3] = { 0.0f, 0.0f, 0.0f };
+};
+
+struct CityPlazaCandidate {
+    NavDomainKey domain;
+    float pos[3] = { 0.0f, 0.0f, 0.0f };
+    OsmBuilding building = 0;
+    float base_score = 0.0f;
+    uint32_t soft_capacity = 8;
 };
 
 struct DomainGrid {
@@ -159,6 +176,15 @@ public:
     static bool isWeatherHazard(const OsmCityInfo& info);
     static bool isNight(const OsmCityInfo& info);
 
+    // Building industry classifier, Tier-5 plaza scorer, DomainGrid perimeter handoff, and interior nav cache.
+    static CityBuildingCategory classifyBuildingIndustry(const OsmBuildingInfo& b);
+    std::vector<CityPlazaCandidate> rankCityPlazas(const NavDomainKey& domain) const;
+    static bool nearestBoundaryCell(const DomainGrid& grid,
+                                    const float from_pos[3],
+                                    const float toward_xyz[3],
+                                    float out_pos[3]);
+    const ShipNavData* getOrBuildInteriorNav(OsmBuilding building);
+
 private:
     const DomainGrid* findDomainLocked(const NavDomainKey& key) const;
     int32_t ensureDomain(const NavDomainKey& key, float ref_alt_msl);
@@ -181,6 +207,7 @@ private:
     std::vector<DomainGrid> m_domains;
     std::unordered_map<NavDomainKey, uint32_t, NavDomainKeyHash> m_domainIndex;
     std::vector<DomainLink> m_links;
+    std::unordered_map<OsmBuilding, ShipNavData> m_interiorCache;
 };
 
 } // namespace npc

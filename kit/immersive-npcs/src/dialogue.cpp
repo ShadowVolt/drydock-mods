@@ -47,6 +47,21 @@ std::string fixedCStr(const char* s, size_t max_len) {
     return std::string(s, len);
 }
 
+std::string clampUtf8(const std::string& src, size_t max_bytes) {
+    if (src.size() <= max_bytes) return src;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(src[n]) & 0xC0u) == 0x80u) {
+        --n;
+    }
+    return src.substr(0, n);
+}
+
+void ensureTerminalPunct(std::string& s) {
+    if (s.empty()) return;
+    const char c = s.back();
+    if (c != '.' && c != '!' && c != '?') s.push_back('.');
+}
+
 uint32_t hostOpenCard(const OsmDialogueCard* card) {
 #if defined(__wasm__)
     return osm_ui_card_open(card);
@@ -182,20 +197,31 @@ DialogueReply StructuredDialogueProvider::buildReply(const DialogueRequest& req)
             reply.mood = DialogueMood::Urgent;
             reply.gesture = OSM_CLIP_BRACE;
             reply.duration_s = 3.5f;
-            reply.lines.push_back(prefix + pickPackLine("status_alert", seed,
-                "Brace! We have active emergency conditions!"));
+            reply.lines.push_back(clampUtf8(prefix + pickPackLine("status_alert", seed,
+                "Brace! We have active emergency conditions!"), 255u));
         } else if (cloaked) {
             reply.mood = DialogueMood::Hushed;
             reply.gesture = OSM_CLIP_TALK_NOD;
             reply.duration_s = 3.0f;
-            reply.lines.push_back(prefix + "Cloak is up — running silent in " + room + ".");
+            reply.lines.push_back(clampUtf8(prefix + "Cloak is up — running silent in " + room + ".", 255u));
         } else {
             reply.mood = (req.trait == Trait::Cheerful) ? DialogueMood::Cheerful : DialogueMood::Warm;
             reply.gesture = OSM_CLIP_TALK_GESTURE;
             reply.duration_s = 4.0f;
-            std::string line = prefix + pickPackLine("greeting", seed, "All stations holding steady.");
-            if (!place.empty()) line += " Current sector: " + place + ".";
-            reply.lines.push_back(std::move(line));
+            std::string line = prefix;
+            if (req.routine.valid && !req.routine.activity_label.empty()) {
+                line += "Currently " + req.routine.activity_label + " in " + room + ".";
+                if (!req.routine.recent_event_note.empty()) {
+                    line += " " + req.routine.recent_event_note;
+                    ensureTerminalPunct(line);
+                } else if (!place.empty()) {
+                    line += " Current sector: " + place + ".";
+                }
+            } else {
+                line += pickPackLine("greeting", seed, "All stations holding steady.");
+                if (!place.empty()) line += " Current sector: " + place + ".";
+            }
+            reply.lines.push_back(clampUtf8(line, 255u));
         }
         return reply;
     }
@@ -205,22 +231,24 @@ DialogueReply StructuredDialogueProvider::buildReply(const DialogueRequest& req)
         reply.mood = DialogueMood::Urgent;
         reply.gesture = OSM_CLIP_SALUTE;
         reply.duration_s = 4.0f;
-        reply.lines.push_back((req.met ? "Understood, moving out. " : "Aye. ") +
-                              std::string("Clearing ") + room + " now.");
+        reply.lines.push_back(clampUtf8((req.met ? "Understood, moving out. " : "Aye. ") +
+                              std::string("Clearing ") + room +
+                              " now. I'll return to routine at watch rollover or on Carry On.", 255u));
         return reply;
     }
     if (containsIgnoreCase(input, "stand at ease") || containsIgnoreCase(input, "stand-at-ease")) {
         reply.mood = DialogueMood::Neutral;
         reply.gesture = OSM_CLIP_TALK_NOD;
         reply.duration_s = 3.5f;
-        reply.lines.push_back("Standing at ease in " + room + ".");
+        reply.lines.push_back(clampUtf8("Standing at ease in " + room +
+                              ". I'll return to routine at watch rollover or on Carry On.", 255u));
         return reply;
     }
     if (containsIgnoreCase(input, "carry on") || containsIgnoreCase(input, "carry-on")) {
         reply.mood = DialogueMood::Warm;
         reply.gesture = OSM_CLIP_SALUTE;
         reply.duration_s = 3.5f;
-        reply.lines.push_back("Back to regular duties in " + room + ".");
+        reply.lines.push_back(clampUtf8("Back to regular duties in " + room + ".", 255u));
         return reply;
     }
     if (containsIgnoreCase(input, "order")) {
@@ -228,10 +256,10 @@ DialogueReply StructuredDialogueProvider::buildReply(const DialogueRequest& req)
         reply.gesture = OSM_CLIP_TALK_NOD;
         reply.duration_s = 4.0f;
         if (ws.is_ship) {
-            reply.lines.push_back(prefix + "Ready for orders in " + room +
-                                  ". Current order: " + IdentityStore::shipOrderName(req.current_order) + ".");
+            reply.lines.push_back(clampUtf8(prefix + "Ready for orders in " + room +
+                                  ". Current order: " + IdentityStore::shipOrderName(req.current_order) + ".", 255u));
         } else {
-            reply.lines.push_back(prefix + "Ship orders only apply aboard a spacecraft.");
+            reply.lines.push_back(clampUtf8(prefix + "Ship orders only apply aboard a spacecraft.", 255u));
         }
         return reply;
     }
@@ -271,9 +299,6 @@ DialogueReply StructuredDialogueProvider::buildReply(const DialogueRequest& req)
             if (ws.has_fire) line += ", fire reported";
             if (ws.has_air_loss) line += ", pressure loss";
             line += ".";
-            if (!req.recent_memory.empty()) {
-                line += " Last note: " + req.recent_memory.back() + ".";
-            }
         } else if (ws.has_city_info) {
             const OsmCityInfo& ci = ws.city_info;
             const std::string cname = fixedCStr(ci.name, sizeof(ci.name));
@@ -293,8 +318,27 @@ DialogueReply StructuredDialogueProvider::buildReply(const DialogueRequest& req)
             line += pickPackLine("status_ok", seed, "No faults reported in this section.");
             reply.mood = cloaked ? DialogueMood::Hushed : DialogueMood::Neutral;
         }
+        if (req.routine.valid) {
+            if (!req.routine.activity_label.empty()) {
+                line += " Currently " + req.routine.activity_label;
+                if (!req.routine.work_label.empty() && req.routine.active_package == PackageKind::Work) {
+                    line += " in " + req.routine.work_label;
+                }
+                ensureTerminalPunct(line);
+            }
+            if (!req.routine.recent_event_note.empty()) {
+                line += " Recent: " + req.routine.recent_event_note;
+                ensureTerminalPunct(line);
+            }
+        }
+        if (ws.is_ship && ws.has_ship_state && !req.recent_memory.empty()) {
+            const std::string note_add = " Last note: " + req.recent_memory.back() + ".";
+            if (line.size() + note_add.size() <= 255u) {
+                line += note_add;
+            }
+        }
         reply.duration_s = 5.0f;
-        reply.lines.push_back(std::move(line));
+        reply.lines.push_back(clampUtf8(line, 255u));
         return reply;
     }
 
@@ -312,11 +356,11 @@ DialogueReply StructuredDialogueProvider::buildReply(const DialogueRequest& req)
         if (!place.empty()) {
             line += " Area: " + place + ".";
         }
-        reply.lines.push_back(std::move(line));
+        reply.lines.push_back(clampUtf8(line, 255u));
         return reply;
     }
 
-    // 5. Chat grounded in trait, memory, and environment.
+    // 5. Chat grounded in trait, memory, routine, and environment.
     std::string topic = "chat_stoic";
     switch (req.trait) {
         case Trait::Chatty: topic = "chat_chatty"; break;
@@ -326,15 +370,32 @@ DialogueReply StructuredDialogueProvider::buildReply(const DialogueRequest& req)
         case Trait::Cheerful: topic = "chat_cheerful"; break;
     }
     std::string line = prefix + pickPackLine(topic, seed, "Steady watch so far.");
-    if (ws.is_night) line += " Quiet shift tonight.";
-    else if (!place.empty()) line += " Not a bad view around " + place + ".";
+    if (req.routine.valid && !req.routine.companion_name.empty()) {
+        if (!req.routine.activity_label.empty()) {
+            line += " Catching up with " + req.routine.companion_name + " while " + req.routine.activity_label + ".";
+        } else {
+            line += " Catching up with " + req.routine.companion_name + ".";
+        }
+    } else if (req.routine.valid && (!req.routine.work_label.empty() || !req.routine.activity_label.empty())) {
+        if (!req.routine.activity_label.empty() && !req.routine.work_label.empty()) {
+            line += " Been " + req.routine.activity_label + " over in " + req.routine.work_label + ".";
+        } else if (!req.routine.activity_label.empty()) {
+            line += " Currently " + req.routine.activity_label + ".";
+        } else {
+            line += " Busy shift over in " + req.routine.work_label + ".";
+        }
+    } else if (ws.is_night) {
+        line += " Quiet shift tonight.";
+    } else if (!place.empty()) {
+        line += " Not a bad view around " + place + ".";
+    }
     reply.mood = cloaked ? DialogueMood::Hushed
                          : (req.trait == Trait::Cheerful ? DialogueMood::Cheerful
                                                          : (req.trait == Trait::Nervous ? DialogueMood::Wary
                                                                                         : DialogueMood::Warm));
     reply.gesture = (req.trait == Trait::Chatty) ? OSM_CLIP_TALK_GESTURE : OSM_CLIP_TALK_NOD;
     reply.duration_s = 4.5f;
-    reply.lines.push_back(std::move(line));
+    reply.lines.push_back(clampUtf8(line, 255u));
     return reply;
 }
 
@@ -710,6 +771,19 @@ bool DialogueEngine::tryEmitEventCallout(uint32_t actor_id,
     m_lastChatterLine = text;
     trackBubbleActor(actor_id);
     return true;
+}
+
+bool DialogueEngine::tryEmitNamedBanter(uint32_t speaker_actor_id,
+                                        uint32_t room_id,
+                                        const char* room_name,
+                                        const std::string& line,
+                                        bool is_cloaked,
+                                        bool is_night,
+                                        bool is_quiet_room,
+                                        double now_s) {
+    if (line.empty()) return false;
+    return tryEmitFillerChatter(speaker_actor_id, room_id, room_name, line.c_str(),
+                                is_cloaked, is_night, is_quiet_room, now_s);
 }
 
 void DialogueEngine::clearBubbles() {

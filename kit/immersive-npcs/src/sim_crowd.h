@@ -8,46 +8,46 @@
 #include "nav_city.h"
 #include "nav_ship.h"
 #include "osm.h"
+#include "prop_cache.h"
+#include "routine.h"
+#include "sim_clock.h"
+#include "social.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace npc {
 
-enum class NpcRole : uint8_t {
-    Crew = 0,
-    Officer = 1,
-    Engineer = 2,
-    Security = 3,
-    Passenger = 4,
-    Shopkeeper = 5,
-    HangarTech = 6,
-    RepairTech = 7,
-    MooredVisitor = 8,
-    ServiceDroid = 9,
-    Civilian = 10,
-    Worker = 11,
-    Garrison = 12,
-    OutpostTech = 13
+struct ActorRoutineSnapshot {
+    PackageKind active_package = PackageKind::FallbackIdle;
+    uint8_t watch_idx = 0;
+    float local_hour_24 = 12.0f;
+    std::string activity_label;
+    std::string home_label;
+    std::string work_label;
+    std::string companion_name;
+    std::string recent_event_note;
+    uint32_t companion_slot = UINT32_MAX;
+    TieKind companion_tie = TieKind::None;
+    CityLocationMode city_loc = CityLocationMode::Outdoors;
+    OsmBuilding bound_building = 0;
 };
 
-enum class NpcState : uint8_t {
-    Idle = 0,
-    Walk = 1,
-    Run = 2,
-    Sit = 3,
-    Eat = 4,
-    WorkConsole = 5,
-    WorkKneel = 6,
-    TalkGesture = 7,
-    TalkNod = 8,
-    Salute = 9,
-    Brace = 10,
-    Sleep = 11,
-    Carry = 12,
-    Cower = 13
+struct BanterEvent {
+    uint32_t speaker_actor_id = 0;
+    uint32_t partner_actor_id = 0;
+    uint32_t partner_slot_idx = UINT32_MAX;
+    TieKind tie_kind = TieKind::None;
+    PackageKind active_package = PackageKind::Leisure;
+    uint8_t watch_idx = 0;
+    uint32_t room_or_domain = 0;
+    std::string recent_event_note;
+    float pos[3] = { 0.0f, 0.0f, 0.0f };
+    uint32_t frame_kind = OSM_FRAME_SHIP;
+    uint32_t frame_handle = 0;
 };
 
 struct SocialCluster {
@@ -86,6 +86,11 @@ struct ActorDebugState {
     uint32_t unstuck_count = 0;
     uint8_t lift_phase = 0; // 0 = None, 1 = WaitingAtVestibule, 2 = InTransitHidden
     uint8_t lod = 0;
+    PackageKind active_package = PackageKind::FallbackIdle;
+    CityLocationMode city_loc = CityLocationMode::Outdoors;
+    OsmBuilding bound_building = 0;
+    OsmMesh prop_mesh = 0;
+    uint8_t watch_idx = 0;
 };
 
 struct PathNode {
@@ -97,6 +102,8 @@ struct PathNode {
 };
 
 // Flat SoA container backing one simulation batch (either one ship/station or the outdoor world).
+// Invariant: for every live entry i in [0, size()), slot_idx[i] == i (slots are appended/trimmed
+// at the tail only so social tie indices and routine tables remain O(1)-aligned with array indices).
 struct CrowdSoA {
     std::vector<uint32_t> actor_id;
     std::vector<uint32_t> slot_idx;
@@ -162,6 +169,20 @@ struct CrowdSoA {
     std::vector<float> lift_timer;
     std::vector<uint8_t> lift_hold_retries;
 
+    // Radiant daily-routine parallel state.
+    std::vector<uint8_t> active_package;
+    std::vector<uint8_t> city_loc;
+    std::vector<OsmBuilding> bound_building;
+    std::vector<float> doorway_timer;
+    std::vector<uint8_t> offgrid_commute;
+    std::vector<float> virtual_accum;
+    std::vector<float> subtask_timer;
+    std::vector<uint32_t> reserved_spot;
+    std::vector<uint32_t> reserved_spot_id;
+    std::vector<uint8_t> dialogue_paused_state;
+    std::vector<float> order_timer;
+    std::vector<uint8_t> order_start_watch;
+
     size_t size() const { return actor_id.size(); }
     void clear();
     void reserve(size_t cap);
@@ -180,6 +201,7 @@ public:
     static constexpr float kUnstuckTimeoutS = 3.0f;
     static constexpr float kHashCellFt = 8.0f;
     static constexpr uint32_t kHashBuckets = 1024u; // power of two
+    static constexpr uint32_t kMaxInteriorActorsPerBuilding = 16u;
 
     static uint32_t clipForState(NpcState st);
     static NpcState representativeStateForClip(uint32_t clip_id);
@@ -187,6 +209,10 @@ public:
     void setPlayerView(const OsmPlayerView& view);
     void setNightMode(bool is_night) { m_shipNightOverride = is_night; }
     void setShadowsEnabled(bool enabled) { m_shadowsEnabled = enabled; }
+    void setPropCache(const PropCache* cache);
+    void setShipClock(OsmShip ship, const LocalClock& clock);
+    void setCityClock(const LocalClock& clock);
+    void setDialogueActiveActor(uint32_t actor_id);
 
     // Synchronizes a ship/station batch without disturbing other concurrently active batches
     // (supports docked child ship + parent SC_Station simultaneously).
@@ -213,19 +239,29 @@ public:
     // Advances all active ship/station batches and the world batch.
     void tick(float dt_s);
 
-    // Emits GPU-instanced actor batches independently per ship/station and for world.
+    // Emits GPU-instanced actor batches independently per ship/station, world, and active interior.
     void buildShipInstances(OsmShip ship, std::vector<OsmActorInstance>& out) const;
     void buildWorldInstances(std::vector<OsmActorInstance>& out) const;
+    void setActiveBuildingInterior(OsmBuilding building, const ShipNavData* interior_nav, double now_s);
+    void buildBuildingInstances(OsmBuilding building, std::vector<OsmActorInstance>& out) const;
 
     uint32_t shipActorCount(OsmShip ship) const;
     uint32_t worldActorCount() const;
+    uint32_t buildingActorCount(OsmBuilding building) const;
     float shipSpeedScale(OsmShip ship) const;
+
+    // Routine & named-banter snapshots.
+    bool getShipActorRoutine(OsmShip ship, uint32_t actor_id, ActorRoutineSnapshot& out) const;
+    bool getWorldActorRoutine(uint32_t actor_id, ActorRoutineSnapshot& out) const;
+    bool popPendingBanter(BanterEvent& out);
+    bool popPendingBanterForFrame(uint32_t frame_kind, uint32_t frame_handle, BanterEvent& out);
 
     // Debug / headless test helpers.
     bool debugGetShipActor(OsmShip ship, uint32_t idx, ActorDebugState& out) const;
     bool debugGetShipActorById(OsmShip ship, uint32_t actor_id, ActorDebugState& out) const;
     bool debugGetWorldActor(uint32_t idx, ActorDebugState& out) const;
     bool debugGetWorldActorById(uint32_t actor_id, ActorDebugState& out) const;
+    bool debugGetBuildingActorById(OsmBuilding building, uint32_t actor_id, ActorDebugState& out) const;
     void debugPlaceShipActor(OsmShip ship, uint32_t idx,
                              float px, float py, float pz,
                              float tx, float ty, float tz);
@@ -255,6 +291,18 @@ private:
         std::vector<SocialCluster> clusters;
         float cluster_refresh_timer = 4.0f;
         uint32_t nearby_moored = 0;
+        LocalClock clock;
+        bool has_clock = false;
+        std::vector<RoutineProfile> routines;
+        std::vector<uint8_t> traits;
+        SocialGraph social;
+        float post_event_timer = 0.0f;
+        std::string post_event_note;
+        uint32_t prev_alert = OSM_GREEN;
+        bool was_red_alert = false;
+        bool was_landed = false;
+        std::unordered_map<uint32_t, uint32_t> spot_reservations;
+        std::unordered_map<OsmBuilding, float> doorway_exit_cooldown;
         bool initialized = false;
     };
 
@@ -276,7 +324,18 @@ private:
         std::vector<float> building_ent_y;
         std::vector<float> building_ent_z;
         std::vector<uint32_t> building_dom_idx;
+        std::vector<CityBuildingState> cached_buildings;
+        std::unordered_map<OsmBuilding, uint32_t> building_idx_by_handle;
         std::vector<uint8_t> needs_path;
+        LocalClock clock;
+        bool has_clock = false;
+        std::vector<RoutineProfile> routines;
+        std::vector<uint8_t> traits;
+        SocialGraph social;
+        float post_event_timer = 0.0f;
+        std::string post_event_note;
+        std::unordered_map<uint32_t, uint32_t> spot_reservations;
+        std::unordered_map<OsmBuilding, float> doorway_exit_cooldown;
         uint32_t nav_revision = 0;
         uint32_t repath_cursor = 0;
         bool initialized = false;
@@ -319,9 +378,20 @@ private:
     std::unordered_map<OsmShip, ShipBatch> m_ships;
     WorldBatch m_world;
 
-    // Reusable zero-allocation spatial hash buffers.
+    const PropCache* m_propCache = nullptr;
+    uint32_t m_dialogueActiveActor = 0;
+    std::vector<BanterEvent> m_pendingBanter;
+    OsmBuilding m_activeInteriorBuilding = 0;
+    std::shared_ptr<const ShipNavData> m_activeInteriorNav;
+    double m_activeInteriorLastSeenS = 0.0;
+    float m_activeInteriorStaleTimer = 0.0f;
+    std::unordered_map<uint32_t, uint32_t> m_interiorSpotReservations;
+
+    // Reusable zero-allocation spatial hash & spot-selection scratch buffers.
     std::vector<int32_t> m_hashHead;
     std::vector<int32_t> m_hashNext;
+    std::unordered_map<uint32_t, uint32_t> m_scratchRoomOcc;
+    std::vector<float> m_scratchOccupiedXyz;
 };
 
 } // namespace npc
