@@ -290,6 +290,7 @@ public:
 
     // Live state mutators on cached designs (air pressure, door lock/open state).
     bool updateRoomAir(uint64_t design_id, uint32_t room_id, float air);
+    bool refreshLiveRoomConditions(OsmShip ship, uint64_t design_id);
     bool updateEdgeState(uint64_t design_id, uint32_t edge_id, bool open, bool locked);
     void invalidate(uint64_t design_id);
     void clear();
