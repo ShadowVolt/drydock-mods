@@ -112,21 +112,6 @@ struct QStringSretActor
     QString* ptr() { return reinterpret_cast<QString*>(storage); }
 };
 
-struct EtheriumDeleteGuardActor
-{
-    void (*unlock)() = nullptr;
-    EtheriumDeleteGuardActor(void (*lockFn)(), void (*unlockFn)()) : unlock(lockFn && unlockFn ? unlockFn : nullptr)
-    {
-        if (lockFn && unlockFn)
-            lockFn();
-    }
-    ~EtheriumDeleteGuardActor()
-    {
-        if (unlock)
-            unlock();
-    }
-};
-
 } // namespace
 
 bool isClientSideAmbientWalker(const ServerActorSnapshot& snap)
@@ -177,8 +162,6 @@ void ServerActors::bind(const Binding& game)
     m_atomLocationFn = reinterpret_cast<void (*)(void*, const void*)>(game.fn(names::kAtomLocation));
     m_atomRotationFn = reinterpret_cast<void (*)(void*, const void*)>(game.fn(names::kAtomRotation));
     m_listSubatomsFn = reinterpret_cast<void (*)(const void*, void*)>(game.fn(names::kListSubatoms));
-    m_lockEtheriumDeleteFn = reinterpret_cast<void (*)()>(game.fn(names::kClientLockEtheriumDelete));
-    m_unlockEtheriumDeleteFn = reinterpret_cast<void (*)()>(game.fn(names::kClientUnlockEtheriumDelete));
 #ifdef __linux__
     m_dynamicCastFn = reinterpret_cast<DynamicCastFn>(dlsym(RTLD_DEFAULT, "__dynamic_cast"));
 #else
@@ -490,8 +473,7 @@ void ServerActors::refreshLive(const void* containerAtom, uint32_t parentKind, u
             return;
     }
 
-    // Never hold m_lock across EtheriumDeleteLock or OpenShores calls.
-    const EtheriumDeleteGuardActor ethGuard(m_lockEtheriumDeleteFn, m_unlockEtheriumDeleteFn);
+    // Never hold m_lock across OpenShores calls. The drawn scene's atoms need no lock on the view's own thread.
     const Offsets& at = m_game->at();
     const uint32_t parentAtomId = at.atomId ? ship::readAt<uint32_t>(containerAtom, at.atomId) : 0u;
 

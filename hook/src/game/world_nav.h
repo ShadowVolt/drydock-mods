@@ -243,8 +243,6 @@ private:
     const void* (*m_atomParentFn)(const void* self) = nullptr;
     void (*m_atomLocationFn)(void* sretPoint, const void* self) = nullptr;
     void (*m_atomRotationFn)(void* sretPoint, const void* self) = nullptr;
-    void (*m_lockEtheriumDeleteFn)() = nullptr;
-    void (*m_unlockEtheriumDeleteFn)() = nullptr;
     DynamicCastFn m_dynamicCastFn = nullptr;
     const void* m_atomTypeInfo = nullptr;
     const void* m_bdTypeInfo = nullptr;

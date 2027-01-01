@@ -121,21 +121,6 @@ int surfacePriority(uint32_t kind)
     }
 }
 
-struct EtheriumDeleteGuard
-{
-    void (*unlock)() = nullptr;
-    EtheriumDeleteGuard(void (*lockFn)(), void (*unlockFn)()) : unlock(lockFn && unlockFn ? unlockFn : nullptr)
-    {
-        if (lockFn && unlockFn)
-            lockFn();
-    }
-    ~EtheriumDeleteGuard()
-    {
-        if (unlock)
-            unlock();
-    }
-};
-
 struct QStringSret
 {
     alignas(QString) uint8_t storage[sizeof(QString)] = {};
@@ -283,8 +268,6 @@ void WorldNav::bind(const Binding& game)
     m_atomParentFn = reinterpret_cast<const void* (*)(const void*)>(game.fn(names::kAtomParent));
     m_atomLocationFn = reinterpret_cast<void (*)(void*, const void*)>(game.fn(names::kAtomLocation));
     m_atomRotationFn = reinterpret_cast<void (*)(void*, const void*)>(game.fn(names::kAtomRotation));
-    m_lockEtheriumDeleteFn = reinterpret_cast<void (*)()>(game.fn(names::kClientLockEtheriumDelete));
-    m_unlockEtheriumDeleteFn = reinterpret_cast<void (*)()>(game.fn(names::kClientUnlockEtheriumDelete));
 #ifdef __linux__
     m_dynamicCastFn = reinterpret_cast<DynamicCastFn>(dlsym(RTLD_DEFAULT, "__dynamic_cast"));
 #else
@@ -938,8 +921,6 @@ void WorldNav::refreshWorldLive(const void* atom, const void* sceneAtom, double 
         return;
 
     const Binding* game = nullptr;
-    decltype(m_lockEtheriumDeleteFn) lockEth = nullptr;
-    decltype(m_unlockEtheriumDeleteFn) unlockEth = nullptr;
     decltype(m_atomParentFn) parentFn = nullptr;
     decltype(m_listSubatomsFn) listFn = nullptr;
     decltype(m_empireIdFn) empireFn = nullptr;
@@ -990,8 +971,6 @@ void WorldNav::refreshWorldLive(const void* atom, const void* sceneAtom, double 
             return;
         prevWorld = m_worldAtom;
         prevRefresh = m_lastWorldRefreshSec;
-        lockEth = m_lockEtheriumDeleteFn;
-        unlockEth = m_unlockEtheriumDeleteFn;
         parentFn = m_atomParentFn;
         listFn = m_listSubatomsFn;
         empireFn = m_empireIdFn;
@@ -1037,12 +1016,12 @@ void WorldNav::refreshWorldLive(const void* atom, const void* sceneAtom, double 
         skipFences = m_hasTestFences;
     }
 
-    // Fast throttle check before acquiring EtheriumDeleteLock for repeated probes on the same world atom.
+    // Fast throttle check for repeated probes on the same world atom.
     if (atom == prevWorld && prevRefresh >= 0.0 && nowSec >= prevRefresh && (nowSec - prevRefresh) < 1.0)
         return;
 
-    // Never hold m_lock across EtheriumDeleteLock or any OpenShores lock!
-    const EtheriumDeleteGuard ethGuard(lockEth, unlockEth);
+    // The atoms here are the drawn scene's. Only the view's own thread, which is this one, changes or deletes those,
+    // so they need no lock: LockEtheriumDelete guards the client's other ether, not this one.
 
     // Resolve active DaWorldLL* directly or by walking kAtomParent up to 8 hops.
     const void* worldAtom = nullptr;
@@ -1484,8 +1463,6 @@ uint32_t WorldNav::shipFloorSample(OsmShip ship, const float at[3], const float 
     ShipWalkData walkCopy;
     LiveShipRef liveRef;
     bool isTest = false;
-    decltype(m_lockEtheriumDeleteFn) lockEth = nullptr;
-    decltype(m_unlockEtheriumDeleteFn) unlockEth = nullptr;
     decltype(m_scLockDesignFn) lockDes = nullptr;
     decltype(m_scUnlockDesignFn) unlockDes = nullptr;
     decltype(m_scDesignPartsFn) partsFn = nullptr;
@@ -1509,8 +1486,6 @@ uint32_t WorldNav::shipFloorSample(OsmShip ship, const float at[3], const float 
         walkCopy = *it;
         isTest = m_shipWalkForTestKeys.contains(ship);
         liveRef = m_liveShips.value(ship);
-        lockEth = m_lockEtheriumDeleteFn;
-        unlockEth = m_unlockEtheriumDeleteFn;
         lockDes = m_scLockDesignFn;
         unlockDes = m_scUnlockDesignFn;
         partsFn = m_scDesignPartsFn;
@@ -1543,8 +1518,8 @@ uint32_t WorldNav::shipFloorSample(OsmShip ship, const float at[3], const float 
     sample.normal[2] = float(uz);
 
     // Live OpenShores floor + collision + room-void query (never holding m_lock).
-    if (!isTest && liveRef.ptr && game && lockEth && unlockEth && floorHtFn) {
-        const EtheriumDeleteGuard ethGuard(lockEth, unlockEth);
+    // Only the view's own thread may come here with a live atom: it is the one that deletes them, and no lock of the client's prevents that.
+    if (!isTest && liveRef.ptr && game && floorHtFn) {
         quintptr vptr = 0;
         if (probeVptrGuarded(liveRef.ptr, &vptr) && (!scVtbl || vptr == scVtbl)) {
             const Offsets& off = game->at();
@@ -1680,8 +1655,7 @@ uint32_t WorldNav::shipFloorSample(OsmShip ship, const float at[3], const float 
     }
 
     // Fallback to AuOldPlanModel::RoomIdAt when oldPlan->+0x1f0 != nullptr.
-    if (!isTest && liveRef.ptr && game && lockEth && unlockEth && lockDes && unlockDes && partsFn && oldPlanFn && roomIdAtFn) {
-        const EtheriumDeleteGuard ethGuard(lockEth, unlockEth);
+    if (!isTest && liveRef.ptr && game && lockDes && unlockDes && partsFn && oldPlanFn && roomIdAtFn) {
         quintptr vptr = 0;
         if (probeVptrGuarded(liveRef.ptr, &vptr) && (!scVtbl || vptr == scVtbl)) {
             const Offsets& off = game->at();
@@ -1859,8 +1833,6 @@ uint32_t WorldNav::worldSurfaceSample(const float at[3], float refAltMsl, uint32
     const Binding* game = nullptr;
     const Buildings* bds = nullptr;
     OsmBuilding insideBd = 0;
-    decltype(m_lockEtheriumDeleteFn) lockEth = nullptr;
-    decltype(m_unlockEtheriumDeleteFn) unlockEth = nullptr;
     decltype(m_sphereLLOfLocFn) sLl = nullptr;
     decltype(m_ringLLOfLocFn) rLl = nullptr;
     decltype(m_sphereSurfaceAltMslFn) sSurf = nullptr;
@@ -1884,8 +1856,6 @@ uint32_t WorldNav::worldSurfaceSample(const float at[3], float refAltMsl, uint32
         game = m_game;
         bds = m_buildings;
         insideBd = m_insideBuilding;
-        lockEth = m_lockEtheriumDeleteFn;
-        unlockEth = m_unlockEtheriumDeleteFn;
         sLl = m_sphereLLOfLocFn;
         rLl = m_ringLLOfLocFn;
         sSurf = m_sphereSurfaceAltMslFn;
@@ -1905,8 +1875,8 @@ uint32_t WorldNav::worldSurfaceSample(const float at[3], float refAltMsl, uint32
     if (!worldAtom || !game || !game->build())
         return 0;
 
-    // Live OpenShores surface query under EtheriumDeleteLock (never holding m_lock).
-    const EtheriumDeleteGuard ethGuard(lockEth, unlockEth);
+    // Live OpenShores surface query (never holding m_lock).
+    // Only the view's own thread may come here with a live atom: it is the one that deletes them, and no lock of the client's prevents that.
     quintptr vptr = 0;
     if (!probeVptrGuarded(worldAtom, &vptr) || worldKindOfVtbl(game, worldAtom) == 0u)
         return 0;
