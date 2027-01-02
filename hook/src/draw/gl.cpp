@@ -115,7 +115,7 @@ struct State
 {
     GlProcs gl;
     GLuint panelProg = 0, pieceProg = 0;
-    GLint panelMvp = -1, panelTex = -1;
+    GLint panelMvp = -1, panelTex = -1, panelCut = -1;
     GLint pieceMvp = -1, pieceViewport = -1, pieceMode = -1, pieceTex = -1;
     GLuint vao = 0, vbo = 0;
     GLuint letterTex = 0;
@@ -144,12 +144,13 @@ void main()
 
 const char* const kPanelFS = R"(#version 150
 uniform sampler2D u_tex;
+uniform vec2 u_cut; // x: pixels with no more alpha than this are left out
 in vec2 v_uv;
 out vec4 o_color;
 void main()
 {
     vec4 c = texture(u_tex, v_uv);
-    if (c.a <= 0.001)
+    if (c.a <= u_cut.x)
         discard;
     o_color = c;
 }
@@ -532,6 +533,7 @@ bool Painter::ready()
         }
         s.panelMvp = s.gl.GetUniformLocation(s.panelProg, "u_mvp");
         s.panelTex = s.gl.GetUniformLocation(s.panelProg, "u_tex");
+        s.panelCut = s.gl.GetUniformLocation(s.panelProg, "u_cut");
         s.pieceMvp = s.gl.GetUniformLocation(s.pieceProg, "u_mvp");
         s.pieceViewport = s.gl.GetUniformLocation(s.pieceProg, "u_viewport");
         s.pieceMode = s.gl.GetUniformLocation(s.pieceProg, "u_mode");
@@ -652,48 +654,53 @@ void Painter::drawAll(const QVector<Shown>& shown, const double pmv[16])
         gl.BindVertexArray(s.vao);
         gl.BindBuffer(GL_ARRAY_BUFFER, s.vbo);
 
+        const auto drawPanels = [&](float cut) {
+            gl.UseProgram(s.panelProg);
+            gl.Uniform1i(s.panelTex, 0);
+            gl.Uniform2f(s.panelCut, cut, 0.f);
+            gl.Enable(GL_POLYGON_OFFSET_FILL);
+            gl.PolygonOffset(-2.f, -8.f);
+            gl.Disable(GL_CULL_FACE);
+            gl.EnableVertexAttribArray(0);
+            gl.EnableVertexAttribArray(1);
+            gl.DisableVertexAttribArray(2);
+            gl.DisableVertexAttribArray(3);
+            gl.DisableVertexAttribArray(4);
+            gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 5, reinterpret_cast<const void*>(0));
+            gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(float) * 5, reinterpret_cast<const void*>(sizeof(float) * 3));
+
+            for (const Ranked& r : qAsConst(all)) {
+                const Shown& item = *r.shown;
+                if (!item.steps || item.hologram || (item.scene && item.scene->hasPanel()))
+                    continue;
+                const uint32_t tex = m_pictures->of(item);
+                if (!tex)
+                    continue;
+                double pmvEff[16];
+                if (item.hasPartTransform)
+                    mulRowCol(pmv, item.partTransform, pmvEff);
+                float mvp[16];
+                mvpOf(item.hasPartTransform ? pmvEff : pmv, item.face->toShip, mvp);
+                gl.UniformMatrix4fv(s.panelMvp, 1, GL_FALSE, mvp);
+                gl.BindTexture(GL_TEXTURE_2D, GLuint(tex));
+
+                const float hw = item.face->widthFt * 0.5f;
+                const float hh = item.face->heightFt * 0.5f;
+                const float quad[6 * 5] = {
+                    -hw, -hh, 0.f, 0.f, 1.f,
+                    hw,  -hh, 0.f, 1.f, 1.f,
+                    hw,  hh,  0.f, 1.f, 0.f,
+                    -hw, -hh, 0.f, 0.f, 1.f,
+                    hw,  hh,  0.f, 1.f, 0.f,
+                    -hw, hh,  0.f, 0.f, 0.f,
+                };
+                gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(sizeof(quad)), quad, GL_STREAM_DRAW);
+                gl.DrawArrays(GL_TRIANGLES, 0, 6);
+            }
+        };
+
         // Pass 1: panels on faces.
-        gl.UseProgram(s.panelProg);
-        gl.Uniform1i(s.panelTex, 0);
-        gl.Enable(GL_POLYGON_OFFSET_FILL);
-        gl.PolygonOffset(-2.f, -8.f);
-        gl.Disable(GL_CULL_FACE);
-        gl.EnableVertexAttribArray(0);
-        gl.EnableVertexAttribArray(1);
-        gl.DisableVertexAttribArray(2);
-        gl.DisableVertexAttribArray(3);
-        gl.DisableVertexAttribArray(4);
-        gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 5, reinterpret_cast<const void*>(0));
-        gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(float) * 5, reinterpret_cast<const void*>(sizeof(float) * 3));
-
-        for (const Ranked& r : qAsConst(all)) {
-            const Shown& item = *r.shown;
-            if (!item.steps || item.hologram || (item.scene && item.scene->hasPanel()))
-                continue;
-            const uint32_t tex = m_pictures->of(item);
-            if (!tex)
-                continue;
-            double pmvEff[16];
-            if (item.hasPartTransform)
-                mulRowCol(pmv, item.partTransform, pmvEff);
-            float mvp[16];
-            mvpOf(item.hasPartTransform ? pmvEff : pmv, item.face->toShip, mvp);
-            gl.UniformMatrix4fv(s.panelMvp, 1, GL_FALSE, mvp);
-            gl.BindTexture(GL_TEXTURE_2D, GLuint(tex));
-
-            const float hw = item.face->widthFt * 0.5f;
-            const float hh = item.face->heightFt * 0.5f;
-            const float quad[6 * 5] = {
-                -hw, -hh, 0.f, 0.f, 1.f,
-                hw,  -hh, 0.f, 1.f, 1.f,
-                hw,  hh,  0.f, 1.f, 0.f,
-                -hw, -hh, 0.f, 0.f, 1.f,
-                hw,  hh,  0.f, 1.f, 0.f,
-                -hw, hh,  0.f, 0.f, 0.f,
-            };
-            gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(sizeof(quad)), quad, GL_STREAM_DRAW);
-            gl.DrawArrays(GL_TRIANGLES, 0, 6);
-        }
+        drawPanels(0.001f);
 
         // Pass 2: scenes, farthest display first, each scene's pieces in submission order.
         gl.Disable(GL_POLYGON_OFFSET_FILL);
@@ -769,6 +776,12 @@ void Painter::drawAll(const QVector<Shown>& shown, const double pmv[16])
                 gl.DrawArrays(GL_TRIANGLES, 0, GLsizei(b.corners.size()));
             }
         }
+
+        // Pass 3: the depth of the panels alone, where they are more than half opaque. The game draws see-through faces after this, and the
+        // picture painted on one would show over its panel. Not before pass 2: a panel would hide its own display's scene.
+        gl.DepthMask(GL_TRUE);
+        gl.BlendFuncSeparate(GL_ZERO, GL_ONE, GL_ZERO, GL_ONE);
+        drawPanels(0.5f);
     }
 
     if (const GLenum err = drainErrors(gl))

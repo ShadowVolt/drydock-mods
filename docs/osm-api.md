@@ -208,6 +208,8 @@ void osm_panel_pixels(uint32_t w, uint32_t h, const uint8_t* rgba);
 void osm_panel_end(void);
 ```
 
+Where a panel on a face is more than half opaque, it hides the face's own painted picture, also on see-through faces, and other see-through things behind it. Where it is clearer, the painted picture of a see-through face can show over it.
+
 - `align`: `OSM_AT_LEFT` (`0`), `OSM_AT_MIDDLE` (`1`), `OSM_AT_RIGHT` (`2`), OR'd with `OSM_BOLD` (`4`).
 - `OsmDisplayInfo` (`172` bytes in API 1.2): `size`, `ship`, `at[3]`, `width_ft`, `height_ft`, `px_w`, `px_h`, `hologram`, `look`, `high` (`1` for `-<look>h`), `scale_100`, `kind[32]`, `options[64]` (`"up"` for rising plates), plus API 1.2 trailing fields:
   - `raise_ft` (`float`, offset `148`): from `-f<n>` of `#osd2-` / `#osm1-`; `0` if omitted.

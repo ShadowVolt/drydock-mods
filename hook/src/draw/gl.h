@@ -74,7 +74,7 @@ public:
 
     // `pmv`: projection times the ship's own matrix, row by row, from feet in the ship's frame to the clip box, as the game gives its shaders. The displays of one ship, in any
     // order. The panel pictures that lie on faces are drawn first (a kind that is no hologram, and no osm_scene_panel in its scene). Then the scenes, each whole, the one whose face's middle is farthest from the eye first; the pieces of one in the order they were given, later over earlier.
-    // All are tested against the depth of the game's picture and write none. The nearest limits::kDisplaysAShip are drawn.
+    // All are tested against the depth of the game's picture. Only the panels on faces write their own, last, where they are more than half opaque. The nearest limits::kDisplaysAShip are drawn.
     void drawAll(const QVector<Shown>& shown, const double pmv[16]);
     // Draws ship-frame scenes submitted via osm_ship_scene_* (no display face, identity transform in ship space).
     void drawShipScenes(const QVector<const Scene*>& scenes, const double pmv[16]);
