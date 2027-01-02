@@ -33,6 +33,30 @@ inline bool readU32Le(const uint8_t* p, size_t n, size_t off, uint32_t* out)
     return true;
 }
 
+// Some WAV files have MP3 sound inside (format 0x55): where that is in the file. False for any other.
+inline bool findMp3(const uint8_t* data, size_t size, size_t* at, size_t* length)
+{
+    if (!data || size < 12 || std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "WAVE", 4) != 0)
+        return false;
+    bool isMp3 = false;
+    for (size_t pos = 12; pos + 8 <= size;) {
+        uint32_t chunkSize = 0;
+        readU32Le(data, size, pos + 4, &chunkSize);
+        const size_t payload = pos + 8;
+        const size_t there = std::min(size_t(chunkSize), size - payload); // some tell more than there is
+        if (std::memcmp(data + pos, "fmt ", 4) == 0) {
+            uint16_t format = 0;
+            isMp3 = there >= 2 && readU16Le(data, size, payload, &format) && format == 0x55;
+        } else if (std::memcmp(data + pos, "data", 4) == 0) {
+            *at = payload;
+            *length = there;
+            return isMp3 && there > 0;
+        }
+        pos = payload + there + (there & 1u);
+    }
+    return false;
+}
+
 inline bool decodeMemory(const uint8_t* data, size_t size, DecodedWav* out)
 {
     if (!data || !out || size < 44)
