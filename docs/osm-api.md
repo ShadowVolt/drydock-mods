@@ -418,7 +418,7 @@ int osm_music_play(const char* option, const char* name, float gain, float fade_
 void osm_music_stop(float fade_s);
 ```
 
-`osm_music_play` drives the single global music channel with crossfading, multi-format decoding (`ogg`, `wav`, `mp3`, `flac`), and voice-over ducking (`0.35×` when announcer voice plays).
+`osm_music_play` drives the single global music channel with crossfading, multi-format decoding (`ogg`, `wav`, `mp3`, `flac`, and `wav` files with MP3 sound inside), and voice-over ducking (`0.35×` when announcer voice plays).
 
 ---
 

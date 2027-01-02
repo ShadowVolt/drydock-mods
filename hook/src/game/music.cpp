@@ -151,7 +151,7 @@ struct MusicPlayer::StreamDecoder
         if (encoded.isEmpty())
             return false;
         const auto* raw = reinterpret_cast<const uint8_t*>(encoded.constData());
-        const size_t len = size_t(encoded.size());
+        size_t len = size_t(encoded.size());
 
         if (lowerName.endsWith(QLatin1String(".ogg"))) {
             int err = 0;
@@ -169,7 +169,14 @@ struct MusicPlayer::StreamDecoder
             return true;
         }
 
-        if (lowerName.endsWith(QLatin1String(".wav"))) {
+        size_t mp3At = 0, mp3Length = 0;
+        const bool isMp3InWav = lowerName.endsWith(QLatin1String(".wav")) && drydock_wav::findMp3(raw, len, &mp3At, &mp3Length);
+        if (isMp3InWav) {
+            raw += mp3At;
+            len = mp3Length;
+        }
+
+        if (lowerName.endsWith(QLatin1String(".wav")) && !isMp3InWav) {
             drydock_wav::DecodedWav wav;
             if (!drydock_wav::decodeMemory(raw, len, &wav))
                 return false;
@@ -185,7 +192,7 @@ struct MusicPlayer::StreamDecoder
             return true;
         }
 
-        if (lowerName.endsWith(QLatin1String(".mp3"))) {
+        if (lowerName.endsWith(QLatin1String(".mp3")) || isMp3InWav) {
             if (!drmp3_init_memory(&mp3, raw, len, nullptr))
                 return false;
             mp3Open = true;

@@ -19,6 +19,7 @@
 #include "mods/signature.h"
 #include "ui/ingame_settings.h"
 #include "os/os.h"
+#include "dr_wav.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -1524,6 +1525,26 @@ TEST(use_ui_events_and_relaxed_ship_draw_gates)
     loader.shipDraw(1, 2.5, true, false);
     CHECK(g_shipDrawUi == 2 && g_shipDrawActors == 2 && g_shipDrawWorld == 2 && g_shipDrawStorage == 2);
     loader.stop();
+}
+
+TEST(wav_with_mp3_inside)
+{
+    const auto wav = [](char format, uint32_t told) {
+        QByteArray f("RIFF\0\0\0\0WAVEfmt \x12\0\0\0", 20);
+        f += QByteArray(18, '\0') + QByteArray("fact\x03\0\0\0abc\0data", 16);
+        f[20] = format;
+        for (int i = 0; i < 4; ++i)
+            f += char(told >> (8 * i));
+        return f + "sound";
+    };
+    const auto find = [](const QByteArray& f, size_t* at, size_t* length) { return drydock_wav::findMp3(reinterpret_cast<const uint8_t*>(f.constData()), size_t(f.size()), at, length); };
+    size_t at = 0, length = 0;
+    const QByteArray good = wav(0x55, 5);
+    CHECK(find(good, &at, &length) && good.mid(int(at), int(length)) == "sound");
+    CHECK(find(wav(0x55, 0xffffffffu), &at, &length) && length == 5); // no more than there is
+    CHECK(!find(wav(1, 5), &at, &length));
+    for (int n = 0; n < good.size() - 5; ++n)
+        CHECK(!find(good.left(n), &at, &length));
 }
 
 TEST(starmap_raw_traversal_and_wormholes)
