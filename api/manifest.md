@@ -234,6 +234,7 @@ A part's group name can carry whitespace-separated tags from independent familie
 - `anim`, `light`, `model`, `x`, and `sys` are reserved tokens and cannot be used as display `<pack>` IDs or `tag_id` values.
 - A code mod declaring `"tag_id": "dd"` (such as `kit/displays`) accepts `#osm1-dd-<kind>`, legacy `#osm1-displays-<kind>`, `#osd2-<kind>`, and `#osd1-<kind>`.
 - Within the `display` family, API 1.0's first-display-token rule applies. When multiple mods provide the same display kind, `mods.json` `display_owners` selects the owning mod.
+- The display's face is the tagged part as a whole when that is one flat rectangle. Otherwise, if only some of its triangles have a paint colour, the ones without (a texture alone is not paint) are the face, so a screen can be one piece with its painted frame, housing, or foot. Paint everything but the screen: an unpainted back would be taken as the face.
 
 ## Animated 3D part tags
 

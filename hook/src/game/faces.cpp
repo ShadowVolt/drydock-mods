@@ -16,6 +16,7 @@ namespace {
 
 constexpr double kFlatFt = 0.01;
 constexpr double kFills = 0.99;
+constexpr double kSmallestFt = 0.05; // for a screen in a painted piece: less is a forgotten sliver
 constexpr double kLevelDegrees = 2.0;
 constexpr double kPi = 3.14159265358979323846;
 
@@ -43,6 +44,7 @@ struct Tri
     Vec3 at[3];
     Vec2 uv[3];
     Vec3 front; // outward (from CW winding), twice the triangle's area long
+    bool isPainted = false;
 };
 
 void axesIn(const Vec3& n, Vec3* a, Vec3* b)
@@ -260,6 +262,28 @@ std::optional<Face> extractFaceFromTris(uint16_t part, const QVector<Tri>& tris,
     return f;
 }
 
+// The face of a part that may have a frame, a housing or a foot in the same piece. A part that is one face as a whole is that face.
+// Otherwise its unpainted triangles are the screen, when there are painted ones around them; the word is still the whole part's.
+std::optional<Face> framedFaceFromTris(uint16_t part, const QVector<Tri>& tris, const Tag& tag, bool level, QString* refusal)
+{
+    std::optional<Face> face = extractFaceFromTris(part, tris, tag, level, refusal);
+    if (face)
+        return face;
+
+    QVector<Tri> screen;
+    for (const Tri& t : tris)
+        if (!t.isPainted)
+            screen.append(t);
+    if (screen.isEmpty() || screen.size() == tris.size())
+        return std::nullopt;
+    face = extractFaceFromTris(part, screen, tag, level, nullptr);
+    if (!face || face->widthFt < kSmallestFt || face->heightFt < kSmallestFt)
+        return std::nullopt;
+    if (refusal)
+        refusal->clear();
+    return face;
+}
+
 template <class Each> bool readPackedWithGroup(const QByteArray& packed, PackedPart* part, QString* groupOut, Each&& each)
 {
     if (part)
@@ -365,6 +389,7 @@ template <class Each> bool readPackedWithGroup(const QByteArray& packed, PackedP
             corners[0].texIndex = texIndex;
             corners[1].texIndex = texIndex;
             corners[2].texIndex = texIndex;
+            corners[0].isPainted = corners[1].isPainted = corners[2].isPainted = (has & 0x08) != 0;
             each(corners, opacity);
         }
     }
@@ -410,6 +435,7 @@ std::optional<Face> faceOfPacked(uint16_t part, const QByteArray& packed, const 
         }
         // Game winding is clockwise seen from outside (glFrontFace(GL_CW)).
         t.front = cross(t.at[2] - t.at[0], t.at[1] - t.at[0]);
+        t.isPainted = c[0].isPainted;
         const double len = length(t.front);
         if (len > 0.0 && std::isfinite(len))
             tris.append(t);
@@ -422,7 +448,7 @@ std::optional<Face> faceOfPacked(uint16_t part, const QByteArray& packed, const 
     if (pp.isOmitted)
         return std::nullopt;
 
-    return extractFaceFromTris(part, tris, tag, level, refusal);
+    return framedFaceFromTris(part, tris, tag, level, refusal);
 }
 
 bool facesInBuilding(const QVector<QByteArray>& packedParts, const QHash<QString, bool>& kinds, QVector<Face>* out)
@@ -445,6 +471,7 @@ bool facesInBuilding(const QVector<QByteArray>& packedParts, const QHash<QString
             }
             // Game winding is clockwise seen from outside (glFrontFace(GL_CW)).
             t.front = cross(t.at[2] - t.at[0], t.at[1] - t.at[0]);
+            t.isPainted = c[0].isPainted;
             const double len = length(t.front);
             if (len > 0.0 && std::isfinite(len))
                 tris.append(t);
@@ -469,7 +496,7 @@ bool facesInBuilding(const QVector<QByteArray>& packedParts, const QHash<QString
                 isLevel = kinds.value(tag->kind, false);
             }
         }
-        const std::optional<Face> face = extractFaceFromTris(uint16_t(i), tris, *tag, isLevel, &refusal);
+        const std::optional<Face> face = framedFaceFromTris(uint16_t(i), tris, *tag, isLevel, &refusal);
         if (face)
             out->append(*face);
     }

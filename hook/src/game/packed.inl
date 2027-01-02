@@ -139,6 +139,7 @@ template <class Each> bool readPacked(const QByteArray& packed, PackedPart* part
             corners[0].texIndex = texIndex;
             corners[1].texIndex = texIndex;
             corners[2].texIndex = texIndex;
+            corners[0].isPainted = corners[1].isPainted = corners[2].isPainted = (has & 0x08) != 0;
             each(corners, opacity);
         }
     }
