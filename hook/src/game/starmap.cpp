@@ -4,6 +4,8 @@
 #include "core/binding.h"
 #include "privacy.h"
 
+#include <QElapsedTimer>
+#include <QImage>
 #include <QMutexLocker>
 #include <QReadWriteLock>
 #include <QSet>
@@ -11,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 
 namespace game {
 
@@ -20,6 +23,8 @@ namespace {
 constexpr size_t kStarMapOffset = 0x690;
 constexpr size_t kStarMapLockOffset = 0x6d0;
 constexpr const char* kGlobalSym = "gp_AuGlobal";
+constexpr const char* kParentSectorSym = "_ZNK6DaAtom16FindParentSectorEv";
+constexpr const char* kRelativeToSym = "_ZNK6DaAtom27GetLocationRelativeToParentER7AuPointPKS_";
 constexpr const char* kGalaxyRadiusSym = "_ZN8DaGalaxy6RadiusEN5AuDef6GALAXYE";
 constexpr const char* kGalaxyCoreSym = "_ZN8DaGalaxy10CoreRadiusEN5AuDef6GALAXYE";
 
@@ -36,6 +41,19 @@ constexpr size_t kSystemInfoBits = 0x50;
 constexpr size_t kSystemLoc = 0x58;
 constexpr size_t kSystemName = 0x70;
 constexpr size_t kSystemWormholes = 0xb0;
+
+// DaSc::m_WaypointLock and m_aWaypoints, a QVector<DeWaypoint> (Linux 2.0.9.6). A waypoint begins with the id of its system.
+constexpr size_t kShipWaypointLock = 0xa60;
+constexpr size_t kShipWaypoints = 0xa68;
+
+// The client's pictures of its galaxies, in the order of AuDef::GALAXY. It places its stars by them.
+constexpr const char* kGalaxies[] = {"AndromedaRising", "BlackHole", "Core", "CrownOfOthon", "DyrathonsRetreat", "EdgeOfTheRift", "FallasEmbrace",
+    "FallenLegionsOfMuturon", "HeartOfVictorus", "HouseZanathar", "IndigoSea", "InkarBorderRegion", "MuturonEncounter", "RansuulsFlamingSword", "SevenTen",
+    "ShoresOfHazeron", "ThustrasEye", "VeilOfTargoss", "VreenoxEclipse", "VulcansForge", "MilkyWay"};
+constexpr int kGalaxyPictureDim = 1024; // larger ones are made smaller
+
+constexpr double kReadEvery = 2;      // seconds
+constexpr double kShareOfTime = 1e-7; // for reading the map: a hundredth, from nanoseconds
 
 constexpr uint8_t kInfoExplored = 0x01;
 constexpr uint8_t kInfoEmptySystem = 0x02;
@@ -79,6 +97,12 @@ QString readCStringUtf8(const char (&src)[64])
 }
 
 } // namespace
+
+StarMap::~StarMap()
+{
+    if (m_galaxyLoader.joinable())
+        m_galaxyLoader.join();
+}
 
 void StarMap::setHideUnnamedSystems(bool hide)
 {
@@ -148,11 +172,17 @@ void StarMap::bind(const Binding& game)
     m_bound = (build != nullptr);
     m_isVerifiedClient = label.contains(QLatin1String("2.0.9.1")) || label.contains(QLatin1String("2.0.9.6"));
     m_gpAuGlobal = reinterpret_cast<void**>(game.fn(kGlobalSym));
+    m_parentSector = reinterpret_cast<const void* (*)(const void*)>(game.fn(kParentSectorSym));
+    m_relativeTo = reinterpret_cast<void (*)(const void*, double*, const void*)>(game.fn(kRelativeToSym));
+    m_atomId = build ? game.at().atomId : 0;
+#ifdef __linux__
+    m_knowsWaypoints = label.contains(QLatin1String("2.0.9.6"));
+#endif
     m_galaxyRadius = reinterpret_cast<double (*)(int)>(game.fn(kGalaxyRadiusSym));
     m_galaxyCore = reinterpret_cast<double (*)(int)>(game.fn(kGalaxyCoreSym));
 }
 
-bool StarMap::applyRawStarMapData(const void* starMapData)
+bool StarMap::applyRawStarMapData(const void* starMapData, int onlyGalaxy)
 {
     if (!starMapData)
         return false;
@@ -179,6 +209,10 @@ bool StarMap::applyRawStarMapData(const void* starMapData)
     while (sectorNode && sectorsVisited < kMaxSectorsWalk && uint32_t(parsedStars.size()) < kMaxStars) {
         ++sectorsVisited;
         const uint8_t galaxy = readField<uint8_t>(sectorNode, kSectorGalaxy);
+        if (onlyGalaxy >= 0 && galaxy != onlyGalaxy) {
+            sectorNode = readField<const char*>(sectorNode, 0);
+            continue;
+        }
         double secLoc[3] = {};
         std::memcpy(secLoc, sectorNode + kSectorLoc, sizeof(secLoc));
         const bool secFinite = std::isfinite(secLoc[0]) && std::isfinite(secLoc[1]) && std::isfinite(secLoc[2]);
@@ -264,6 +298,12 @@ bool StarMap::applyRawStarMapData(const void* starMapData)
     for (const ParsedStar& ps : qAsConst(parsedStars))
         nextStars.append(ps.star);
 
+    // By x, so that a wormhole looks only at the few stars near its end: this runs while the game draws.
+    QVector<int> byX(parsedStars.size());
+    for (int i = 0; i < byX.size(); ++i)
+        byX[i] = i;
+    std::sort(byX.begin(), byX.end(), [&](int a, int b) { return parsedStars[a].pos[0] < parsedStars[b].pos[0]; });
+
     // Resolve wormhole destination vectors to matching stars in the same galaxy (<= 0.1 pc per axis).
     QVector<OsmMapLane> nextLanes;
     QSet<uint64_t> seenEdges;
@@ -272,7 +312,9 @@ bool StarMap::applyRawStarMapData(const void* starMapData)
             break;
         double bestDist = 0.03; // 3 * (0.1)^2
         uint32_t bestId = 0;
-        for (const ParsedStar& cand : qAsConst(parsedStars)) {
+        auto near = std::lower_bound(byX.cbegin(), byX.cend(), pw.destPos[0] - 0.1, [&](int i, double x) { return parsedStars[i].pos[0] < x; });
+        for (; near != byX.cend() && parsedStars[*near].pos[0] <= pw.destPos[0] + 0.1; ++near) {
+            const ParsedStar& cand = parsedStars.at(*near);
             if (cand.galaxy != pw.galaxy || cand.star.id == pw.fromId)
                 continue;
             const double dx = std::fabs(cand.pos[0] - pw.destPos[0]);
@@ -329,6 +371,60 @@ bool StarMap::applyRawStarMapData(const void* starMapData)
     return true;
 }
 
+void StarMap::setClientForTest(void** global, const void* (*parentSector)(const void*), void (*relativeTo)(const void*, double[3], const void*), int atomId, bool knowsWaypoints)
+{
+    m_bound = m_isVerifiedClient = true;
+    m_gpAuGlobal = global;
+    m_parentSector = parentSector;
+    m_relativeTo = relativeTo;
+    m_atomId = atomId;
+    m_knowsWaypoints = knowsWaypoints;
+}
+
+void StarMap::setGalaxyPicturesForTest(const QString& folder, double (*radius)(int), double (*core)(int))
+{
+    m_galaxyPictures = folder;
+    m_galaxyRadius = radius;
+    m_galaxyCore = core;
+}
+
+void StarMap::loadGalaxy(int galaxy)
+{
+    if (galaxy < 0 || galaxy >= int(std::size(kGalaxies)) || galaxy == m_galaxyOf || m_isLoadingGalaxy || !m_galaxyRadius || !m_galaxyCore)
+        return;
+    if (m_galaxyLoader.joinable())
+        m_galaxyLoader.join(); // it is done
+    m_galaxyOf = galaxy;
+    const double radius = m_galaxyRadius(galaxy), core = m_galaxyCore(galaxy);
+    {
+        QMutexLocker locked(&m_lock);
+        m_hasGalaxy = false;
+        m_galaxyRgba.clear();
+    }
+    if (!std::isfinite(radius) || !std::isfinite(core) || radius <= 0 || core < 0)
+        return;
+    const QString path = QStringLiteral("%1/%2.png").arg(m_galaxyPictures, QLatin1String(kGalaxies[galaxy]));
+    m_isLoadingGalaxy = true;
+    m_galaxyLoader = std::thread([this, path, radius, core] {
+        QImage picture(path);
+        if (std::max(picture.width(), picture.height()) > kGalaxyPictureDim)
+            picture = picture.scaled(kGalaxyPictureDim, kGalaxyPictureDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        picture = picture.convertToFormat(QImage::Format_RGBA8888); // without gaps between its lines
+        if (!picture.isNull()) {
+            QMutexLocker locked(&m_lock);
+            m_galaxyW = uint32_t(picture.width());
+            m_galaxyH = uint32_t(picture.height());
+            m_radiusPc = float(radius);
+            m_corePc = float(core);
+            m_galaxyRgba = QByteArray(reinterpret_cast<const char*>(picture.constBits()), int(picture.sizeInBytes()));
+            m_hasGalaxy = true;
+            if (m_version != 0 && ++m_version == 0) // so that mods look again
+                m_version = 1;
+        }
+        m_isLoadingGalaxy = false;
+    });
+}
+
 bool StarMap::refreshFromRawDataForTest(const void* starMapData)
 {
     return applyRawStarMapData(starMapData);
@@ -374,6 +470,84 @@ void StarMap::refreshFromClient()
                 m_corePc = float(c);
         }
     }
+}
+
+void StarMap::refreshShip(OsmShip handle, const void* ship, double now)
+{
+    if (!handle || !ship || !m_bound || !m_isVerifiedClient || !m_gpAuGlobal || !m_parentSector || !m_relativeTo || m_atomId <= 0)
+        return;
+    const char* const global = static_cast<const char*>(*m_gpAuGlobal);
+    const void* const sector = m_parentSector(ship);
+    HereEntry entry;
+    bool isKnown = false;
+    if (global && sector) {
+        double inSector[3] = {};
+        m_relativeTo(ship, inSector, sector);
+        const uint32_t sectorId = readField<uint32_t>(static_cast<const char*>(sector), size_t(m_atomId));
+        auto* const mapLock = reinterpret_cast<QReadWriteLock*>(const_cast<char*>(global + kStarMapLockOffset));
+        if (!mapLock->tryLockForRead())
+            return; // the client is writing it: what is known stays
+        int galaxy = -1;
+        const char* node = readField<const char*>(global + kStarMapOffset, kMapBeforeBeginNxt);
+        for (size_t i = 0; node && i < kMaxSectorsWalk; ++i, node = readField<const char*>(node, 0)) {
+            if (readField<uint32_t>(node, kSystemId) != sectorId) // a sector's id lies where a system's does
+                continue;
+            galaxy = readField<uint8_t>(node, kSectorGalaxy);
+            isKnown = true;
+            for (int k = 0; k < 3; ++k) {
+                const double v = readField<double>(node, kSectorLoc + size_t(k) * sizeof(double)) + inSector[k];
+                isKnown = isKnown && std::isfinite(v);
+                entry.at[k] = float(v);
+            }
+            break;
+        }
+        if (isKnown && now >= m_nextRead) {
+            QElapsedTimer took;
+            took.start();
+            applyRawStarMapData(global + kStarMapOffset, galaxy);
+            m_nextRead = now + std::max(kReadEvery, double(took.nsecsElapsed()) * kShareOfTime);
+        }
+        mapLock->unlock();
+        if (isKnown)
+            loadGalaxy(galaxy);
+    }
+
+    // Where the ship is bound for, which the game sends to everyone aboard.
+    QVector<uint32_t> route;
+    bool isRouteRead = false;
+    if (m_knowsWaypoints) {
+        const char* const base = static_cast<const char*>(ship);
+        auto* const lock = reinterpret_cast<QReadWriteLock*>(const_cast<char*>(base + kShipWaypointLock));
+        if (lock->tryLockForRead()) {
+            struct Waypoint
+            {
+                quint32 system, destination;
+                double at[3];
+            };
+            static_assert(sizeof(Waypoint) == 0x20, "not laid out as the client's");
+            const auto& all = *reinterpret_cast<const QVector<Waypoint>*>(base + kShipWaypoints);
+            for (int i = 0; i < all.size() && uint32_t(route.size()) < kMaxRouteStars; ++i)
+                if (all.at(i).system && (route.isEmpty() || route.last() != all.at(i).system))
+                    route.append(all.at(i).system);
+            isRouteRead = true;
+            lock->unlock();
+        }
+    }
+
+    QMutexLocker locked(&m_lock);
+    if (!isRouteRead)
+        route = m_routes.value(handle);
+    entry.selectedStar = route.isEmpty() ? 0 : route.first();
+    // The player is aboard one ship, or one within another: a few handles, and old ones are of no use.
+    if (m_here.size() > 16) {
+        m_here.clear();
+        m_routes.clear();
+    }
+    if (isKnown)
+        m_here.insert(handle, entry);
+    else
+        m_here.remove(handle);
+    m_routes.insert(handle, route);
 }
 
 uint32_t StarMap::version() const

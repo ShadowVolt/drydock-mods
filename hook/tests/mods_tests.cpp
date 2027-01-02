@@ -24,9 +24,11 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QImage>
 #include <QJsonArray>
 #include <QMutex>
 #include <QProcess>
+#include <QReadWriteLock>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
@@ -1524,6 +1526,87 @@ TEST(use_ui_events_and_relaxed_ship_draw_gates)
     loader.shipDraw(1, 2.5, true, false);
     CHECK(g_shipDrawUi == 2 && g_shipDrawActors == 2 && g_shipDrawWorld == 2 && g_shipDrawStorage == 2);
     loader.stop();
+}
+
+TEST(starmap_follows_the_ship)
+{
+    // The client's global object, its map of two sectors in two galaxies, and a ship, laid out as the client's.
+    alignas(16) static char global[0x700] = {}, near1[0xc0] = {}, near2[0xc0] = {}, far1[0xc0] = {}, sectorHere[0x60] = {}, sectorFar[0x60] = {}, ship[0xa80] = {}, sectorAtom[0x40] = {};
+    const auto put = [](char* to, const auto& v) { std::memcpy(to, &v, sizeof v); };
+    const auto putSystem = [&](char* node, const char* next, uint32_t id, double x, const char* name) {
+        put(node, next);
+        put(node + 0x08, id);
+        put(node + 0x58, x);
+        new (node + 0x70) QString(QLatin1String(name));
+    };
+    putSystem(near1, near2, 10u, 1.0, "Here");
+    putSystem(near2, nullptr, 20u, 4.0, "There");
+    putSystem(far1, nullptr, 30u, 1.0, "Elsewhere");
+    const double corner[3] = {100.0, 200.0, 300.0};
+    put(sectorHere, static_cast<const char*>(sectorFar));
+    put(sectorHere + 0x08, 7u);
+    put(sectorHere + 0x18, corner);
+    put(sectorHere + 0x48, static_cast<const char*>(near1));
+    put(sectorFar + 0x08, 8u);
+    sectorFar[0x10] = 3; // another galaxy
+    put(sectorFar + 0x48, static_cast<const char*>(far1));
+    put(global + 0x690 + 0x10, static_cast<const char*>(sectorHere));
+    auto* const mapLock = new (global + 0x6d0) QReadWriteLock;
+    auto* const shipLock = new (ship + 0xa60) QReadWriteLock;
+    struct Waypoint
+    {
+        quint32 system, destination;
+        double at[3];
+    };
+    auto* const waypoints = new (ship + 0xa68) QVector<Waypoint>{{20u, 1u, {}}, {20u, 2u, {}}, {10u, 3u, {}}};
+    put(sectorAtom + 0x10, 7u);
+
+    static void* client = global;
+    static const void* parent = sectorAtom;
+    game::StarMap map;
+    QTemporaryDir pictures;
+    QImage picture(1400, 700, QImage::Format_RGB32);
+    picture.fill(QColor(10, 20, 30));
+    CHECK(picture.save(pictures.filePath(QStringLiteral("AndromedaRising.png"))));
+    map.setGalaxyPicturesForTest(pictures.path(), [](int galaxy) { return 500.0 + galaxy; }, [](int) { return 60.0; });
+    map.setClientForTest(&client, [](const void*) { return parent; }, [](const void*, double at[3], const void*) { at[0] = 1.0; at[1] = 2.0; at[2] = 3.0; }, 0x10, true);
+    float at[3] = {};
+    uint32_t selected = 0, route[4] = {};
+    CHECK(!map.here(5, at, &selected));
+    map.refreshShip(5, ship, 10.0);
+    CHECK(map.version() == 1);
+    CHECK(map.stars(nullptr, 0, 0) == 2); // not the other galaxy's
+    CHECK(map.here(5, at, &selected) && at[0] == 101.f && at[1] == 202.f && at[2] == 303.f && selected == 20u);
+    CHECK(map.route(5, route, 4) == 2 && route[0] == 20u && route[1] == 10u);
+
+    // The picture of the ship's galaxy, made smaller, comes a little later and as a new version.
+    uint32_t w = 0, h = 0;
+    float radius = 0.f, core = 0.f;
+    for (int i = 0; i < 500 && !map.galaxy(&w, &h, &radius, &core, nullptr, 0); ++i)
+        QThread::msleep(10);
+    CHECK(w == 1024 && h == 512 && radius == 500.f && core == 60.f && map.version() == 2);
+    QByteArray rgba(int(w * h * 4), '\0');
+    CHECK(map.galaxy(&w, &h, nullptr, nullptr, reinterpret_cast<uint8_t*>(rgba.data()), uint32_t(rgba.size())));
+    CHECK(rgba.startsWith(QByteArray("\x0a\x14\x1e\xff", 4)) && rgba.endsWith(QByteArray("\x0a\x14\x1e\xff", 4)));
+
+    // While the client writes its map or the route, nothing waits. The ship leaves its sector: no place any more.
+    mapLock->lockForWrite();
+    map.refreshShip(5, ship, 20.0);
+    CHECK(map.here(5, at, &selected));
+    mapLock->unlock();
+    shipLock->lockForWrite();
+    map.refreshShip(5, ship, 30.0);
+    CHECK(map.route(5, route, 4) == 2 && map.here(5, at, &selected) && selected == 20u);
+    shipLock->unlock();
+    parent = nullptr;
+    map.refreshShip(5, ship, 40.0);
+    CHECK(!map.here(5, at, &selected));
+
+    waypoints->~QVector<Waypoint>();
+    shipLock->~QReadWriteLock();
+    mapLock->~QReadWriteLock();
+    for (char* node : {near1, near2, far1})
+        reinterpret_cast<QString*>(node + 0x70)->~QString();
 }
 
 TEST(starmap_raw_traversal_and_wormholes)

@@ -9,7 +9,9 @@
 #include <QMutex>
 #include <QVector>
 
+#include <atomic>
 #include <cstdint>
+#include <thread>
 
 class Binding;
 
@@ -25,6 +27,7 @@ public:
     static constexpr uint32_t kMaxGalaxyBytes = kMaxGalaxyDim * kMaxGalaxyDim * 4u;
 
     StarMap() = default;
+    ~StarMap();
 
     void setHideUnnamedSystems(bool hide);
     void setDataForTest(uint32_t version, QVector<OsmMapStar> stars, QVector<OsmMapLane> lanes);
@@ -37,6 +40,15 @@ public:
     // Non-blocking refresh from the client's AuStarMapData under tryLockForRead().
     // Safe no-op when unbound, on unverified builds, or when gp_AuGlobal is null.
     void refreshFromClient();
+
+    // The ship the player is aboard, on the drawing thread: reads the client's map again when it is time to, and where the ship is in it and is bound for.
+    void refreshShip(OsmShip handle, const void* ship, double now);
+
+    // Test helper: a stand-in for the client, as bind() would find it.
+    void setClientForTest(void** global, const void* (*parentSector)(const void*), void (*relativeTo)(const void*, double[3], const void*), int atomId, bool knowsWaypoints);
+
+    // Test helper: pictures of the galaxies from a folder, and how large the galaxies are.
+    void setGalaxyPicturesForTest(const QString& folder, double (*radius)(int), double (*core)(int));
 
     // Test helper: ingest raw AuStarMapData memory layout (verified 2.0.9.1 / 2.0.9.6 ABI).
     bool refreshFromRawDataForTest(const void* starMapData);
@@ -55,7 +67,11 @@ private:
         uint32_t selectedStar = 0;
     };
 
-    bool applyRawStarMapData(const void* starMapData);
+    // `galaxy`: only the stars of this one; -1 for all.
+    bool applyRawStarMapData(const void* starMapData, int galaxy = -1);
+
+    // Reads the picture of a galaxy in a thread of its own: it is large.
+    void loadGalaxy(int galaxy);
 
     mutable QMutex m_lock;
     bool m_bound = false;
@@ -64,6 +80,11 @@ private:
     void** m_gpAuGlobal = nullptr;
     double (*m_galaxyRadius)(int) = nullptr;
     double (*m_galaxyCore)(int) = nullptr;
+    const void* (*m_parentSector)(const void* atom) = nullptr;
+    void (*m_relativeTo)(const void* atom, double at[3], const void* parent) = nullptr;
+    int m_atomId = 0;
+    bool m_knowsWaypoints = false;
+    double m_nextRead = 0;
     uint32_t m_version = 0;
     uint64_t m_lastDigest = 0;
     QVector<OsmMapStar> m_stars;
@@ -77,6 +98,10 @@ private:
     float m_radiusPc = 0.f;
     float m_corePc = 0.f;
     QByteArray m_galaxyRgba;
+    QString m_galaxyPictures = QStringLiteral(":data"); // the client's own resources
+    int m_galaxyOf = -1; // whose picture it is, or will be; the drawing thread's
+    std::thread m_galaxyLoader;
+    std::atomic<bool> m_isLoadingGalaxy{false};
 };
 
 } // namespace game
