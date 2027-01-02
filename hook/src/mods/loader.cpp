@@ -969,6 +969,8 @@ void Loader::draw(const DaSc* ship, const double pmv[16])
     if (!handle)
         return;
     m_hulls->drawn(handle, ship, design.id);
+    if (m_ships->shipAboard(handle) && std::any_of(m_running.cbegin(), m_running.cend(), [](const auto& mod) { return !mod->isOut && (mod->manifest.uses & UseStarmap); }))
+        m_starmap.refreshShip(handle, ship, now);
     const QVector<draw::Shown> all = shown(handle, design, m_ships->takeEvents(), pmv, now);
     if (!all.isEmpty())
         m_painter.drawAll(all, pmv);
