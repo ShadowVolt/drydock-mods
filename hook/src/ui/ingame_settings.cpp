@@ -19,6 +19,8 @@
 #include <QSaveFile>
 #include <QScrollArea>
 #include <QSet>
+#include <QStackedLayout>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -64,12 +66,14 @@ InGameSettings::~InGameSettings()
 void InGameSettings::install(const QDir& hookDir,
                              std::function<QVector<ModEntry>()> listMods,
                              std::function<QVector<PackEntry>()> listPacks,
-                             std::function<void()> onSettingsSaved)
+                             std::function<void()> onSettingsSaved,
+                             std::function<void(const QString&)> log)
 {
     m_hookDir = hookDir;
     m_listMods = std::move(listMods);
     m_listPacks = std::move(listPacks);
     m_onSettingsSaved = std::move(onSettingsSaved);
+    m_log = std::move(log);
 
     if (!m_installed && QCoreApplication::instance()) {
         QCoreApplication::instance()->installEventFilter(this);
@@ -160,9 +164,23 @@ bool InGameSettings::injectIntoDialog(QWidget* dialog)
         return false;
     }
 
-    QTabWidget* tabs = dialog->findChild<QTabWidget*>();
-    if (!tabs)
-        return false;
+    // The client's dialog has a QTabBar beside a QStackedLayout, whose pages go by the tabs' numbers; a QTabWidget is taken too.
+    auto* tabs = dialog->findChild<QTabWidget*>();
+    QTabBar* bar = nullptr;
+    QStackedLayout* pages = nullptr;
+    if (!tabs) {
+        bar = dialog->findChild<QTabBar*>(QString(), Qt::FindDirectChildrenOnly);
+        const auto stacks = dialog->findChildren<QStackedLayout*>();
+        for (QStackedLayout* stack : stacks)
+            if (bar && stack->parentWidget() == dialog && stack->count() == bar->count())
+                pages = stack;
+        if (!pages) {
+            if (m_log && !m_saidNoTabs)
+                m_log(QStringLiteral("the client's Settings window isn't as expected: it has no Mods tab"));
+            m_saidNoTabs = true;
+            return false;
+        }
+    }
 
     const QVector<ModEntry> entries = m_listMods ? m_listMods() : QVector<ModEntry>{};
     const QVector<PackEntry> packs = m_listPacks ? m_listPacks() : QVector<PackEntry>{};
@@ -202,8 +220,9 @@ bool InGameSettings::injectIntoDialog(QWidget* dialog)
     state->initialOptions = currentOptions;
     state->initialOwners = currentOwners;
 
-    auto* tabRoot = new QWidget(tabs);
+    auto* tabRoot = new QWidget(tabs ? static_cast<QWidget*>(tabs) : dialog);
     tabRoot->setObjectName(QLatin1String(kModsTabObjectName));
+    tabRoot->setCursor(Qt::ArrowCursor); // else it keeps the resize arrows of the client's dialog
     auto* rootLayout = new QVBoxLayout(tabRoot);
 
     auto* scroll = new QScrollArea(tabRoot);
@@ -465,7 +484,12 @@ bool InGameSettings::injectIntoDialog(QWidget* dialog)
         }
     });
 
-    tabs->addTab(tabRoot, QStringLiteral("Mods"));
+    if (tabs) {
+        tabs->addTab(tabRoot, QStringLiteral("Mods"));
+    } else {
+        pages->addWidget(tabRoot);
+        bar->addTab(QStringLiteral("Mods"));
+    }
     dialog->setProperty(kModsTabAddedProp, true);
     return true;
 }

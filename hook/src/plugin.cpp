@@ -855,7 +855,8 @@ private:
             [this] {
                 if (m_loader)
                     m_loader->reloadSettings();
-            });
+            },
+            [this](const QString& line) { log(line); });
 
         // Install optional API 1.1 live engine detours. Failure on any one only disables that feature.
         QStringList hooked, skipped;
