@@ -3,8 +3,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/*', 'fix/*', 'wip/*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,12 +20,17 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       WASI_SDK_VERSION: '25.0'
-      WASI_SDK: ${{ runner.temp }}/wasi-sdk
       WASMTIME_VERSION: 'v52.0.1'
       WASMTIME_SHA256_LINUX: 'a700878350b2bd6ac51396504acb7c5ef89817dd8e72f9e8a7be5888396c65e2'
-      WASMTIME_DIR: ${{ runner.temp }}/wasmtime
     steps:
       - uses: actions/checkout@v4
+
+      - name: Configure tool paths
+        run: |
+          {
+            echo "WASI_SDK=${RUNNER_TEMP}/wasi-sdk"
+            echo "WASMTIME_DIR=${RUNNER_TEMP}/wasmtime"
+          } >> "$GITHUB_ENV"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
