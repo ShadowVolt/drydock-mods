@@ -58,12 +58,13 @@ public:
     void install(const QDir& hookDir,
                  std::function<QVector<ModEntry>()> listMods,
                  std::function<QVector<PackEntry>()> listPacks = {},
-                 std::function<void()> onSettingsSaved = {});
+                 std::function<void()> onSettingsSaved = {},
+                 std::function<void(const QString&)> log = {});
 
     void uninstall();
 
-    // Idempotently injects the "Mods" tab into an AuSettingsDialog's QTabWidget.
-    // Returns true if injected on this call, false if already injected or no QTabWidget was found.
+    // Idempotently injects the "Mods" tab into an AuSettingsDialog: a QTabBar with a QStackedLayout, or a QTabWidget.
+    // Returns true if injected on this call, false if already injected or its tabs weren't found (the log says so, once).
     bool injectIntoDialog(QWidget* dialog);
 
     // Pure JSON merge helper: updates only keys present in `patch`, preserving all unknown keys.
@@ -81,6 +82,8 @@ private:
     std::function<QVector<ModEntry>()> m_listMods;
     std::function<QVector<PackEntry>()> m_listPacks;
     std::function<void()> m_onSettingsSaved;
+    std::function<void(const QString&)> m_log;
+    bool m_saidNoTabs = false;
     bool m_installed = false;
 };
 

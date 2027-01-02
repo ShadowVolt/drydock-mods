@@ -22,16 +22,21 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDialog>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QMutex>
 #include <QProcess>
+#include <QStackedLayout>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUdpSocket>
 #include <QUrl>
+#include <QVBoxLayout>
 
 #include <cmath>
 #include <limits>
@@ -1104,6 +1109,47 @@ TEST(v12_settings_display_owners_hide_unnamed_and_merge)
     CHECK(!mergedObj.value(QStringLiteral("hide_unnamed_systems")).toBool());
     CHECK(mergedObj.value(QStringLiteral("custom_keep")).toObject().value(QStringLiteral("nested")).toInt() == 42);
     CHECK(mergedObj.value(QStringLiteral("off")).toArray() == QJsonArray{QStringLiteral("a")});
+}
+
+TEST(settings_tab_is_added_to_the_clients_dialog_once)
+{
+    QTemporaryDir dir;
+    ui::InGameSettings settings;
+    QStringList said;
+    settings.install(QDir(dir.path()), [] { return QVector<ui::ModEntry>{}; }, {}, {}, [&said](const QString& line) { said << line; });
+
+    // As the client builds it: a tab bar whose number picks the page.
+    QDialog client;
+    auto* bar = new QTabBar(&client);
+    auto* pages = new QStackedLayout;
+    QObject::connect(bar, &QTabBar::currentChanged, pages, &QStackedLayout::setCurrentIndex);
+    for (const char* name : {"Overlay", "Comm", "Program"}) {
+        pages->addWidget(new QWidget(&client));
+        bar->addTab(QLatin1String(name));
+    }
+    auto* layout = new QVBoxLayout(&client);
+    layout->addWidget(bar);
+    layout->addLayout(pages);
+    CHECK(settings.injectIntoDialog(&client));
+    CHECK(!settings.injectIntoDialog(&client));
+    CHECK(bar->count() == 4 && pages->count() == 4 && bar->tabText(3) == QLatin1String("Mods"));
+    bar->setCurrentIndex(3);
+    CHECK(pages->currentWidget() == client.findChild<QWidget*>(QStringLiteral("drydockModsTab")));
+    bar->setCurrentIndex(1);
+    CHECK(pages->currentIndex() == 1);
+
+    QDialog other;
+    auto* tabs = new QTabWidget(&other);
+    tabs->addTab(new QWidget, QStringLiteral("Program"));
+    CHECK(settings.injectIntoDialog(&other) && tabs->count() == 2);
+
+    // Pages that don't go by the tabs are left alone.
+    QDialog uneven;
+    auto* lone = new QTabBar(&uneven);
+    lone->addTab(QStringLiteral("Program"));
+    CHECK(said.isEmpty());
+    CHECK(!settings.injectIntoDialog(&uneven) && !settings.injectIntoDialog(&uneven) && lone->count() == 1 && said.size() == 1);
+    settings.uninstall();
 }
 
 TEST(v12_host_wires_all_18_slots_gating_and_folder_privacy)
