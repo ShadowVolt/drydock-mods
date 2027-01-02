@@ -22,6 +22,10 @@ namespace game {
 class PlayerInput
 {
 public:
+    // DaPerson::m_Pos sits at the body pivot/hip (c_OriginAtHead == 0, dacreature.cpp:61,8327); eyes sit ~2.5 ft above pivot.
+    static constexpr double kEyeHeightFt = 2.5;
+    static constexpr double kMaxFirstPersonEyeOffsetFt = 3.5;
+
     using UiEventFn = std::function<void(uint32_t kind, uint32_t actorId, uint32_t choice)>;
     using UiOwnedEventFn = std::function<void(const QString& ownerMod, uint32_t kind, uint32_t actorId, uint32_t choice)>;
 
@@ -56,8 +60,10 @@ public:
 
     uint32_t playerView(OsmPlayerView* out) const;
     void onRenderInteractPrompt(void* designerView);
-    void onUpdateInteract(void* designerView, void* person, void* inputs, const void* targetId,
-                          uint32_t context, bool canInteract, const void* loc, int mode);
+    // Where the player stands in the ship, building or world: 16 numbers column by column, or null for nowhere (open space).
+    void setPlace(uint32_t frameKind, uint32_t frameHandle, const double* pose);
+    // Exact camera modelview matrix (column-major, P_eye = M * P_local) for the active frame so eye/look include camera pitch.
+    void setCameraFrame(uint32_t frameKind, uint32_t frameHandle, const double* modelColMajor);
 
     // Event-filter lifecycle and state update helpers (thread-safe, headless-testable).
     void installEventFilterOn(QObject* view);
@@ -90,16 +96,12 @@ private:
     class KeyFilter;
 
     bool readStockPrompt(const void* designerView, bool* outIsEmpty) const;
-    void readPersonPose(const void* person);
     bool handleKeyEvent(int qtKey, bool isAutoRepeat);
 
     mutable QMutex m_lock;
     bool m_bound = false;
     int m_interactPromptLockOffset = 0;
     int m_interactPromptOffset = 0;
-    int m_atomPosLockOffset = 0;
-    int m_atomPosMatrixOffset = 0;
-    int m_atomParentIdOffset = 0;
 
     draw::NpcHud* m_hud = nullptr;
     UiEventFn m_emitUiEvent;
@@ -108,6 +110,11 @@ private:
 
     bool m_hasView = false;
     OsmPlayerView m_view = {};
+    bool m_hasCameraFrame = false;
+    uint32_t m_camFrameKind = 0u;
+    uint32_t m_camFrameHandle = 0u;
+    float m_camEye[3] = {};
+    float m_camLook[3] = {};
     bool m_inCombat = false;
     bool m_modalUiOpen = false;
 

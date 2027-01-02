@@ -538,7 +538,7 @@ test('CLI convert-glb converts in-memory GLB to valid .osmm v2 + .osma with norm
 
     execFileSync(
       process.execPath,
-      [SDK_CLI, 'convert-glb', glbPath, '--out', osmmPath, '--anims', animsDir],
+      [SDK_CLI, 'convert-glb', glbPath, '--out', osmmPath, '--anims', animsDir, '--up', 'z', '--scale', '1'],
       { encoding: 'utf8' },
     );
 
@@ -927,7 +927,7 @@ test('Fix Round 1: parent-after-child reordering, node.matrix TRS, STEP and CUBI
     const gltfPath = path.join(tmp, 'reorder.gltf');
     const osmmPath = path.join(tmp, 'reorder.osmm');
     fs.writeFileSync(gltfPath, JSON.stringify(gltf));
-    convertGlb(gltfPath, osmmPath);
+    convertGlb(gltfPath, osmmPath, { up: 'z', scale: 1 });
 
     const rig = decodeOsmm(fs.readFileSync(osmmPath));
     assert.equal(rig.joints[0].name, 'parent');

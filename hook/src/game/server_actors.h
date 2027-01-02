@@ -17,6 +17,8 @@ class Binding;
 
 namespace game {
 
+struct WorldShape;
+
 struct ServerActorSnapshot
 {
     uint32_t atomId = 0;
@@ -83,6 +85,8 @@ public:
     static QVector<OsmServerActor> filterServerActors(const QVector<ServerActorSnapshot>& all, const VisibilityContext& ctx);
     // Clip-space frustum test against a 16-element column-major VP matrix; fails closed when vpColMajor is null.
     static bool isPointInClipFrustum(const double* vpColMajor, const float pos[3]);
+    // The turn about the local up of somebody at `place` who faces `forward`: forward = -sin(yaw) * east + cos(yaw) * north.
+    static float yawAbout(const WorldShape& shape, const double place[3], const double forward[3]);
     // Calls an AuId-returning getter using Itanium C++ ABI hidden first sret pointer.
     static uint32_t queryOrderTargetId(void (*orderTargetFn)(uint32_t* sret, const void* self), const void* npc);
 
@@ -134,8 +138,9 @@ private:
     void (*m_atomLocationFn)(void* sretPoint, const void* self) = nullptr;
     void (*m_atomRotationFn)(void* sretPoint, const void* self) = nullptr;
     void (*m_listSubatomsFn)(const void* self, void* atomList) = nullptr;
-    void (*m_lockEtheriumDeleteFn)() = nullptr;
-    void (*m_unlockEtheriumDeleteFn)() = nullptr;
+    void (*m_sphereLocOfLLFn)(void* sretPoint, const void* world, const void* ll) = nullptr;
+    void (*m_ringLocOfLLFn)(void* sretPoint, const void* world, const void* ll) = nullptr;
+    QHash<quintptr, bool> m_isPersonClass; // by table of virtual functions; of the drawing thread alone
     DynamicCastFn m_dynamicCastFn = nullptr;
     const void* m_atomTypeInfo = nullptr;
     const void* m_personTypeInfo = nullptr;
@@ -148,7 +153,7 @@ private:
     quintptr m_npcVtbl = 0;
     quintptr m_worldGlobeVtbl = 0;
     quintptr m_worldRingVtbl = 0;
-    quintptr m_worldSphereVtbl = 0;
+    quintptr m_worldGasVtbl = 0;
     quintptr m_bdVtbl = 0;
     quintptr m_scVtbl = 0;
 

@@ -83,6 +83,7 @@ public:
 
     const OsmHost* table() const { return &m_table; }
     const OsmNative* native() const { return &m_native; }
+    static void reportWasmOver(void* hostSelf, uint32_t kind, const char* call, const char* limit);
 
     // Which displays the mod may ask about and draw on, and the ship (or building) each is in.
     void opened(OsmDisplay display, OsmShip ship, OsmBuilding building = 0, const float at[3] = nullptr, const float fwd[3] = nullptr);
@@ -100,6 +101,10 @@ public:
     const draw::Scene* shipSceneOf(OsmShip ship) const;
     uint32_t paceOf(OsmDisplay display) const; // osm_pace: times a second
     uint32_t shipPaceOf(OsmShip ship) const;   // osm_ship_pace: times a second
+
+    // The actors in this mod's last batch for a frame, and the end of a ship or building that the game no longer shows.
+    uint32_t submittedTo(uint32_t frameKind, uint32_t frameHandle) const;
+    void forgetFrame(uint32_t frameKind, uint32_t frameHandle);
 
 private:
     struct Calls;
@@ -137,10 +142,11 @@ private:
         float at[3] = {};
         float fwd[3] = {0.f, 1.f, 0.f};
     };
-    mutable QMutex m_lock; // m_displays, m_shipPaces, m_said
+    mutable QMutex m_lock; // m_displays, m_shipPaces, m_said, m_submitted
     QHash<OsmDisplay, Place> m_displays;
     QHash<OsmShip, uint32_t> m_shipPaces;
     QSet<QString> m_said;
+    QHash<uint64_t, uint32_t> m_submitted; // by frame kind << 32 | handle
 
     std::atomic<uint32_t> m_inside{0};
 

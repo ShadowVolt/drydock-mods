@@ -148,10 +148,19 @@ void Soundscape::updateAmbientBed(uint32_t frame_kind,
                                   : (is_quiet_room ? (kDefaultAmbientGain * kQuietRoomGainScale)
                                                    : kDefaultAmbientGain);
 
+    bool moved_too_far = false;
+    if (desired == BedPlaza && at && m_hasBedPos) {
+        const float dx = at[0] - m_bedPos[0];
+        const float dy = at[1] - m_bedPos[1];
+        const float dz = at[2] - m_bedPos[2];
+        moved_too_far = (dx * dx + dy * dy + dz * dz) > (kPlazaMoveRestartFt * kPlazaMoveRestartFt);
+    }
+
     if (m_bedVoice != 0u &&
         m_activeBed == desired &&
         m_bedFrameKind == frame_kind &&
-        m_bedFrameHandle == frame_handle) {
+        m_bedFrameHandle == frame_handle &&
+        !moved_too_far) {
         if (std::fabs(m_bedGain - target_gain) > 0.005f) {
             hostSoundSet(m_bedVoice, target_gain, 1.0f);
             m_bedGain = target_gain;
@@ -186,8 +195,10 @@ void Soundscape::updateAmbientBed(uint32_t frame_kind,
     if (snd == 0u) return;
 
     evictForNewVoice();
-    static constexpr float kZero[3] = { 0.0f, 0.0f, 0.0f };
-    const uint32_t voice = hostSoundPlayIn(snd, frame_kind, frame_handle, at ? at : kZero, target_gain, 1.0f, 1u);
+    // Ship and cantina beds play non-positional (at == nullptr) so they stay even across a large ship;
+    // outdoor plaza beds stay positional near the crowd and restart when the listener moves > 80 ft.
+    const float* play_at = (desired == BedPlaza) ? at : nullptr;
+    const uint32_t voice = hostSoundPlayIn(snd, frame_kind, frame_handle, play_at, target_gain, 1.0f, 1u);
     if (voice == 0u) return;
 
     m_bedVoice = voice;
@@ -195,6 +206,14 @@ void Soundscape::updateAmbientBed(uint32_t frame_kind,
     m_bedFrameKind = frame_kind;
     m_bedFrameHandle = frame_handle;
     m_bedGain = target_gain;
+    if (play_at) {
+        m_bedPos[0] = play_at[0];
+        m_bedPos[1] = play_at[1];
+        m_bedPos[2] = play_at[2];
+        m_hasBedPos = true;
+    } else {
+        m_hasBedPos = false;
+    }
     m_voices.push_back({ voice, snd, true, m_nextSeq++, target_gain, 1.0f });
 }
 
@@ -263,6 +282,7 @@ void Soundscape::stopAmbientBedForFrame(uint32_t frame_kind) {
     m_bedFrameKind = 0u;
     m_bedFrameHandle = 0u;
     m_bedGain = 0.0f;
+    m_hasBedPos = false;
 }
 
 void Soundscape::stopAllVoices() {
@@ -273,6 +293,7 @@ void Soundscape::stopAllVoices() {
     m_bedVoice = 0u;
     m_activeBed = BedNone;
     m_bedGain = 0.0f;
+    m_hasBedPos = false;
 }
 
 void Soundscape::shutdown() {

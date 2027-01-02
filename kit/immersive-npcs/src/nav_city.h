@@ -183,7 +183,7 @@ public:
                                     const float from_pos[3],
                                     const float toward_xyz[3],
                                     float out_pos[3]);
-    const ShipNavData* getOrBuildInteriorNav(OsmBuilding building);
+    const ShipNavData* getOrBuildInteriorNav(OsmBuilding building, double now_s = -1.0);
 
 private:
     const DomainGrid* findDomainLocked(const NavDomainKey& key) const;
@@ -207,7 +207,17 @@ private:
     std::vector<DomainGrid> m_domains;
     std::unordered_map<NavDomainKey, uint32_t, NavDomainKeyHash> m_domainIndex;
     std::vector<DomainLink> m_links;
+    struct InteriorMeta {
+        double last_probe_s = -1.0e30;
+        uint32_t raw_rooms = 0;
+        uint32_t raw_edges = 0;
+        uint32_t raw_spots = 0;
+        uint32_t raw_tagged = 0;
+        bool probed = false;
+    };
+
     std::unordered_map<OsmBuilding, ShipNavData> m_interiorCache;
+    std::unordered_map<OsmBuilding, InteriorMeta> m_interiorMeta;
 };
 
 } // namespace npc

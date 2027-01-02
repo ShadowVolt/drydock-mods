@@ -237,6 +237,9 @@ void getScheduleTable(const RoutineProfile& prof,
         case ShiftKind::PassengerCycle:
             out_blocks = kPassengerBlocks;
             out_count = sizeof(kPassengerBlocks) / sizeof(kPassengerBlocks[0]);
+            // Stagger passengers & station visitors across 3 8-hour phase offsets so
+            // ships/stations never have 100% of visitors asleep at the same clock hour.
+            out_phase_shift_h = static_cast<float>(prof.watch_idx % 3u) * 8.0f;
             return;
         case ShiftKind::DayShift:
             out_blocks = kCityDayBlocks;
@@ -421,7 +424,7 @@ RoutineProfile RoutinePlanner::assignShipProfile(
         prof.watch_idx = static_cast<uint8_t>(role_ordinal % 3u);
         prof.shift = ShiftKind::DroidCycle;
     } else if (role == NpcRole::Passenger || role == NpcRole::MooredVisitor) {
-        prof.watch_idx = 0u;
+        prof.watch_idx = static_cast<uint8_t>(role_ordinal % 3u);
         prof.shift = ShiftKind::PassengerCycle;
     } else {
         prof.watch_idx = static_cast<uint8_t>(role_ordinal % 3u);

@@ -84,9 +84,6 @@ void PlayerInput::bind(const Binding& game)
     m_bound = game.build() != nullptr;
     m_interactPromptLockOffset = at.designerInteractPromptLock > 0 ? at.designerInteractPromptLock : 0;
     m_interactPromptOffset = at.designerInteractPrompt > 0 ? at.designerInteractPrompt : 0;
-    m_atomPosLockOffset = at.atomPosLock > 0 ? at.atomPosLock : 0;
-    m_atomPosMatrixOffset = at.atomPosMatrix > 0 ? at.atomPosMatrix : 0;
-    m_atomParentIdOffset = at.atomParentId > 0 ? at.atomParentId : 0;
     m_hasStockPromptState = false;
     m_lastStockPromptEmpty = false;
 }
@@ -98,11 +95,13 @@ void PlayerInput::clearBinding()
     m_bound = false;
     m_interactPromptLockOffset = 0;
     m_interactPromptOffset = 0;
-    m_atomPosLockOffset = 0;
-    m_atomPosMatrixOffset = 0;
-    m_atomParentIdOffset = 0;
     m_hasView = false;
     m_view = {};
+    m_hasCameraFrame = false;
+    m_camFrameKind = 0u;
+    m_camFrameHandle = 0u;
+    std::memset(m_camEye, 0, sizeof(m_camEye));
+    std::memset(m_camLook, 0, sizeof(m_camLook));
     m_inCombat = false;
     m_modalUiOpen = false;
     m_hasStockPromptState = false;
@@ -237,63 +236,98 @@ bool PlayerInput::readStockPrompt(const void* designerView, bool* outIsEmpty) co
     return true;
 }
 
-void PlayerInput::readPersonPose(const void* person)
+void PlayerInput::setPlace(uint32_t frameKind, uint32_t frameHandle, const double* pose)
 {
-    if (!person)
+    QMutexLocker locker(&m_lock);
+    m_view = {};
+    m_view.size = uint32_t(sizeof(OsmPlayerView));
+    m_hasView = pose != nullptr && frameKind != 0u;
+    if (!m_hasView) {
+        m_hasCameraFrame = false;
+        m_camFrameKind = 0u;
+        m_camFrameHandle = 0u;
         return;
-    int posLockOff = 0;
-    int posMatOff = 0;
-    int parentIdOff = 0;
-    {
-        QMutexLocker locker(&m_lock);
-        if (!m_bound)
-            return;
-        posLockOff = m_atomPosLockOffset;
-        posMatOff = m_atomPosMatrixOffset;
-        parentIdOff = m_atomParentIdOffset;
     }
-    if (posLockOff <= 0 || posMatOff <= 0)
-        return;
+    if (m_hasCameraFrame && (m_camFrameKind != frameKind || m_camFrameHandle != frameHandle)) {
+        m_hasCameraFrame = false;
+        m_camFrameKind = 0u;
+        m_camFrameHandle = 0u;
+    }
+    m_view.parent_kind = frameKind;
+    m_view.parent_handle = frameHandle;
+    const double* const forward = pose + 4;
+    const double* const up = pose + 8;
+    const double fl = std::sqrt(forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]);
+    const double ul = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    for (int i = 0; i < 3; ++i) {
+        const double u = ul > 1e-6 ? up[i] / ul : (i == 2 ? 1.0 : 0.0);
+        m_view.pos[i] = float(pose[12 + i]);
+        m_view.eye[i] = float(pose[12 + i] + u * kEyeHeightFt);
+        m_view.look[i] = fl > 1e-6 ? float(forward[i] / fl) : (i == 1 ? 1.f : 0.f);
+    }
+    if (m_hasCameraFrame && m_camFrameKind == frameKind && m_camFrameHandle == frameHandle) {
+        const double dx = double(m_camEye[0]) - double(m_view.eye[0]);
+        const double dy = double(m_camEye[1]) - double(m_view.eye[1]);
+        const double dz = double(m_camEye[2]) - double(m_view.eye[2]);
+        if (dx * dx + dy * dy + dz * dz <= kMaxFirstPersonEyeOffsetFt * kMaxFirstPersonEyeOffsetFt)
+            std::copy_n(m_camEye, 3, m_view.eye);
+        std::copy_n(m_camLook, 3, m_view.look);
+    }
+}
 
-    const auto* base = static_cast<const char*>(person);
-    double c16[16] = {};
-    {
-        auto* rwLock = reinterpret_cast<QReadWriteLock*>(const_cast<char*>(base + posLockOff));
-        QReadLocker readGuard(rwLock);
-        std::memcpy(c16, base + posMatOff, sizeof(c16));
+void PlayerInput::setCameraFrame(uint32_t frameKind, uint32_t frameHandle, const double* modelColMajor)
+{
+    QMutexLocker locker(&m_lock);
+    if (!modelColMajor || frameKind == 0u) {
+        if (m_hasCameraFrame && (frameKind == 0u || (m_camFrameKind == frameKind && m_camFrameHandle == frameHandle))) {
+            m_hasCameraFrame = false;
+            m_camFrameKind = 0u;
+            m_camFrameHandle = 0u;
+        }
+        return;
     }
     for (int i = 0; i < 16; ++i) {
-        if (!std::isfinite(c16[i]))
+        if (!std::isfinite(modelColMajor[i]))
             return;
     }
+    if (std::fabs(modelColMajor[3]) >= 1e-6 || std::fabs(modelColMajor[7]) >= 1e-6 ||
+        std::fabs(modelColMajor[11]) >= 1e-6 || std::fabs(modelColMajor[15] - 1.0) >= 1e-6)
+        return;
 
-    uint32_t parentId = 0u;
-    if (parentIdOff > 0)
-        std::memcpy(&parentId, base + parentIdOff, sizeof(parentId));
+    const double lx = -modelColMajor[2];
+    const double ly = -modelColMajor[6];
+    const double lz = -modelColMajor[10];
+    const double lookLen = std::sqrt(lx * lx + ly * ly + lz * lz);
+    if (!(lookLen > 1e-6) || !std::isfinite(lookLen))
+        return;
 
-    const double fx = c16[4], fy = c16[5], fz = c16[6];
-    const double ux = c16[8], uy = c16[9], uz = c16[10];
-    const double fl = std::sqrt(fx * fx + fy * fy + fz * fz);
-    const double ul = std::sqrt(ux * ux + uy * uy + uz * uz);
+    const double ex = -(modelColMajor[0] * modelColMajor[12] + modelColMajor[1] * modelColMajor[13] + modelColMajor[2] * modelColMajor[14]);
+    const double ey = -(modelColMajor[4] * modelColMajor[12] + modelColMajor[5] * modelColMajor[13] + modelColMajor[6] * modelColMajor[14]);
+    const double ez = -(modelColMajor[8] * modelColMajor[12] + modelColMajor[9] * modelColMajor[13] + modelColMajor[10] * modelColMajor[14]);
+    if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez))
+        return;
 
-    QMutexLocker locker(&m_lock);
-    m_view.size = uint32_t(sizeof(OsmPlayerView));
-    m_view.parent_handle = parentId;
-    m_view.pos[0] = float(c16[12]);
-    m_view.pos[1] = float(c16[13]);
-    m_view.pos[2] = float(c16[14]);
-    const float upX = ul > 1e-6 ? float(ux / ul) : 0.f;
-    const float upY = ul > 1e-6 ? float(uy / ul) : 0.f;
-    const float upZ = ul > 1e-6 ? float(uz / ul) : 1.f;
-    m_view.eye[0] = m_view.pos[0] + upX * 5.2f;
-    m_view.eye[1] = m_view.pos[1] + upY * 5.2f;
-    m_view.eye[2] = m_view.pos[2] + upZ * 5.2f;
-    if (fl > 1e-6) {
-        m_view.look[0] = float(fx / fl);
-        m_view.look[1] = float(fy / fl);
-        m_view.look[2] = float(fz / fl);
+    m_hasCameraFrame = true;
+    m_camFrameKind = frameKind;
+    m_camFrameHandle = frameHandle;
+    m_camEye[0] = float(ex);
+    m_camEye[1] = float(ey);
+    m_camEye[2] = float(ez);
+    m_camLook[0] = float(lx / lookLen);
+    m_camLook[1] = float(ly / lookLen);
+    m_camLook[2] = float(lz / lookLen);
+
+    if (m_hasView && m_view.parent_kind == frameKind && m_view.parent_handle == frameHandle) {
+        // Match DaCreature::SightTargetInSight (dacreature.cpp:3914-3915): in 3rd-person or zoomed-back views,
+        // the camera pulls behind and above the head without pitching down, so keep eye anchored at the head
+        // while still using the camera's exact pitched look direction.
+        const double dx = double(m_camEye[0]) - double(m_view.eye[0]);
+        const double dy = double(m_camEye[1]) - double(m_view.eye[1]);
+        const double dz = double(m_camEye[2]) - double(m_view.eye[2]);
+        if (dx * dx + dy * dy + dz * dz <= kMaxFirstPersonEyeOffsetFt * kMaxFirstPersonEyeOffsetFt)
+            std::copy_n(m_camEye, 3, m_view.eye);
+        std::copy_n(m_camLook, 3, m_view.look);
     }
-    m_hasView = true;
 }
 
 void PlayerInput::onRenderInteractPrompt(void* designerView)
@@ -313,28 +347,6 @@ void PlayerInput::onRenderInteractPrompt(void* designerView)
         m_hasStockPromptState = validRead;
         m_lastStockPromptEmpty = validRead && isEmpty;
     }
-    evaluateAutoDismiss();
-}
-
-void PlayerInput::onUpdateInteract(void* designerView, void* person, void* /*inputs*/, const void* /*targetId*/,
-                                   uint32_t /*context*/, bool /*canInteract*/, const void* /*loc*/, int /*mode*/)
-{
-    bool bound = false;
-    {
-        QMutexLocker locker(&m_lock);
-        bound = m_bound;
-    }
-    if (bound && designerView && QCoreApplication::instance())
-        installEventFilterOn(static_cast<QObject*>(designerView));
-
-    bool isEmpty = false;
-    const bool validRead = readStockPrompt(designerView, &isEmpty);
-    {
-        QMutexLocker locker(&m_lock);
-        m_hasStockPromptState = validRead;
-        m_lastStockPromptEmpty = validRead && isEmpty;
-    }
-    readPersonPose(person);
     evaluateAutoDismiss();
 }
 

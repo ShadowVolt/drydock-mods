@@ -5,6 +5,7 @@
 #include "core/binding.h"
 #include "names.h"
 #include "os/os.h"
+#include "world_nav.h"
 
 #include <QList>
 #include <QMutexLocker>
@@ -112,21 +113,6 @@ struct QStringSretActor
     QString* ptr() { return reinterpret_cast<QString*>(storage); }
 };
 
-struct EtheriumDeleteGuardActor
-{
-    void (*unlock)() = nullptr;
-    EtheriumDeleteGuardActor(void (*lockFn)(), void (*unlockFn)()) : unlock(lockFn && unlockFn ? unlockFn : nullptr)
-    {
-        if (lockFn && unlockFn)
-            lockFn();
-    }
-    ~EtheriumDeleteGuardActor()
-    {
-        if (unlock)
-            unlock();
-    }
-};
-
 } // namespace
 
 bool isClientSideAmbientWalker(const ServerActorSnapshot& snap)
@@ -177,8 +163,8 @@ void ServerActors::bind(const Binding& game)
     m_atomLocationFn = reinterpret_cast<void (*)(void*, const void*)>(game.fn(names::kAtomLocation));
     m_atomRotationFn = reinterpret_cast<void (*)(void*, const void*)>(game.fn(names::kAtomRotation));
     m_listSubatomsFn = reinterpret_cast<void (*)(const void*, void*)>(game.fn(names::kListSubatoms));
-    m_lockEtheriumDeleteFn = reinterpret_cast<void (*)()>(game.fn(names::kClientLockEtheriumDelete));
-    m_unlockEtheriumDeleteFn = reinterpret_cast<void (*)()>(game.fn(names::kClientUnlockEtheriumDelete));
+    m_sphereLocOfLLFn = reinterpret_cast<LocOfLLFn>(game.fn(names::kSphereLocOfLL));
+    m_ringLocOfLLFn = reinterpret_cast<LocOfLLFn>(game.fn(names::kRingLocOfLL));
 #ifdef __linux__
     m_dynamicCastFn = reinterpret_cast<DynamicCastFn>(dlsym(RTLD_DEFAULT, "__dynamic_cast"));
 #else
@@ -194,7 +180,7 @@ void ServerActors::bind(const Binding& game)
     m_npcVtbl = game.table(names::kNpcTable);
     m_worldGlobeVtbl = game.table(names::kWorldGlobeTable);
     m_worldRingVtbl = game.table(names::kWorldRingSectionTable);
-    m_worldSphereVtbl = game.table(names::kWorldSphereTable);
+    m_worldGasVtbl = game.table(names::kWorldGasGiantTable);
     m_bdVtbl = game.table(names::kBdTable);
     m_scVtbl = game.table(game::kScTable);
 }
@@ -266,6 +252,19 @@ bool ServerActors::isPointInClipFrustum(const double* vpColMajor, const float po
     if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(cw) || cw <= 0.0)
         return false;
     return std::fabs(cx) <= cw && std::fabs(cy) <= cw && std::fabs(cz) <= cw;
+}
+
+float ServerActors::yawAbout(const WorldShape& shape, const double place[3], const double forward[3])
+{
+    double north[3], east[3], up[3];
+    shape.compass(place, north, east, up);
+    double toEast = 0.0, toNorth = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        toEast += forward[i] * east[i];
+        toNorth += forward[i] * north[i];
+    }
+    const double yaw = std::atan2(-toEast, toNorth);
+    return std::isfinite(yaw) ? float(yaw) : 0.f;
 }
 
 uint32_t ServerActors::queryOrderTargetId(void (*orderTargetFn)(uint32_t* sret, const void* self), const void* npc)
@@ -399,7 +398,7 @@ bool ServerActors::readNpcSnapshot(const void* npc, ServerActorSnapshot* out) co
             const quintptr vptr = *reinterpret_cast<const quintptr*>(parent);
             const bool isWorld = (m_worldGlobeVtbl && vptr == m_worldGlobeVtbl) ||
                                  (m_worldRingVtbl && vptr == m_worldRingVtbl) ||
-                                 (m_worldSphereVtbl && vptr == m_worldSphereVtbl);
+                                 (m_worldGasVtbl && vptr == m_worldGasVtbl);
             if (m_bdVtbl && vptr == m_bdVtbl)
                 s.inBuilding = true;
             else if (m_scVtbl && vptr == m_scVtbl)
@@ -490,8 +489,7 @@ void ServerActors::refreshLive(const void* containerAtom, uint32_t parentKind, u
             return;
     }
 
-    // Never hold m_lock across EtheriumDeleteLock or OpenShores calls.
-    const EtheriumDeleteGuardActor ethGuard(m_lockEtheriumDeleteFn, m_unlockEtheriumDeleteFn);
+    // Never hold m_lock across OpenShores calls. The view holds its scene lock while it draws: nothing it shows is deleted meanwhile.
     const Offsets& at = m_game->at();
     const uint32_t parentAtomId = at.atomId ? ship::readAt<uint32_t>(containerAtom, at.atomId) : 0u;
 
@@ -523,6 +521,13 @@ void ServerActors::refreshLive(const void* containerAtom, uint32_t parentKind, u
         }
         return false;
     };
+
+    WorldShape shape; // flat in a ship and in a building
+    if (parentKind == OSM_FRAME_WORLD) {
+        const quintptr table = *static_cast<const quintptr*>(containerAtom);
+        shape = worldShapeOf(containerAtom, table == m_worldGlobeVtbl ? 1u : table == m_worldRingVtbl ? 2u : table == m_worldGasVtbl ? 3u : 0u,
+                             m_sphereLocOfLLFn, m_ringLocOfLLFn);
+    }
 
     float refPos[3] = {};
     bool hasRefPos = false;
@@ -573,8 +578,7 @@ void ServerActors::refreshLive(const void* containerAtom, uint32_t parentKind, u
                 s->pos[1] = float(c16[13]);
                 s->pos[2] = float(c16[14]);
             }
-            if (std::isfinite(c16[4]) && std::isfinite(c16[5]))
-                s->yaw = float(std::atan2(-c16[4], c16[5]));
+            s->yaw = yawAbout(shape, c16 + 12, c16 + 4);
         } else if (m_atomLocationFn) {
             ship::Point loc = {};
             m_atomLocationFn(&loc, actor);
@@ -602,11 +606,16 @@ void ServerActors::refreshLive(const void* containerAtom, uint32_t parentKind, u
     };
 
     for (void* child : qAsConst(children)) {
-        if (!child || uint32_t(collected.size()) >= kMaxActors)
+        if (uint32_t(collected.size()) >= kMaxActors)
             break;
-        const bool isNpc = probeNpcVptrGuarded(child, m_npcVtbl);
-        bool isPerson = false;
-        if (!isNpc && m_dynamicCastFn && m_atomTypeInfo && m_personTypeInfo) {
+        if (!child)
+            continue;
+        const quintptr table = *static_cast<const quintptr*>(child);
+        const bool isNpc = m_npcVtbl && table == m_npcVtbl;
+        // A city has hundreds of buildings and people of a few classes: each class is asked once whether it is a person.
+        const auto known = m_isPersonClass.constFind(table);
+        bool isPerson = known != m_isPersonClass.constEnd() && known.value();
+        if (!isNpc && known == m_isPersonClass.constEnd() && m_dynamicCastFn && m_atomTypeInfo && m_personTypeInfo) {
             struct CastCtx
             {
                 DynamicCastFn fn;
@@ -622,6 +631,7 @@ void ServerActors::refreshLive(const void* containerAtom, uint32_t parentKind, u
                 }, &cctx, &fault)) {
                 isPerson = (cctx.out != nullptr);
             }
+            m_isPersonClass.insert(table, isPerson);
         }
         if (!isNpc && !isPerson)
             continue;

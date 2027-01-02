@@ -12,23 +12,25 @@ const wrong = [];
 const kb = (file) => `${(statSync(join(folder, file)).size / 1024).toFixed(1)} KB`;
 const said = [];
 
-const dump = execFileSync('objdump', ['-p', join(folder, mod.native)], { encoding: 'utf8', maxBuffer: 1 << 26 });
-const dlls = [...dump.matchAll(/DLL Name: (\S+)/g)].map((m) => m[1].toLowerCase());
-const mixes = mod.uses.includes('mixins');
-if (!mixes) for (const d of dlls) if (d !== 'kernel32.dll' && d !== 'msvcrt.dll') wrong.push(`${mod.native} needs ${d}`);
-const names = dump.slice(dump.indexOf('[Ordinal/Name Pointer] Table')).split('\n').slice(1).map((l) => /^\s*\[\s*\d+\](?:\s+\+base\[\s*\d+\])?(?:\s+[0-9a-f]{4})?\s+(\S+)/.exec(l)?.[1]).filter(Boolean);
-const own = ['osm_mod_entry', ...(mixes ? ['osm_mod_native'] : [])];
-if (names.length !== own.length || !own.every((n) => names.includes(n))) wrong.push(`${mod.native} exports ${names.join(', ') || 'nothing'}, not ${own.join(', ')}`);
-said.push(`${mod.native} ${kb(mod.native)}`);
+if (mod.native) {
+  const dump = execFileSync('objdump', ['-p', join(folder, mod.native)], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  const dlls = [...dump.matchAll(/DLL Name: (\S+)/g)].map((m) => m[1].toLowerCase());
+  const mixes = mod.uses.includes('mixins');
+  if (!mixes) for (const d of dlls) if (d !== 'kernel32.dll' && d !== 'msvcrt.dll') wrong.push(`${mod.native} needs ${d}`);
+  const names = dump.slice(dump.indexOf('[Ordinal/Name Pointer] Table')).split('\n').slice(1).map((l) => /^\s*\[\s*\d+\](?:\s+\+base\[\s*\d+\])?(?:\s+[0-9a-f]{4})?\s+(\S+)/.exec(l)?.[1]).filter(Boolean);
+  const own = ['osm_mod_entry', ...(mixes ? ['osm_mod_native'] : [])];
+  if (names.length !== own.length || !own.every((n) => names.includes(n))) wrong.push(`${mod.native} exports ${names.join(', ') || 'nothing'}, not ${own.join(', ')}`);
+  said.push(`${mod.native} ${kb(mod.native)}`);
+}
 
-if (mod.preview) {
-  const m = new WebAssembly.Module(readFileSync(join(folder, mod.preview)));
-  for (const i of WebAssembly.Module.imports(m)) if (i.module !== 'osm' || i.kind !== 'function') wrong.push(`${mod.preview} imports ${i.module}.${i.name}`);
+for (const wasmFile of new Set([mod.wasm, mod.preview].filter(Boolean))) {
+  const m = new WebAssembly.Module(readFileSync(join(folder, wasmFile)));
+  for (const i of WebAssembly.Module.imports(m)) if (i.module !== 'osm' || i.kind !== 'function') wrong.push(`${wasmFile} imports ${i.module}.${i.name}`);
   const has = WebAssembly.Module.exports(m);
   const wantedExports = (wanted || '').split(',').map((s) => s.trim()).filter(Boolean);
-  for (const n of wantedExports) if (!has.some((e) => e.name === n && e.kind === 'function')) wrong.push(`${mod.preview} doesn't export ${n}`);
-  if (!has.some((e) => e.name === 'memory' && e.kind === 'memory')) wrong.push(`${mod.preview} doesn't export its memory`);
-  said.push(`${mod.preview} ${kb(mod.preview)}, imports ${WebAssembly.Module.imports(m).map((i) => i.name).join(' ') || 'nothing'}`);
+  for (const n of wantedExports) if (!has.some((e) => e.name === n && e.kind === 'function')) wrong.push(`${wasmFile} doesn't export ${n}`);
+  if (!has.some((e) => e.name === 'memory' && e.kind === 'memory')) wrong.push(`${wasmFile} doesn't export its memory`);
+  said.push(`${wasmFile} ${kb(wasmFile)}, imports ${WebAssembly.Module.imports(m).map((i) => i.name).join(' ') || 'nothing'}`);
 }
 
 if (wrong.length) {

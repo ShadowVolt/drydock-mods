@@ -54,6 +54,7 @@
     "native": { "anyOf": [{ "$ref": "#/$defs/file" }, { "type": "null" }] },
     "native_linux": { "anyOf": [{ "$ref": "#/$defs/file" }, { "type": "null" }] },
     "preview": { "anyOf": [{ "$ref": "#/$defs/file" }, { "type": "null" }] },
+    "wasm": { "anyOf": [{ "$ref": "#/$defs/file" }, { "type": "null" }] },
     "options": {
       "type": "array",
       "maxItems": 32,
@@ -131,16 +132,44 @@
       "additionalProperties": { "$ref": "#/$defs/sha256" }
     }
   },
-  "if": {
-    "properties": { "kind": { "const": "assets" } },
-    "required": ["kind"]
-  },
-  "then": {
-    "properties": {
-      "objects": { "maxItems": 0 },
-      "behaviors": { "maxItems": 0 }
+  "allOf": [
+    {
+      "if": {
+        "properties": { "kind": { "const": "assets" } },
+        "required": ["kind"]
+      },
+      "then": {
+        "properties": {
+          "native": { "type": "null" },
+          "native_linux": { "type": "null" },
+          "preview": { "type": "null" },
+          "wasm": { "type": "null" },
+          "objects": { "maxItems": 0 },
+          "behaviors": { "maxItems": 0 }
+        }
+      },
+      "else": {
+        "anyOf": [
+          { "properties": { "native": { "type": "string" } }, "required": ["native"] },
+          { "properties": { "native_linux": { "type": "string" } }, "required": ["native_linux"] },
+          { "properties": { "wasm": { "type": "string" } }, "required": ["wasm"] },
+          { "properties": { "preview": { "type": "string" } }, "required": ["preview"] }
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": { "uses": { "contains": { "const": "mixins" } } },
+        "required": ["uses"]
+      },
+      "then": {
+        "anyOf": [
+          { "properties": { "native": { "type": "string" } }, "required": ["native"] },
+          { "properties": { "native_linux": { "type": "string" } }, "required": ["native_linux"] }
+        ]
+      }
     }
-  },
+  ],
   "$defs": {
     "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,39}$" },
     "modelPackId": { "type": "string", "pattern": "^[a-z][a-z0-9]{1,39}$" },

@@ -638,6 +638,21 @@ void Binding::checkRest()
              int32At(bdPlatCode, bdPlat[0] + 18) == m_at.bdPlatformId,
          "DaBd::m_PlatformId", {&m_at.bdPlatformId});
 
+    // DaBd::FloorHt asks the design for a floor with the states of doors and lifts, and the report for the top of the hull
+    // (AuBdReport::m_HullMax.z, 0x60 into it).
+    const QByteArray bdFloor = code("_ZNK4DaBd7FloorHtERK7AuPointS2_RdRbS4_RS0_bPK6DaAtom").left(0x200);
+    const QVector<int> bdDesLock = find(bdFloor, "4c 8d b1 ?? ?? 00 00 4c 89 f1 ff 15");
+    const QVector<int> bdStates = find(bdFloor, "49 8d 84 24 ?? ?? 00 00");
+    const QVector<int> bdTop = find(bdFloor, "f2 45 0f 10 84 24 ?? ?? 00 00");
+    keep(bdDesLock.size() == 1 && bdStates.size() == 2 && bdTop.size() == 1 && int32At(bdFloor, bdDesLock[0] + 3) == m_at.bdDesignLock &&
+             int32At(bdFloor, bdStates[0] + 4) == m_at.bdLifts && int32At(bdFloor, bdStates[1] + 4) == m_at.bdDoorStates &&
+             int32At(bdFloor, bdTop[0] + 6) == m_at.bdDesignReport + 0x60,
+         "DaBd::m_Design", {&m_at.bdDesignLock, &m_at.bdDesignReport, &m_at.bdDoorStates, &m_at.bdLifts});
+
+    const QByteArray bdOut = code("_ZNK4DaBdrsER11QDataStream").left(0x100);
+    const QVector<int> bdMor = find(bdOut, "0f be 96 ?? ?? 00 00");
+    keep(bdMor.size() == 3 && int32At(bdOut, bdMor[0] + 3) == m_build->at.bdIndustryType && int32At(bdOut, bdMor[1] + 3) == m_at.bdMorale,
+         "DaBd::m_Morale", {&m_at.bdMorale});
     const QByteArray bdResCode = code("_ZNK4DaBd22ResidentsReadyToDepartEb").left(0x80);
     const QVector<int> bdRes = find(bdResCode, "41 0f b7 bd ?? ?? 00 00");
     keep(bdRes.size() == 1 && int32At(bdResCode, bdRes[0] + 4) == m_at.bdResidents,
@@ -679,6 +694,14 @@ void Binding::checkRest()
              int32At(wEncCode, wEncPtr[0] + 3) == m_at.worldEnclosures &&
              int32At(wEncCode, wEncVal[0] + 2) == m_at.worldEnclosuresValid,
          "DaWorldLL::m_Enclosures", {&m_at.worldEnclosureLock, &m_at.worldEnclosures, &m_at.worldEnclosuresValid});
+
+    const QByteArray rotTimeCode = code("_ZNK13DaWorldSphere19CalcAngleOfRotationEv").left(0x40);
+    const QVector<int> skewCmp = find(rotTimeCode, "48 83 bb ?? ?? 00 00 00");
+    const QVector<int> skewAdd = find(rotTimeCode, "48 03 83 ?? ?? 00 00");
+    keep(skewCmp.size() == 1 && skewAdd.size() == 1 &&
+             int32At(rotTimeCode, skewCmp[0] + 3) == m_at.auGlobalServerSkew &&
+             int32At(rotTimeCode, skewAdd[0] + 3) == m_at.auGlobalServerSkew,
+         "AuGlobal::m_ServerMSecSkew", {&m_at.auGlobalServerSkew});
 #elif defined(__linux__)
     if (!m_build)
         return;
@@ -746,6 +769,7 @@ void Binding::checkRest()
          {&m_at.bdConstructionLock, &m_at.bdConstructPtr});
     keep(isSaneOffset(m_at.bdDesignLock) && isSaneOffset(m_at.bdDesignReport) && isSaneOffset(m_at.bdDoorStates) && isSaneOffset(m_at.bdLifts),
          "DaBd::m_DesignReport", {&m_at.bdDesignLock, &m_at.bdDesignReport, &m_at.bdDoorStates, &m_at.bdLifts});
+    keep(isSaneOffset(m_at.bdMorale), "DaBd::m_Morale", {&m_at.bdMorale});
     keep(isSaneOffset(m_at.worldCachedRoadNetLock) && isSaneOffset(m_at.worldCachedRoadNet), "DaWorldLL::m_CachedRoadNet",
          {&m_at.worldCachedRoadNetLock, &m_at.worldCachedRoadNet});
     keep(isSaneOffset(m_at.sentientAlertLock) && isSaneOffset(m_at.sentientAlert), "DaSentient::m_Alert",
@@ -753,5 +777,6 @@ void Binding::checkRest()
     keep(isSaneOffset(m_at.sentientSpokeLock) && isSaneOffset(m_at.sentientLastSpoke), "DaSentient::m_LastSpoke",
          {&m_at.sentientSpokeLock, &m_at.sentientLastSpoke});
     keep(isSaneOffset(m_at.creatureBody), "DaCreature::m_pBody", {&m_at.creatureBody});
+    keep(isSaneOffset(m_at.auGlobalServerSkew), "AuGlobal::m_ServerMSecSkew", {&m_at.auGlobalServerSkew});
 #endif
 }

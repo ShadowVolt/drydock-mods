@@ -7,7 +7,7 @@
 #     displays announcer part-fx immersion voice-default immersive-npcs
 #
 # A mod's folder has mod.json and its .c and .cpp files. Out come build/mods/<id>/ with mod.json and the built
-# binaries for the selected targets; not signed (tools/sign.mjs). A mod without `preview` in mod.json gets no .wasm.
+# binaries for the selected targets; not signed (tools/sign.mjs). A mod without `wasm` or `preview` in mod.json gets no .wasm.
 # Existing API 1.0 mods (status, radar, damage, empty) build unchanged; when building .so for a mod without
 # `native_linux` in mod.json, the output filename defaults to <id>.so without modifying mod.json.
 #
@@ -16,6 +16,8 @@
 # LINUX_CC    Linux x86_64 C compiler (default: gcc on Linux, or x86_64-linux-gnu-gcc if found)
 # WASI_SDK    folder of a wasi-sdk 25 or later (bin/clang++, share/wasi-sysroot)
 # TARGETS     comma-separated subset of dll,so,wasm (default: auto-detect available toolchains)
+# CLIENT_DIR  the client's install folder, only read: what each DLL imports is looked up in the client's own DLLs
+# CLIENT_LINUX the Linux client's folder, only read: what each .so asks for is held against what the client asks for
 # OUT         where it goes in place of build/mods
 set -euo pipefail
 
@@ -155,14 +157,34 @@ check_so_exports() {
   fi
 }
 
+# A name that the client's own DLLs lack keeps Windows from loading the mod, so such a build is taken away again.
+check_dll_imports() {
+  CLIENT_DIR="$CLIENT_DIR" MINGW_BIN="$MINGW_BIN" bash "$root/hook/check-imports.sh" "$1" && return 0
+  rm -f "$1"
+  echo "kit/build.sh: REFUSED, the client can't load $1" >&2
+  exit 1
+}
+
+# The same on Linux: nothing newer than the client itself asks for. Cross-built elsewhere, where the file can't be loaded, it is left to
+# hook/check-imports-linux.sh on a Linux machine.
+check_so_imports() {
+  [ "$host_os" = "Linux" ] || return 0
+  bash "$root/hook/check-imports-linux.sh" "$1" && return 0
+  rm -f "$1"
+  echo "kit/build.sh: REFUSED, the client can't load $1" >&2
+  exit 1
+}
+
 build() {
-  local dir="$1" id native native_linux preview kind files=() cs=() f
+  local dir="$1" id native native_linux preview wasm wasm_out kind files=() cs=() f
   [ -f "$dir/mod.json" ] || { echo "$dir has no mod.json" >&2; exit 1; }
   id="$(field "$dir" id)"
   kind="$(field "$dir" kind)"
   native="$(field "$dir" native)"
   native_linux="$(field "$dir" native_linux)"
   preview="$(field "$dir" preview)"
+  wasm="$(field "$dir" wasm)"
+  wasm_out="${wasm:-$preview}"
   if [ "$kind" = "assets" ]; then
     local to="$out/$id"
     rm -rf "$to"; mkdir -p "$to"
@@ -177,6 +199,7 @@ build() {
     if [ "$want_dll" = 1 ]; then
       if [ -n "${QT_SDK:-}" ] && [ -n "${CLIENT_DIR:-}" ]; then
         OUT="$out/$id_custom" bash "$dir/build.sh" mod
+        check_dll_imports "$out/$id_custom/$native"
       else
         echo "$id_custom (dll): skipped (set QT_SDK and CLIENT_DIR to build)"
       fi
@@ -184,6 +207,7 @@ build() {
     if [ "$want_so" = 1 ] && [ -f "$dir/build-linux.sh" ]; then
       if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists Qt5Core Qt5Gui Qt5Widgets Qt5Network; then
         OUT="$out/$id_custom" bash "$dir/build-linux.sh" mod
+        check_so_imports "$out/$id_custom/${native_linux:-$id_custom.so}"
       else
         echo "$id_custom (so): skipped (Qt5 dev packages not found)"
       fi
@@ -222,23 +246,33 @@ build() {
     "$win_cxx" -shared -s -static -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$to/$native" "${objects[@]}"
   fi
 
-  # Linux x86_64 shared object (.so). Uses mod.json native_linux when present, else <id>.so (leaves API 1.0 mod.json untouched).
-  if [ "$want_so" = 1 ]; then
+  # Linux x86_64 shared object (.so). Skip when native_linux is explicitly null, or for WASM-only mods that omit native_linux.
+  local native_linux_is_null=0
+  if command -v node >/dev/null 2>&1; then
+    native_linux_is_null="$(node -e 'const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(m.native_linux === null ? 1 : 0)' "$dir/mod.json")"
+  else
+    native_linux_is_null="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1], encoding="utf-8")); print(1 if "native_linux" in m and m["native_linux"] is None else 0)' "$dir/mod.json")"
+  fi
+  if [ "$want_so" = 1 ] && [ "$native_linux_is_null" = 0 ] && { [ -n "$native_linux" ] || [ -n "$native" ] || [ -z "$wasm_out" ]; }; then
     local so_name="${native_linux:-$id.so}"
     local lobjects=() n=0
     for f in "${cs[@]}"; do n=$((n + 1)); "$linux_cc" -std=c11 -fPIC -fvisibility=hidden "${both[@]}" -c "$f" -o "$tmp/l$n.o"; lobjects+=("$tmp/l$n.o"); done
     for f in "${files[@]}"; do n=$((n + 1)); "$linux_cxx" "${cxx[@]}" -fPIC -fvisibility=hidden "${both[@]}" -c "$f" -o "$tmp/l$n.o"; lobjects+=("$tmp/l$n.o"); done
     "$linux_cxx" -shared -fPIC -s -Wl,--no-undefined -o "$to/$so_name" "${lobjects[@]}" -lm
     check_so_exports "$to/$so_name" "$dir/mod.json"
+    check_so_imports "$to/$so_name"
   fi
 
-  # Drydock Preview (WebAssembly).
-  if [ "$want_wasm" = 1 ] && [ -n "$preview" ]; then
-    local wasm=(--target=wasm32-wasip1 "${both[@]}") wobjects=() n=0
-    for f in "$root/api/osm_preview.c" "${cs[@]}"; do n=$((n + 1)); "$WASI_SDK/bin/clang++" -x c -std=c11 "${wasm[@]}" -c "$f" -o "$tmp/p$n.wo"; wobjects+=("$tmp/p$n.wo"); done
-    for f in "${files[@]}"; do n=$((n + 1)); "$WASI_SDK/bin/clang++" "${cxx[@]}" "${wasm[@]}" -c "$f" -o "$tmp/p$n.wo"; wobjects+=("$tmp/p$n.wo"); done
+  # Portable / Drydock Preview WebAssembly (.wasm).
+  if [ "$want_wasm" = 1 ] && [ -n "$wasm_out" ]; then
+    local wasm_flags=(--target=wasm32-wasip1 "${both[@]}") wobjects=() n=0
+    for f in "$root/api/osm_preview.c" "${cs[@]}"; do n=$((n + 1)); "$WASI_SDK/bin/clang++" -x c -std=c11 "${wasm_flags[@]}" -c "$f" -o "$tmp/p$n.wo"; wobjects+=("$tmp/p$n.wo"); done
+    for f in "${files[@]}"; do n=$((n + 1)); "$WASI_SDK/bin/clang++" "${cxx[@]}" "${wasm_flags[@]}" -c "$f" -o "$tmp/p$n.wo"; wobjects+=("$tmp/p$n.wo"); done
     "$WASI_SDK/bin/clang++" --target=wasm32-wasip1 -nostartfiles -Wl,--no-entry -Wl,--strip-all -Wl,-z,stack-size=262144 -Wl,--max-memory=268435456 \
-      -o "$to/$preview" "${wobjects[@]}"
+      -o "$to/$wasm_out" "${wobjects[@]}"
+    if [ -n "$preview" ] && [ "$preview" != "$wasm_out" ]; then
+      cp "$to/$wasm_out" "$to/$preview"
+    fi
   fi
 
   rm -rf "$tmp"
@@ -253,7 +287,7 @@ build() {
       [ -f "$f" ] || continue
       local base="$(basename "$f")"
       local so_out="${native_linux:-$id.so}"
-      if [ "$base" = "mod.json" ] || [ "$base" = "mod.sig" ] || [ "$base" = "$native" ] || [ "$base" = "$so_out" ] || [ "$base" = "$preview" ] || { [ -z "${TARGETS:-}" ] && [ -e "$to/$base" ]; }; then
+      if [ "$base" = "mod.json" ] || [ "$base" = "mod.sig" ] || [ "$base" = "$native" ] || [ "$base" = "$so_out" ] || [ "$base" = "$preview" ] || [ "$base" = "$wasm" ] || { [ -z "${TARGETS:-}" ] && [ -e "$to/$base" ]; }; then
         echo "kit/build.sh: asset filename collision for $base in $id" >&2
         exit 1
       fi
@@ -268,19 +302,23 @@ build() {
   fill_manifest_files "$to"
   if [ "$want_dll" = 1 ] && [ -n "$native" ] && [ -f "$to/$native" ]; then
     node "$here/check-build.mjs" "$to" "$exports"
-  elif [ "$want_wasm" = 1 ] && [ -n "$preview" ] && [ -f "$to/$preview" ]; then
+    [ -z "${CLIENT_DIR:-}" ] || check_dll_imports "$to/$native"
+  elif [ "$want_wasm" = 1 ] && [ -n "$wasm_out" ] && [ -f "$to/$wasm_out" ]; then
     node -e '
       const fs = require("fs"), path = require("path");
       const [folder, wanted] = process.argv.slice(1);
       const mod = JSON.parse(fs.readFileSync(path.join(folder, "mod.json"), "utf8"));
-      const m = new WebAssembly.Module(fs.readFileSync(path.join(folder, mod.preview)));
-      const bad = [];
-      for (const i of WebAssembly.Module.imports(m)) if (i.module !== "osm" || i.kind !== "function") bad.push("imports " + i.module + "." + i.name);
-      const has = WebAssembly.Module.exports(m);
-      for (const n of wanted.split(",")) if (!has.some((e) => e.name === n && e.kind === "function")) bad.push("missing export " + n);
-      if (!has.some((e) => e.name === "memory" && e.kind === "memory")) bad.push("missing memory export");
-      if (bad.length) { console.error(mod.id + ": " + bad.join(", ")); process.exit(1); }
-      console.log(mod.id + ": " + mod.preview + " checked" + (process.argv[3] ? "" : ""));
+      const wasmFiles = [...new Set([mod.wasm, mod.preview].filter(Boolean))];
+      for (const wf of wasmFiles) {
+        const m = new WebAssembly.Module(fs.readFileSync(path.join(folder, wf)));
+        const bad = [];
+        for (const i of WebAssembly.Module.imports(m)) if (i.module !== "osm" || i.kind !== "function") bad.push("imports " + i.module + "." + i.name);
+        const has = WebAssembly.Module.exports(m);
+        for (const n of wanted.split(",")) if (!has.some((e) => e.name === n && e.kind === "function")) bad.push("missing export " + n);
+        if (!has.some((e) => e.name === "memory" && e.kind === "memory")) bad.push("missing memory export");
+        if (bad.length) { console.error(mod.id + ": " + wf + ": " + bad.join(", ")); process.exit(1); }
+        console.log(mod.id + ": " + wf + " checked");
+      }
     ' "$to" "$exports"
   else
     echo "$id: built"

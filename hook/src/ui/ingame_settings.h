@@ -41,7 +41,7 @@ struct ModEntry
     QString name;
     QString version;
     QString signerStatus; // "signed", "unsigned", or "broken"
-    QString signerLabel;  // e.g. "drydock-official", "openshores-hooks"
+    QString signerLabel;  // e.g. "drydock-official", "crazykristi drydock mods"
     bool isCodeMod = true;
     bool enabled = true;
     QStringList displayKinds;

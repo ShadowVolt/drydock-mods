@@ -401,6 +401,52 @@ function assertFiniteArray(arr, expectedLen, label) {
   }
 }
 
+/** Encodes a static mesh into an .osmm v1 binary Buffer. */
+export function encodeOsmmV1(mesh) {
+  if (!mesh || typeof mesh !== 'object') throw new Error('mesh must be an object');
+  const { positions, normals, uvs, indices } = mesh;
+  if (!positions || positions.length === 0 || positions.length % 3 !== 0) {
+    throw new Error('positions must be a non-empty array with length divisible by 3');
+  }
+  const vertexCount = positions.length / 3;
+  assertFiniteArray(positions, vertexCount * 3, 'positions');
+  assertFiniteArray(normals, vertexCount * 3, 'normals');
+  assertFiniteArray(uvs, vertexCount * 2, 'uvs');
+
+  if (!indices || indices.length < 3 || indices.length % 3 !== 0) {
+    throw new Error('indices must have length >= 3 and divisible by 3');
+  }
+  const indexCount = indices.length;
+  const tris = indexCount / 3;
+  if (tris > OSMM_LIMITS.maxPackTris) {
+    throw new Error(`triangle count ${tris} exceeds pack limit of ${OSMM_LIMITS.maxPackTris}`);
+  }
+  for (let i = 0; i < indexCount; i++) {
+    const idx = indices[i];
+    if (!Number.isInteger(idx) || idx < 0 || idx >= vertexCount) {
+      throw new Error(`indices[${i}] = ${idx} out of range (0..${vertexCount - 1})`);
+    }
+  }
+
+  const totalBytes = HEADER_V1_BYTES + vertexCount * 32 + indexCount * 4;
+  if (totalBytes > OSMM_LIMITS.maxFileBytes) {
+    throw new Error(`encoded OSMM v1 size ${totalBytes} bytes exceeds 4 MB limit (${OSMM_LIMITS.maxFileBytes})`);
+  }
+
+  const buf = Buffer.alloc(totalBytes);
+  MAGIC_BYTES.copy(buf, 0);
+  buf.writeUInt32LE(1, 4);
+  buf.writeUInt32LE(vertexCount, 8);
+  buf.writeUInt32LE(indexCount, 12);
+
+  let ptr = HEADER_V1_BYTES;
+  for (let i = 0; i < positions.length; i++) { buf.writeFloatLE(positions[i], ptr); ptr += 4; }
+  for (let i = 0; i < normals.length; i++) { buf.writeFloatLE(normals[i], ptr); ptr += 4; }
+  for (let i = 0; i < uvs.length; i++) { buf.writeFloatLE(uvs[i], ptr); ptr += 4; }
+  for (let i = 0; i < indexCount; i++) { buf.writeUInt32LE(indices[i], ptr); ptr += 4; }
+  return buf;
+}
+
 /** Encodes a skeletal rig into an .osmm v2 binary Buffer matching api/manifest.md byte-for-byte. */
 export function encodeOsmmV2(rig) {
   if (!rig || typeof rig !== 'object') throw new Error('rig must be an object');

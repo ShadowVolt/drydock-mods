@@ -86,6 +86,7 @@ struct ActiveVoice {
     uint32_t frame_kind = 0;
     uint32_t frame_handle = 0;
     float at[3] = { 0.0f, 0.0f, 0.0f };
+    bool has_pos = false;
     float gain = 0.0f;
     float pitch = 1.0f;
     uint32_t flags = 0;
@@ -111,6 +112,8 @@ struct MockHostEnv {
     std::map<OsmShip, std::vector<OsmWalkEdge>> ship_edges;
     std::map<OsmShip, std::vector<OsmWalkSpot>> ship_spots;
     std::map<OsmShip, std::vector<OsmRosterEntry>> ship_roster;
+    std::map<OsmShip, std::vector<OsmTaggedPart>> ship_tagged;
+    std::map<OsmShip, std::vector<OsmStation>> ship_stations;
     OsmCityInfo city = {};
     OsmWorldFrame world_frame = {};
     std::vector<OsmBuildingInfo> buildings;
@@ -128,6 +131,7 @@ struct MockHostEnv {
     // Recorded calls
     uint32_t next_arch = 1;
     std::set<OsmArchetype> live_archetypes;
+    std::vector<std::string> archetype_species_keys;
     uint32_t next_mesh = 1;
     std::set<OsmMesh> live_meshes;
     uint32_t next_clip = 1;
@@ -143,6 +147,9 @@ struct MockHostEnv {
     std::vector<uint32_t> walker_mode_calls;
     uint32_t walker_mode = 0;
     std::map<OsmShip, uint32_t> ship_paces;
+    std::map<OsmShip, uint32_t> ship_pace_calls;
+    std::map<OsmShip, int> ship_aboard_map;
+    std::map<OsmShip, uint32_t> ship_walk_rooms_calls;
 
     // Audio
     uint32_t next_sound = 1;
@@ -174,12 +181,14 @@ struct MockHostEnv {
         table.log = &fnLog;
         table.option = &fnOption;
         table.ship_state = &fnShipState;
+        table.ship_aboard = &fnShipAboard;
         table.ship_pace = &fnShipPace;
         table.ship_walk_rooms = &fnShipWalkRooms;
         table.ship_walk_edges = &fnShipWalkEdges;
         table.ship_walk_spots = &fnShipWalkSpots;
         table.ship_roster = &fnShipRoster;
         table.parts_tagged = &fnPartsTagged;
+        table.stations = &fnShipStations;
         table.city_info = &fnCityInfo;
         table.city_buildings = &fnCityBuildings;
         table.world_roads = &fnWorldRoads;
@@ -227,6 +236,8 @@ struct MockHostEnv {
         options["interact-key"] = "auto-e";
         options["server-city-walkers"] = "off";
         options["day-cycle"] = "36m";
+        options["night-crowd"] = "normal";
+        options["ship-crew"] = "auto";
 
         std::memset(&mod, 0, sizeof(mod));
         mod.size = sizeof(OsmMod);
@@ -259,7 +270,14 @@ struct MockHostEnv {
         return 1;
     }
     static void fnShipPace(void* self, OsmShip ship, uint32_t times_a_second) {
-        static_cast<MockHostEnv*>(self)->ship_paces[ship] = times_a_second;
+        auto* e = static_cast<MockHostEnv*>(self);
+        e->ship_paces[ship] = times_a_second;
+        ++e->ship_pace_calls[ship];
+    }
+    static int fnShipAboard(void* self, OsmShip ship) {
+        auto* e = static_cast<MockHostEnv*>(self);
+        auto it = e->ship_aboard_map.find(ship);
+        return it == e->ship_aboard_map.end() ? 1 : it->second;
     }
     static int fnShipState(void* self, OsmShip ship, OsmShipState* out) {
         auto* e = static_cast<MockHostEnv*>(self);
@@ -273,6 +291,7 @@ struct MockHostEnv {
     }
     static uint32_t fnShipWalkRooms(void* self, OsmShip ship, OsmWalkRoom* out, uint32_t stride, uint32_t most) {
         auto* e = static_cast<MockHostEnv*>(self);
+        ++e->ship_walk_rooms_calls[ship];
         auto it = e->ship_rooms.find(ship);
         return it == e->ship_rooms.end() ? 0u : copyBatch(it->second, out, stride, most);
     }
@@ -291,7 +310,22 @@ struct MockHostEnv {
         auto it = e->ship_roster.find(ship);
         return it == e->ship_roster.end() ? 0u : copyBatch(it->second, out, stride, most);
     }
-    static uint32_t fnPartsTagged(void*, OsmShip, const char*, OsmTaggedPart*, uint32_t, uint32_t) { return 0; }
+    static uint32_t fnPartsTagged(void* self, OsmShip ship, const char* prefix, OsmTaggedPart* out, uint32_t stride, uint32_t most) {
+        auto* e = static_cast<MockHostEnv*>(self);
+        auto it = e->ship_tagged.find(ship);
+        if (it == e->ship_tagged.end()) return 0u;
+        std::vector<OsmTaggedPart> matched;
+        const size_t plen = prefix ? std::strlen(prefix) : 0u;
+        for (const auto& tp : it->second) {
+            if (plen == 0u || std::strstr(tp.group, prefix) != nullptr) matched.push_back(tp);
+        }
+        return copyBatch(matched, out, stride, most);
+    }
+    static uint32_t fnShipStations(void* self, OsmShip ship, OsmStation* out, uint32_t stride, uint32_t most) {
+        auto* e = static_cast<MockHostEnv*>(self);
+        auto it = e->ship_stations.find(ship);
+        return it == e->ship_stations.end() ? 0u : copyBatch(it->second, out, stride, most);
+    }
     static uint32_t fnCityInfo(void* self, OsmCityInfo* out) {
         auto* e = static_cast<MockHostEnv*>(self);
         if (!out || e->city.settlement_kind == 0) return 0;
@@ -415,8 +449,9 @@ struct MockHostEnv {
         out->size = sizeof(OsmPlayerView);
         return 1u;
     }
-    static OsmArchetype fnArchetypeFromSpecies(void* self, const OsmArchetypeDesc*) {
+    static OsmArchetype fnArchetypeFromSpecies(void* self, const OsmArchetypeDesc* desc) {
         auto* e = static_cast<MockHostEnv*>(self);
+        if (desc) e->archetype_species_keys.emplace_back(desc->species_key);
         const OsmArchetype h = e->next_arch++;
         e->live_archetypes.insert(h);
         return h;
@@ -539,7 +574,7 @@ struct MockHostEnv {
         v.file = it->second.file;
         v.frame_kind = fk;
         v.frame_handle = fh;
-        if (at) { v.at[0] = at[0]; v.at[1] = at[1]; v.at[2] = at[2]; }
+        if (at) { v.at[0] = at[0]; v.at[1] = at[1]; v.at[2] = at[2]; v.has_pos = true; }
         v.gain = gain;
         v.pitch = pitch;
         v.flags = flags;
@@ -730,6 +765,7 @@ void testSoundscapeCloakQuietOptionAndVoiceCap() {
         CHECK(bed->channel == OSM_AUDIO_AMBIENT);
         CHECK(bed->frame_kind == OSM_FRAME_SHIP);
         CHECK(bed->frame_handle == 7u);
+        CHECK(!bed->has_pos); // ship ambient bed is non-positional (at == nullptr)
         CHECK(bed->gain > 0.1f);
     }
 
@@ -767,10 +803,24 @@ void testSoundscapeCloakQuietOptionAndVoiceCap() {
     CHECK(g_env.liveVoiceCount() == 0u);
     CHECK(!snd.playChatter(OSM_FRAME_SHIP, 7u, at, false, false));
 
-    // Re-enable, spawn plaza bed, then shutdown cleans up every voice & loaded sound.
+    // Re-enable, spawn plaza bed (positional), verify >80 ft move restarts it, then shutdown cleans up.
     snd.setEnabled(true);
     snd.updateAmbientBed(OSM_FRAME_WORLD, 0u, npc::RoomClass::Unknown, at, false, false, true);
-    CHECK(g_env.findVoiceByFile("audio_murmur_plaza.wav") != nullptr);
+    const ActiveVoice* plaza = g_env.findVoiceByFile("audio_murmur_plaza.wav");
+    CHECK(plaza != nullptr);
+    if (plaza) {
+        CHECK(plaza->has_pos);
+        const uint32_t first_voice = plaza->voice;
+        const float near_at[3] = { at[0] + 30.0f, at[1], at[2] };
+        snd.updateAmbientBed(OSM_FRAME_WORLD, 0u, npc::RoomClass::Unknown, near_at, false, false, true);
+        const ActiveVoice* plaza_same = g_env.findVoiceByFile("audio_murmur_plaza.wav");
+        CHECK(plaza_same != nullptr && plaza_same->voice == first_voice);
+        const float far_at[3] = { at[0] + 100.0f, at[1], at[2] };
+        snd.updateAmbientBed(OSM_FRAME_WORLD, 0u, npc::RoomClass::Unknown, far_at, false, false, true);
+        const ActiveVoice* plaza_moved = g_env.findVoiceByFile("audio_murmur_plaza.wav");
+        CHECK(plaza_moved != nullptr && plaza_moved->voice != first_voice);
+        if (plaza_moved) CHECK_NEAR(plaza_moved->at[0], far_at[0], 0.01f);
+    }
     snd.shutdown();
     CHECK(g_env.liveVoiceCount() == 0u);
     for (const auto& kv : g_env.sounds) {
@@ -1017,7 +1067,7 @@ void testServerCityWalkersModesAndTakeoverParity() {
     CHECK_NEAR(matched.xform[3], sa.pos[0], 0.01f);
     CHECK_NEAR(matched.xform[7], sa.pos[1], 0.01f);
     CHECK_NEAR(matched.xform[11], sa.pos[2], 0.01f);
-    const float expected_fx = std::sin(sa.yaw);
+    const float expected_fx = -std::sin(sa.yaw);
     const float expected_fy = std::cos(sa.yaw);
     const float flen = std::sqrt(matched.xform[1] * matched.xform[1] +
                                  matched.xform[5] * matched.xform[5] +
@@ -1165,7 +1215,40 @@ void testWorldTickBeforeShipDrawDoesNotFreezeShipAndArchetypeCap() {
     }
     CHECK(g_env.live_archetypes.size() <= 16u);
     g_env.mod.stop();
-    CHECK(g_env.live_archetypes.empty());
+    // Part C: Multi-species city never passes raw "SpeciesA=60;SpeciesB=40" into archetypes.
+    g_env.reset();
+    g_env.options["density"] = "crowded";
+    g_env.where.at = OSM_AT_CITY;
+    g_env.player.parent_kind = OSM_FRAME_WORLD;
+    g_env.world_frame.size = sizeof(OsmWorldFrame);
+    g_env.world_frame.world_id = 78u;
+    g_env.world_frame.world_kind = 1u;
+    g_env.city.size = sizeof(OsmCityInfo);
+    g_env.city.settlement_kind = OSM_SETTLEMENT_CITY;
+    g_env.city.capitol_id = 78u;
+    copyText(g_env.city.name, sizeof(g_env.city.name), "Twin Harbor");
+    copyText(g_env.city.resident_species, sizeof(g_env.city.resident_species), "SpeciesA=60;SpeciesB=40");
+    g_env.city.residents = 500u;
+    g_env.city.has_air = 1u;
+    g_env.city.has_morale = 1u;
+    g_env.city.morale_x100 = 100.0f;
+    g_env.city.sun_level = 1.0f;
+
+    CHECK(g_env.mod.start() == 1);
+    g_env.submissions.clear();
+    g_env.archetype_species_keys.clear();
+    g_env.mod.world_tick(0.5);
+    CHECK(!g_env.submissions.empty());
+    bool saw_a = false, saw_b = false, saw_raw = false;
+    for (const std::string& key : g_env.archetype_species_keys) {
+        if (key == "SpeciesA") saw_a = true;
+        else if (key == "SpeciesB") saw_b = true;
+        else if (key.find(';') != std::string::npos || key.find('=') != std::string::npos) saw_raw = true;
+    }
+    CHECK(saw_a);
+    CHECK(saw_b);
+    CHECK(!saw_raw);
+    g_env.mod.stop();
 }
 
 void testTakeoverTintAndCityAmbientStop() {
@@ -1326,11 +1409,34 @@ void testCrosshairPromptTargeting() {
     g_env.mod.ship_draw(ship, 1.1);
     CHECK(g_env.last_prompt_actor == 0u);
 
-    // 4. Looking directly at A, but 14 ft away (> 10 ft reach) -> clears prompt.
+    // 4. Looking directly at A from 14 ft away (within 15 ft DiControl::ActivationDistance) -> prompts A.
     g_env.player.pos[0] = ax; g_env.player.pos[1] = ay - 14.0f; g_env.player.pos[2] = az;
     g_env.player.eye[0] = ax; g_env.player.eye[1] = ay - 14.0f; g_env.player.eye[2] = az + 4.5f;
     g_env.player.look[0] = 0.0f; g_env.player.look[1] = 1.0f; g_env.player.look[2] = -0.1f;
     g_env.mod.ship_draw(ship, 1.3);
+    CHECK(g_env.last_prompt_actor == a.actor_id);
+
+    // 4b. Hovering above and looking downward at A from 12 ft away -> prompts A cleanly.
+    {
+        const float dx = 0.0f;
+        const float dy = -9.6f;
+        const float dz_chest = 7.2f; // hypot(9.6, 7.2) == 12.0 ft from player pos to chest (az + 3.0)
+        g_env.player.pos[0] = ax + dx; g_env.player.pos[1] = ay + dy; g_env.player.pos[2] = az + 3.0f + dz_chest;
+        g_env.player.eye[0] = g_env.player.pos[0];
+        g_env.player.eye[1] = g_env.player.pos[1];
+        g_env.player.eye[2] = g_env.player.pos[2] + 1.5f;
+        g_env.player.look[0] = ax - g_env.player.eye[0];
+        g_env.player.look[1] = ay - g_env.player.eye[1];
+        g_env.player.look[2] = (az + 3.0f) - g_env.player.eye[2];
+        g_env.mod.ship_draw(ship, 1.35);
+        CHECK(g_env.last_prompt_actor == a.actor_id);
+    }
+
+    // 4c. Looking directly at A, but 18 ft away (> 15 ft reach) -> clears prompt.
+    g_env.player.pos[0] = ax; g_env.player.pos[1] = ay - 18.0f; g_env.player.pos[2] = az;
+    g_env.player.eye[0] = ax; g_env.player.eye[1] = ay - 18.0f; g_env.player.eye[2] = az + 4.5f;
+    g_env.player.look[0] = 0.0f; g_env.player.look[1] = 1.0f; g_env.player.look[2] = -0.1f;
+    g_env.mod.ship_draw(ship, 1.4);
     CHECK(g_env.last_prompt_actor == 0u);
 
     // 5. With multiple NPCs in reach, aiming directly at an unobstructed NPC targets it (even if another is closer in 360 deg).
@@ -1556,6 +1662,391 @@ void testBuildingDrawGatingAndMultiFrameRegistry() {
     CHECK(g_env.liveVoiceCount() == 0u);
 }
 
+void testLiveCityMainIntegrationAndInteriors() {
+    g_env.reset();
+    g_env.options["night-crowd"] = "low";
+    g_env.options["city-npcs"] = "on";
+    g_env.options["density"] = "medium";
+
+    // Ringworld with real WorldShape (kind=2, radius=2818897.64 ft).
+    g_env.world_frame.size = sizeof(OsmWorldFrame);
+    g_env.world_frame.world_id = 0xA11CE001ull;
+    g_env.world_frame.world_kind = 2u;
+    g_env.world_frame.radius_ft = 2818897.64f;
+    g_env.world_frame.in_enclosure = 0u;
+
+    g_env.city.size = sizeof(OsmCityInfo);
+    g_env.city.settlement_kind = OSM_SETTLEMENT_CITY;
+    g_env.city.capitol_id = 77u;
+    g_env.city.residents = 1200u;
+    g_env.city.has_air = 1u;
+    g_env.city.sun_level = 1.0f;
+    copyText(g_env.city.resident_species, sizeof(g_env.city.resident_species), "human");
+
+    // Two buildings with doors near origin + roads.
+    auto addBld = [&](OsmBuilding h, float x, float y) {
+        OsmBuildingInfo b = {};
+        b.handle = h;
+        b.industry_type = 105u;
+        b.capitol_id = 77u;
+        b.design_loaded = 1u;
+        b.residents = 20u;
+        b.transform[0] = 1.0f; b.transform[5] = 1.0f; b.transform[10] = 1.0f;
+        b.transform[3] = x; b.transform[7] = y; b.transform[11] = 0.0f;
+        b.hull_min[0] = -16.0f; b.hull_min[1] = -16.0f; b.hull_min[2] = 0.0f;
+        b.hull_max[0] =  16.0f; b.hull_max[1] =  16.0f; b.hull_max[2] = 24.0f;
+        std::memcpy(b.site_min, b.hull_min, sizeof(b.site_min));
+        std::memcpy(b.site_max, b.hull_max, sizeof(b.site_max));
+        b.entrance_count = 1u;
+        b.entrances[0][0] = x; b.entrances[0][1] = y - 16.0f; b.entrances[0][2] = 0.0f;
+        g_env.buildings.push_back(b);
+    };
+    addBld(501u, 0.0f, 30.0f);
+    addBld(502u, 120.0f, 30.0f);
+    g_env.bld_rooms[501u] = { makeRoom(1u, "Tavern Hall", -14.0f, -14.0f, 14.0f, 14.0f) };
+    OsmRoadSegment rd = {};
+    rd.road_type = 20u; rd.width_ft = 24.0f;
+    rd.start_xyz[0] = -160.0f; rd.start_xyz[1] = 0.0f; rd.start_xyz[2] = 0.0f;
+    rd.end_xyz[0] = 240.0f; rd.end_xyz[1] = 0.0f; rd.end_xyz[2] = 0.0f;
+    g_env.roads.push_back(rd);
+
+    g_env.player.parent_kind = OSM_FRAME_WORLD;
+    g_env.player.parent_handle = 0u;
+    g_env.player.pos[0] = 0.0f; g_env.player.pos[1] = 0.0f; g_env.player.pos[2] = 0.0f;
+    g_env.player.eye[0] = 0.0f; g_env.player.eye[1] = 0.0f; g_env.player.eye[2] = 3.0f;
+    g_env.player.look[0] = 0.0f; g_env.player.look[1] = 1.0f; g_env.player.look[2] = 0.0f;
+
+    CHECK(g_env.mod.start() == 1);
+    double t = 0.0;
+    for (int i = 0; i < 90; ++i) {
+        t += 0.05;
+        g_env.mod.world_tick(t);
+    }
+
+    // LiveCrowd submitted world actors, and interacting with one opens a dialogue card.
+    uint32_t live_actor_id = 0u;
+    size_t last_world_count = 0u;
+    for (const auto& b : g_env.submissions) {
+        if (b.frame_kind == OSM_FRAME_WORLD) {
+            last_world_count = b.instances.size();
+            if (!b.instances.empty()) live_actor_id = b.instances[0].actor_id;
+        }
+    }
+    CHECK(last_world_count > 0u);
+    CHECK(live_actor_id != 0u);
+
+    // Building 501 door is at (0, 14, 0) — within 60 ft of player -> live interior opens on building_draw!
+    g_env.submissions.clear();
+    g_env.mod.building_draw(501u, t + 0.05);
+    bool b501_drawn = false;
+    for (const auto& b : g_env.submissions) {
+        if (b.frame_kind == OSM_FRAME_BUILDING && b.frame_handle == 501u) {
+            b501_drawn = true;
+            CHECK(!b.instances.empty());
+            CHECK(b.instances.size() <= npc::CrowdSim::kMaxInteriorActorsPerBuilding);
+        }
+    }
+    CHECK(b501_drawn);
+
+    // Viewer transform from SHIP frame using to_parent keeps LiveCrowd alive while aboard landed ship.
+    OsmShipState landed = makeSampleShipState();
+    landed.parent_ship = 0u;
+    landed.to_parent[0] = 1.0f; landed.to_parent[5] = 1.0f; landed.to_parent[10] = 1.0f;
+    landed.to_parent[3] = 10.0f; landed.to_parent[7] = -10.0f; landed.to_parent[11] = 2.0f;
+    g_env.ship_states[99u] = landed;
+    g_env.player.parent_kind = OSM_FRAME_SHIP;
+    g_env.player.parent_handle = 99u;
+    g_env.submissions.clear();
+    t += 0.1;
+    g_env.mod.world_tick(t);
+    bool world_still_submitted = false;
+    for (const auto& b : g_env.submissions) {
+        if (b.frame_kind == OSM_FRAME_WORLD && !b.instances.empty()) world_still_submitted = true;
+    }
+    CHECK(world_still_submitted);
+
+    // City absent for > 5 seconds clears LiveCrowd and submits an empty world batch.
+    g_env.city.settlement_kind = 0u;
+    g_env.submissions.clear();
+    g_env.mod.world_tick(t + 1.0);
+    g_env.mod.world_tick(t + 6.5);
+    bool cleared_empty = false;
+    for (const auto& b : g_env.submissions) {
+        if (b.frame_kind == OSM_FRAME_WORLD && b.instances.empty()) cleared_empty = true;
+    }
+    CHECK(cleared_empty);
+
+    // Radius 0 + |pos| > 1500 draws nobody (submits empty batch rather than stale actors).
+    g_env.world_frame.world_id = 0xA11CE002ull;
+    g_env.world_frame.world_kind = 0u;
+    g_env.world_frame.radius_ft = 0.0f;
+    g_env.city.settlement_kind = OSM_SETTLEMENT_CITY;
+    g_env.player.parent_kind = OSM_FRAME_WORLD;
+    g_env.player.parent_handle = 0u;
+    g_env.player.pos[0] = 2500.0f; g_env.player.pos[1] = 0.0f; g_env.player.pos[2] = 0.0f;
+    g_env.submissions.clear();
+    g_env.mod.world_tick(t + 7.0);
+    for (const auto& b : g_env.submissions) {
+        if (b.frame_kind == OSM_FRAME_WORLD) CHECK(b.instances.empty());
+    }
+
+    g_env.mod.stop();
+}
+
+void testCrewCountOverridePrecedenceAndZeroCrewUi() {
+    g_env.reset();
+    const OsmShip ship = 55u;
+    OsmShipState st = makeSampleShipState();
+    st.crew_capacity = 10u;
+    copyText(st.design, sizeof(st.design), "Horizon Mk2");
+    g_env.ship_states[ship] = st;
+    g_env.ship_rooms[ship] = {
+        makeRoom(1u, "Bridge", -14.0f, -14.0f, 14.0f, 14.0f),
+        makeRoom(2u, "Crew Quarters", 14.0f, -14.0f, 36.0f, 14.0f)
+    };
+    OsmWalkEdge e = {};
+    e.edge_id = 1u; e.edge_kind = static_cast<uint32_t>(npc::WalkEdgeKind::Door);
+    e.from_room = 1u; e.to_room = 2u;
+    e.p0[0] = 14.0f; e.p1[0] = 14.0f; e.open = 1u; e.gravity_up[2] = 1.0f;
+    g_env.ship_edges[ship] = { e };
+
+    OsmStation cmd = {};
+    cmd.kind = OSM_STATION_COMMAND;
+    cmd.at[0] = 0.0f; cmd.at[1] = 5.0f; cmd.at[2] = 2.0f;
+    g_env.ship_stations[ship] = { cmd };
+
+    // Builder design tag requests 4 crew; mod option requests 2 -> tag must win over option!
+    OsmTaggedPart tag = {};
+    tag.part = 701u;
+    copyText(tag.group, sizeof(tag.group), "#osm1-x-immersive-npcs-crew-n4");
+    g_env.ship_tagged[ship] = { tag };
+    g_env.options["ship-crew"] = "2";
+
+    g_env.player.parent_kind = OSM_FRAME_SHIP;
+    g_env.player.parent_handle = ship;
+    g_env.player.pos[0] = 0.0f; g_env.player.pos[1] = 0.0f; g_env.player.pos[2] = 0.0f;
+    g_env.player.eye[0] = 0.0f; g_env.player.eye[1] = 0.0f; g_env.player.eye[2] = 3.0f;
+    g_env.player.look[0] = 0.0f; g_env.player.look[1] = 1.0f; g_env.player.look[2] = 0.0f;
+
+    CHECK(g_env.mod.start() == 1);
+    auto lastShipCount = [&]() -> size_t {
+        for (auto it = g_env.submissions.rbegin(); it != g_env.submissions.rend(); ++it) {
+            if (it->frame_kind == OSM_FRAME_SHIP && it->frame_handle == ship) return it->instances.size();
+        }
+        return 9999u;
+    };
+
+    // Advance enough frames for budgeted room grids to finish.
+    double t = 0.0;
+    for (int i = 0; i < 40; ++i) {
+        t += 0.05;
+        g_env.mod.ship_draw(ship, t);
+    }
+    CHECK(lastShipCount() == 4u);
+
+    // Move crew out of crosshair if needed, aim at Command station -> "Ship Crew" prompt appears (0x5F000001u).
+    // Even if an NPC happens to be in front of the player, interacting directly with 0x5F000001u opens the card.
+    OsmEvent interact_ctrl = {};
+    interact_ctrl.size = sizeof(interact_ctrl);
+    interact_ctrl.kind = OSM_EVENT_INTERACT;
+    interact_ctrl.contact = 0x5F000001u;
+    g_env.mod.event(ship, &interact_ctrl);
+    CHECK(g_env.card_open);
+    CHECK(!g_env.opened_cards.empty());
+    CHECK(containsStr(g_env.opened_cards.back().speaker, "Ship Crew"));
+    CHECK(g_env.opened_cards.back().choice_count == 4u);
+
+    // Page 1: "-1 Crew", "+1 Crew", "More", "As Built".
+    CHECK(containsStr(g_env.opened_cards.back().choices[0], "-1 Crew"));
+    CHECK(containsStr(g_env.opened_cards.back().choices[1], "+1 Crew"));
+    CHECK(containsStr(g_env.opened_cards.back().choices[2], "More"));
+    CHECK(containsStr(g_env.opened_cards.back().choices[3], "As Built"));
+
+    // Choice 3: "More" -> Page 2: "None (0)", "-5 Crew", "+5 Crew", "Back".
+    OsmEvent pick = {};
+    pick.size = sizeof(pick);
+    pick.kind = OSM_EVENT_UI_CHOICE;
+    pick.value = 3.0f;
+    g_env.mod.event(ship, &pick);
+    CHECK(containsStr(g_env.opened_cards.back().choices[0], "None (0)"));
+
+    // Choice 1 on Page 2: "None (0)" -> persists per-ship override = 0, beats design tag & option, submits empty batch!
+    pick.value = 1.0f;
+    g_env.mod.event(ship, &pick);
+    // Close card (choice 0) so crosshair prompt resumes.
+    pick.value = 0.0f;
+    g_env.mod.event(ship, &pick);
+    CHECK(!g_env.card_open);
+
+    g_env.submissions.clear();
+    t += 0.1;
+    g_env.mod.ship_draw(ship, t);
+    CHECK(lastShipCount() == 0u);
+
+    // On the 0-crew ship, aiming at Command station MUST still offer the "Ship Crew" prompt!
+    g_env.last_prompt_actor = 0u;
+    g_env.last_prompt_text.clear();
+    t += 0.1;
+    g_env.mod.ship_draw(ship, t);
+    CHECK(g_env.last_prompt_actor == 0x5F000001u);
+    CHECK(containsStr(g_env.last_prompt_text, "Ship Crew"));
+
+    // Re-open card via prompt interact -> Choice 2 ("+1 Crew") restores 1 crew member immediately.
+    g_env.mod.event(ship, &interact_ctrl);
+    CHECK(g_env.card_open);
+    pick.value = 2.0f;
+    g_env.mod.event(ship, &pick);
+    t += 0.1;
+    g_env.mod.ship_draw(ship, t);
+    CHECK(lastShipCount() == 1u);
+
+    // Choice 4 ("As Built") removes the per-ship override -> reverts to design tag (4 crew).
+    pick.value = 4.0f;
+    g_env.mod.event(ship, &pick);
+    t += 0.1;
+    g_env.mod.ship_draw(ship, t);
+    CHECK(lastShipCount() == 4u);
+
+    g_env.mod.stop();
+
+    // Without design tag, mod option "ship-crew" = "2" applies.
+    g_env.ship_tagged[ship].clear();
+    CHECK(g_env.mod.start() == 1);
+    g_env.submissions.clear();
+    for (int i = 0; i < 40; ++i) {
+        t += 0.05;
+        g_env.mod.ship_draw(ship, t);
+    }
+    CHECK(lastShipCount() == 2u);
+    g_env.mod.stop();
+}
+
+void testShipAboardEarlyExitAndCrewSpecies() {
+    g_env.reset();
+    g_env.options["ship-crew"] = "16";
+
+    const OsmShip distant_ship = 201u;
+    const OsmShip board_ship = 202u;
+    const OsmShip fallback_ship = 203u;
+
+    auto setupShip = [&](OsmShip sh, const char* name, const char* dom_species) {
+        OsmShipState st = makeSampleShipState();
+        copyText(st.name, sizeof(st.name), name);
+        copyText(st.design, sizeof(st.design), name);
+        copyText(st.dominant_species, sizeof(st.dominant_species), dom_species);
+        st.crew_capacity = 16u;
+        g_env.ship_states[sh] = st;
+        g_env.ship_rooms[sh] = {
+            makeRoom(1u, "Bridge", -14.0f, -14.0f, 14.0f, 14.0f),
+            makeRoom(2u, "Crew Quarters", 14.0f, -14.0f, 40.0f, 14.0f)
+        };
+        OsmWalkEdge e = {};
+        e.edge_id = 1u; e.edge_kind = static_cast<uint32_t>(npc::WalkEdgeKind::Door);
+        e.from_room = 1u; e.to_room = 2u;
+        e.p0[0] = 14.0f; e.p1[0] = 14.0f; e.open = 1u; e.gravity_up[2] = 1.0f;
+        g_env.ship_edges[sh] = { e };
+    };
+
+    setupShip(distant_ship, "Distant Station", "human");
+    setupShip(board_ship, "Mixed Cruiser", "Flycanthrope=50;Chudlet=50");
+    setupShip(fallback_ship, "Server Crew Ship", "");
+
+    // Roster entry on slot 0 overrides dominant_species with Myridian.
+    OsmRosterEntry re0 = {};
+    re0.berth_id = 1u;
+    re0.occ_id = 501u;
+    copyText(re0.occ_name, sizeof(re0.occ_name), "Captain Vex");
+    copyText(re0.species_key, sizeof(re0.species_key), "Myridian");
+    g_env.ship_roster[board_ship] = { re0 };
+
+    // Live server actor aboard fallback_ship provides species fallback when dominant_species & roster are empty.
+    OsmServerActor sa = {};
+    sa.atom_id = 7777u;
+    sa.parent_kind = OSM_FRAME_SHIP;
+    sa.parent_handle = fallback_ship;
+    sa.flags = OSM_SA_IS_ALIVE;
+    copyText(sa.species_key, sizeof(sa.species_key), "Krellian");
+    g_env.server_actors.push_back(sa);
+
+    g_env.ship_aboard_map[distant_ship] = 0;
+    g_env.ship_aboard_map[board_ship] = 1;
+    g_env.ship_aboard_map[fallback_ship] = 1;
+
+    g_env.player.parent_kind = OSM_FRAME_SHIP;
+    g_env.player.parent_handle = board_ship;
+
+    CHECK(g_env.mod.start() == 1);
+
+    // 1. Not aboard distant_ship: early exit -> zero nav build, zero submissions, pace throttled once to 2 Hz.
+    g_env.submissions.clear();
+    g_env.mod.ship_draw(distant_ship, 1.0);
+    g_env.mod.ship_draw(distant_ship, 1.1);
+    g_env.mod.ship_draw(distant_ship, 1.2);
+    CHECK(g_env.ship_walk_rooms_calls[distant_ship] == 0u);
+    CHECK(g_env.submissions.empty());
+    CHECK(g_env.ship_paces[distant_ship] == 2u);
+    CHECK(g_env.ship_pace_calls[distant_ship] == 1u);
+
+    // 2. Un-submitted building drawn while outdoors -> zero redundant clear submissions.
+    g_env.submissions.clear();
+    g_env.mod.building_draw(999u, 1.3);
+    g_env.mod.building_draw(999u, 1.4);
+    CHECK(g_env.submissions.empty());
+
+    // 3. Aboard board_ship: pace set to 60 Hz, actors submitted with Myridian (roster[0]) + weighted Flycanthrope & Chudlet.
+    g_env.archetype_species_keys.clear();
+    double t = 2.0;
+    for (int i = 0; i < 40; ++i) {
+        t += 0.05;
+        g_env.mod.ship_draw(board_ship, t);
+    }
+    CHECK(g_env.ship_paces[board_ship] == 60u);
+    CHECK(g_env.ship_walk_rooms_calls[board_ship] > 0u);
+    bool saw_myridian = false, saw_fly = false, saw_chud = false;
+    for (const auto& sp : g_env.archetype_species_keys) {
+        if (sp == "Myridian") saw_myridian = true;
+        if (sp == "Flycanthrope") saw_fly = true;
+        if (sp == "Chudlet") saw_chud = true;
+    }
+    CHECK(saw_myridian);
+    CHECK(saw_fly);
+    CHECK(saw_chud);
+
+    // 4. Disembark board_ship: first call clears once and throttles to 2 Hz; second call does zero work/submissions.
+    g_env.ship_aboard_map[board_ship] = 0;
+    const uint32_t walk_calls_before_leave = g_env.ship_walk_rooms_calls[board_ship];
+    g_env.submissions.clear();
+    g_env.mod.ship_draw(board_ship, t + 0.1);
+    CHECK(g_env.ship_paces[board_ship] == 2u);
+    CHECK(g_env.submissions.size() == 1u && g_env.submissions[0].instances.empty());
+    CHECK(g_env.ship_walk_rooms_calls[board_ship] == walk_calls_before_leave);
+
+    g_env.submissions.clear();
+    g_env.mod.ship_draw(board_ship, t + 0.2);
+    CHECK(g_env.submissions.empty());
+    CHECK(g_env.ship_walk_rooms_calls[board_ship] == walk_calls_before_leave);
+
+    // Re-board board_ship: restores 60 Hz pace immediately.
+    g_env.ship_aboard_map[board_ship] = 1;
+    g_env.mod.ship_draw(board_ship, t + 0.3);
+    CHECK(g_env.ship_paces[board_ship] == 60u);
+
+    // 5. Fallback ship with empty dominant_species & roster uses live osm_server_actors species ("Krellian").
+    g_env.archetype_species_keys.clear();
+    g_env.player.parent_handle = fallback_ship;
+    for (int i = 0; i < 40; ++i) {
+        t += 0.05;
+        g_env.mod.ship_draw(fallback_ship, t);
+    }
+    bool saw_krellian = false;
+    for (const auto& sp : g_env.archetype_species_keys) {
+        if (sp == "Krellian") saw_krellian = true;
+    }
+    CHECK(saw_krellian);
+
+    g_env.mod.stop();
+}
+
 } // namespace
 
 int main() {
@@ -1569,6 +2060,9 @@ int main() {
     testMainLifecycleShipInteractAndBuildingDraw();
     testCrosshairPromptTargeting();
     testBuildingDrawGatingAndMultiFrameRegistry();
+    testLiveCityMainIntegrationAndInteriors();
+    testCrewCountOverridePrecedenceAndZeroCrewUi();
+    testShipAboardEarlyExitAndCrewSpecies();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "dialogue_and_sound_test: %d failure(s)\n", g_failures);

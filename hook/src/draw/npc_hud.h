@@ -6,6 +6,7 @@
 
 #include <QHash>
 #include <QMutex>
+#include <QSet>
 #include <QString>
 #include <QVector>
 
@@ -91,11 +92,21 @@ public:
     QVector<BubbleEntry> liveBubbles(double nowSec = -1.0) const;
     void pruneExpired(double nowSec = -1.0);
 
+    struct AnchorUpdate
+    {
+        uint32_t actorId = 0u;
+        float pos[3] = {};
+    };
+
     void setClock(std::function<double()> nowSec);
     void setActorAnchor(uint32_t actorId, const float pos[3], const QString& roomKey = QString());
     void setActorAnchorForMod(const QString& modId, uint32_t actorId, const float pos[3], const QString& roomKey = QString());
     void clearActorAnchor(uint32_t actorId);
     void clearActorAnchorForMod(const QString& modId, uint32_t actorId);
+    // Drops this mod's anchors in `roomKey` whose actor isn't in the set, with the bubbles and the prompt of those actors.
+    void keepAnchorsForMod(const QString& modId, const QString& roomKey, const QSet<uint32_t>& actorIds);
+    // Single-lock batched equivalent of repeated setActorAnchorForMod + keepAnchorsForMod for one mod/frame.
+    void syncAnchorsForMod(const QString& modId, const QString& roomKey, const AnchorUpdate* list, size_t count);
     void setCameraFrame(const double vpColMajor[16], const float eye[3], const QString& roomKey = QString());
 
     bool shouldAutoDismissCard(const float playerPos[3], bool inCombat, bool modalUiOpen,
@@ -105,6 +116,7 @@ public:
                           QString* outOwnerMod = nullptr);
 
     // Pure helpers for distance/expiry fading and GL 3.2 Core #version 150 shaders.
+    static bool showsInFrame(const QString& roomKey, const QString& cameraKey);
     static float distanceFade(float distFt);
     static float timeFade(double nowSec, double expiresAt);
     static const char* bubbleVertexShaderSource();

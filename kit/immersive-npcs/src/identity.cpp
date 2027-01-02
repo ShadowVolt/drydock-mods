@@ -141,7 +141,83 @@ size_t boundedStrLen(const char* s, size_t max_len) {
     return len;
 }
 
+bool isAsciiSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+}
+
+std::string trimAscii(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && isAsciiSpace(s[start])) ++start;
+    size_t end = s.size();
+    while (end > start && isAsciiSpace(s[end - 1])) --end;
+    return s.substr(start, end - start);
+}
+
+bool parsePositiveWeight(const std::string& s, uint32_t& out) {
+    if (s.empty()) return false;
+    uint32_t val = 0u;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10u + static_cast<uint32_t>(c - '0');
+        if (val > 10000u) return false;
+    }
+    if (val == 0u) return false;
+    out = val;
+    return true;
+}
+
 } // namespace
+
+std::vector<WeightedSpecies> parseWeightedSpecies(const std::string& raw) {
+    std::vector<WeightedSpecies> out;
+    size_t pos = 0;
+    while (pos <= raw.size()) {
+        const size_t sep = raw.find(';', pos);
+        const size_t end = (sep == std::string::npos) ? raw.size() : sep;
+        std::string token = trimAscii(raw.substr(pos, end - pos));
+        if (!token.empty()) {
+            std::string name = token;
+            uint32_t weight = 1u;
+            const size_t eq = token.rfind('=');
+            if (eq != std::string::npos) {
+                const std::string suffix = trimAscii(token.substr(eq + 1));
+                uint32_t parsed = 0u;
+                if (parsePositiveWeight(suffix, parsed)) {
+                    name = trimAscii(token.substr(0, eq));
+                    weight = parsed;
+                }
+            }
+            if (!name.empty()) {
+                WeightedSpecies entry;
+                entry.name = std::move(name);
+                entry.weight = weight;
+                out.push_back(std::move(entry));
+            }
+        }
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+    }
+    return out;
+}
+
+std::string pickWeightedSpecies(const std::vector<WeightedSpecies>& list, uint64_t seed) {
+    if (list.empty()) return {};
+    if (list.size() == 1u) return list[0].name;
+    uint64_t total = 0u;
+    for (const WeightedSpecies& entry : list) {
+        if (entry.weight > 0u && !entry.name.empty()) {
+            total += static_cast<uint64_t>(entry.weight);
+        }
+    }
+    if (total == 0u) return list[0].name;
+    uint64_t pick = splitMix64(seed ^ 0x5350454349455331ull) % total;
+    for (const WeightedSpecies& entry : list) {
+        if (entry.weight == 0u || entry.name.empty()) continue;
+        if (pick < static_cast<uint64_t>(entry.weight)) return entry.name;
+        pick -= static_cast<uint64_t>(entry.weight);
+    }
+    return list.back().name;
+}
 
 uint64_t IdentityStore::hashPair(uint64_t entity_id, uint32_t slot_idx) {
     const uint64_t a = splitMix64(entity_id ^ 0x4f534d5f4e504331ull);

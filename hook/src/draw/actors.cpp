@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "actors.h"
 #include "core/binding.h"
+#include "draw/body.h"
+#include "draw/lights.h"
 #include "draw/parts.h"
 #include "game/names.h"
 #include "mods/packs.h"
@@ -13,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMutexLocker>
+#include <QObject>
 #include <QOpenGLContext>
 #include <QSurfaceFormat>
 #include <qopengl.h>
@@ -66,6 +69,36 @@
 #ifndef GL_POLYGON_OFFSET_FILL
 #define GL_POLYGON_OFFSET_FILL 0x8037
 #endif
+#ifndef GL_CULL_FACE_MODE
+#define GL_CULL_FACE_MODE 0x0B45
+#endif
+#ifndef GL_UNIFORM_BUFFER_BINDING
+#define GL_UNIFORM_BUFFER_BINDING 0x8A28
+#endif
+#ifndef GL_INVALID_INDEX
+#define GL_INVALID_INDEX 0xFFFFFFFFu
+#endif
+#ifndef GL_FRONT_FACE
+#define GL_FRONT_FACE 0x0B46
+#endif
+#ifndef GL_SAMPLES_PASSED
+#define GL_SAMPLES_PASSED 0x8914
+#endif
+#ifndef GL_ANY_SAMPLES_PASSED
+#define GL_ANY_SAMPLES_PASSED 0x8C2F
+#endif
+#ifndef GL_MAJOR_VERSION
+#define GL_MAJOR_VERSION 0x821B
+#endif
+#ifndef GL_MINOR_VERSION
+#define GL_MINOR_VERSION 0x821C
+#endif
+#ifndef GL_QUERY_RESULT
+#define GL_QUERY_RESULT 0x8866
+#endif
+#ifndef GL_QUERY_RESULT_AVAILABLE
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
+#endif
 
 namespace draw {
 
@@ -76,10 +109,96 @@ constexpr uint64_t kOutfitMaskBytes = 1024ull * 1024ull * 4ull;
 constexpr uint64_t kOutfitTotalBytes = kOutfitAlbedoBytes + kOutfitMaskBytes;
 constexpr uint32_t kDefaultPoseFrames = 16u;
 constexpr uint32_t kMaxPoseClips = 32u;
+constexpr uint32_t kMaxCustomPoseClips = 65u;
+constexpr uint32_t kMaxCustomPoseFrames = 256u;
+constexpr uint32_t kMaxPoseTexHeight = 4096u;
 constexpr uint32_t kInstanceTexels = 7u;
 constexpr uint32_t kPropInstanceTexels = 5u;
 constexpr uint32_t kMax3dsChunks = 4096u;
 constexpr uint32_t kMax3dsVertices = 65535u;
+constexpr float kOcclusionCellXY = 48.f;
+constexpr float kOcclusionCellZ = 32.f;
+constexpr uint32_t kMaxOcclusionCells = 256u;
+constexpr uint32_t kOcclusionStaleFrames = 60u;
+
+struct Frustum5
+{
+    float p[5][4] = {};
+    bool valid = false;
+
+    static Frustum5 fromMvp(const float m[16])
+    {
+        Frustum5 f;
+        if (!m)
+            return f;
+        for (int i = 0; i < 16; ++i) {
+            if (!std::isfinite(m[i]))
+                return f;
+        }
+        const float raw[5][4] = {
+            {m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]}, // Left
+            {m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]}, // Right
+            {m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]}, // Bottom
+            {m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]}, // Top
+            {m[3] + m[2], m[7] + m[6], m[11] + m[10], m[15] + m[14]}, // Near
+        };
+        for (int i = 0; i < 5; ++i) {
+            const float len = std::sqrt(raw[i][0] * raw[i][0] + raw[i][1] * raw[i][1] + raw[i][2] * raw[i][2]);
+            if (!std::isfinite(len) || len < 1e-6f)
+                return f;
+            const float inv = 1.f / len;
+            f.p[i][0] = raw[i][0] * inv;
+            f.p[i][1] = raw[i][1] * inv;
+            f.p[i][2] = raw[i][2] * inv;
+            f.p[i][3] = raw[i][3] * inv;
+        }
+        f.valid = true;
+        return f;
+    }
+
+    bool testSphere(const float center[3], float radius) const
+    {
+        if (!valid || !center)
+            return true;
+        if (!std::isfinite(center[0]) || !std::isfinite(center[1]) || !std::isfinite(center[2]))
+            return true;
+        const float r = (std::isfinite(radius) && radius > 0.f) ? radius : 0.f;
+        for (int i = 0; i < 5; ++i) {
+            const float d = p[i][0] * center[0] + p[i][1] * center[1] + p[i][2] * center[2] + p[i][3];
+            if (d < -r)
+                return false;
+        }
+        return true;
+    }
+};
+
+struct CellKey
+{
+    int64_t cx = 0;
+    int64_t cy = 0;
+    int64_t cz = 0;
+    bool operator==(const CellKey& o) const { return cx == o.cx && cy == o.cy && cz == o.cz; }
+};
+
+struct CellKeyHash
+{
+    size_t operator()(const CellKey& k) const noexcept
+    {
+        uint64_t h = uint64_t(k.cx) * 73856093ull;
+        h ^= uint64_t(k.cy) * 19349663ull;
+        h ^= uint64_t(k.cz) * 83492791ull;
+        return size_t(h ^ (h >> 32));
+    }
+};
+
+struct OcclusionCellState
+{
+    GLuint queryId = 0;
+    bool queryPending = false;
+    bool occluded = false;
+    uint32_t lastSeenFrame = 0;
+    uint32_t lastQueriedFrame = 0;
+};
 
 constexpr float kIdentity3x4[12] = {
     1.f, 0.f, 0.f, 0.f,
@@ -105,6 +224,7 @@ const char* const kCanonicalClipNames[Actors::kCanonicalClipCount] = {
     F(void, CompileShader, (GLuint)) \
     F(GLuint, CreateProgram, ()) \
     F(GLuint, CreateShader, (GLenum)) \
+    F(void, CullFace, (GLenum)) \
     F(void, DeleteBuffers, (GLsizei, const GLuint*)) \
     F(void, DeleteProgram, (GLuint)) \
     F(void, DeleteShader, (GLuint)) \
@@ -116,6 +236,7 @@ const char* const kCanonicalClipNames[Actors::kCanonicalClipCount] = {
     F(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void*, GLsizei)) \
     F(void, Enable, (GLenum)) \
     F(void, EnableVertexAttribArray, (GLuint)) \
+    F(void, FrontFace, (GLenum)) \
     F(void, GenBuffers, (GLsizei, GLuint*)) \
     F(void, GenTextures, (GLsizei, GLuint*)) \
     F(void, GenVertexArrays, (GLsizei, GLuint*)) \
@@ -136,7 +257,9 @@ const char* const kCanonicalClipNames[Actors::kCanonicalClipCount] = {
     F(void, Uniform1f, (GLint, GLfloat)) \
     F(void, Uniform1i, (GLint, GLint)) \
     F(void, Uniform3f, (GLint, GLfloat, GLfloat, GLfloat)) \
+    F(void, Uniform3fv, (GLint, GLsizei, const GLfloat*)) \
     F(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat)) \
+    F(void, Uniform4fv, (GLint, GLsizei, const GLfloat*)) \
     F(void, UniformMatrix4fv, (GLint, GLsizei, GLboolean, const GLfloat*)) \
     F(void, UseProgram, (GLuint)) \
     F(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void*))
@@ -146,6 +269,20 @@ struct ActorGlProcs
 #define OSM_ACT_FIELD(ret, name, args) ret(APIENTRY* name) args = nullptr;
     OSM_ACT_GL_PROCS(OSM_ACT_FIELD)
 #undef OSM_ACT_FIELD
+    GLuint(APIENTRY* GetUniformBlockIndex)(GLuint, const char*) = nullptr;
+    void(APIENTRY* UniformBlockBinding)(GLuint, GLuint, GLuint) = nullptr;
+    void(APIENTRY* GetIntegeri_v)(GLenum, GLuint, GLint*) = nullptr;
+    void(APIENTRY* GenQueries)(GLsizei, GLuint*) = nullptr;
+    void(APIENTRY* DeleteQueries)(GLsizei, const GLuint*) = nullptr;
+    void(APIENTRY* BeginQuery)(GLenum, GLuint) = nullptr;
+    void(APIENTRY* EndQuery)(GLenum) = nullptr;
+    void(APIENTRY* GetQueryObjectuiv)(GLuint, GLenum, GLuint*) = nullptr;
+    void(APIENTRY* DrawElements)(GLenum, GLsizei, GLenum, const void*) = nullptr;
+
+    bool hasOcclusionQueries() const
+    {
+        return GenQueries && DeleteQueries && BeginQuery && EndQuery && GetQueryObjectuiv && DrawElements;
+    }
 
     bool resolve(QOpenGLContext* ctx)
     {
@@ -157,6 +294,15 @@ struct ActorGlProcs
     if (!name) return false;
         OSM_ACT_GL_PROCS(OSM_ACT_LOAD)
 #undef OSM_ACT_LOAD
+        GetUniformBlockIndex = reinterpret_cast<GLuint(APIENTRY*)(GLuint, const char*)>(ctx->getProcAddress("glGetUniformBlockIndex"));
+        UniformBlockBinding = reinterpret_cast<void(APIENTRY*)(GLuint, GLuint, GLuint)>(ctx->getProcAddress("glUniformBlockBinding"));
+        GetIntegeri_v = reinterpret_cast<void(APIENTRY*)(GLenum, GLuint, GLint*)>(ctx->getProcAddress("glGetIntegeri_v"));
+        GenQueries = reinterpret_cast<void(APIENTRY*)(GLsizei, GLuint*)>(ctx->getProcAddress("glGenQueries"));
+        DeleteQueries = reinterpret_cast<void(APIENTRY*)(GLsizei, const GLuint*)>(ctx->getProcAddress("glDeleteQueries"));
+        BeginQuery = reinterpret_cast<void(APIENTRY*)(GLenum, GLuint)>(ctx->getProcAddress("glBeginQuery"));
+        EndQuery = reinterpret_cast<void(APIENTRY*)(GLenum)>(ctx->getProcAddress("glEndQuery"));
+        GetQueryObjectuiv = reinterpret_cast<void(APIENTRY*)(GLuint, GLenum, GLuint*)>(ctx->getProcAddress("glGetQueryObjectuiv"));
+        DrawElements = reinterpret_cast<void(APIENTRY*)(GLenum, GLsizei, GLenum, const void*)>(ctx->getProcAddress("glDrawElements"));
         return true;
     }
 };
@@ -182,12 +328,18 @@ public:
         gl.GetIntegerv(GL_TEXTURE_BINDING_BUFFER, &m_texBuf3);
         gl.ActiveTexture(GL_TEXTURE4);
         gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &m_tex4);
+        gl.ActiveTexture(GL_TEXTURE5);
+        gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &m_tex5);
+        gl.ActiveTexture(GL_TEXTURE6);
+        gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &m_tex6);
         gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &m_unpackAlign);
         for (int i = 0; i < 4; ++i)
             m_switches[i] = gl.IsEnabled(kSwitches[i]);
         gl.GetIntegerv(GL_DEPTH_FUNC, &m_depthFunc);
         gl.GetBooleanv(GL_DEPTH_WRITEMASK, &m_depthMask);
         gl.GetBooleanv(GL_COLOR_WRITEMASK, m_colorMask);
+        gl.GetIntegerv(GL_FRONT_FACE, &m_frontFace);
+        gl.GetIntegerv(GL_CULL_FACE_MODE, &m_cullFace);
         gl.GetIntegerv(GL_BLEND_SRC_RGB, &m_blendSrcRgb);
         gl.GetIntegerv(GL_BLEND_DST_RGB, &m_blendDstRgb);
         gl.GetIntegerv(GL_BLEND_SRC_ALPHA, &m_blendSrcAlpha);
@@ -200,12 +352,18 @@ public:
     {
         m_gl.PolygonOffset(m_offFactor, m_offUnits);
         m_gl.BlendFuncSeparate(GLenum(m_blendSrcRgb), GLenum(m_blendDstRgb), GLenum(m_blendSrcAlpha), GLenum(m_blendDstAlpha));
+        m_gl.CullFace(GLenum(m_cullFace));
+        m_gl.FrontFace(GLenum(m_frontFace));
         m_gl.ColorMask(m_colorMask[0], m_colorMask[1], m_colorMask[2], m_colorMask[3]);
         m_gl.DepthMask(m_depthMask);
         m_gl.DepthFunc(GLenum(m_depthFunc));
         for (int i = 0; i < 4; ++i)
             m_switches[i] ? m_gl.Enable(kSwitches[i]) : m_gl.Disable(kSwitches[i]);
         m_gl.PixelStorei(GL_UNPACK_ALIGNMENT, m_unpackAlign);
+        m_gl.ActiveTexture(GL_TEXTURE6);
+        m_gl.BindTexture(GL_TEXTURE_2D, GLuint(m_tex6));
+        m_gl.ActiveTexture(GL_TEXTURE5);
+        m_gl.BindTexture(GL_TEXTURE_2D, GLuint(m_tex5));
         m_gl.ActiveTexture(GL_TEXTURE4);
         m_gl.BindTexture(GL_TEXTURE_2D, GLuint(m_tex4));
         m_gl.ActiveTexture(GL_TEXTURE3);
@@ -231,28 +389,39 @@ private:
     static constexpr GLenum kSwitches[4] = {GL_BLEND, GL_DEPTH_TEST, GL_CULL_FACE, GL_POLYGON_OFFSET_FILL};
     const ActorGlProcs& m_gl;
     GLint m_program = 0, m_vao = 0, m_vbo = 0, m_ebo = 0, m_tbo = 0, m_unit = 0;
-    GLint m_tex0 = 0, m_tex1 = 0, m_tex2 = 0, m_texBuf3 = 0, m_tex4 = 0;
-    GLint m_unpackAlign = 4, m_depthFunc = GL_LESS;
+    GLint m_tex0 = 0, m_tex1 = 0, m_tex2 = 0, m_texBuf3 = 0, m_tex4 = 0, m_tex5 = 0, m_tex6 = 0;
+    GLint m_unpackAlign = 4, m_depthFunc = GL_LESS, m_frontFace = GL_CCW, m_cullFace = GL_BACK;
     GLint m_blendSrcRgb = GL_ONE, m_blendDstRgb = GL_ZERO, m_blendSrcAlpha = GL_ONE, m_blendDstAlpha = GL_ZERO;
     GLboolean m_switches[4] = {}, m_depthMask = GL_TRUE, m_colorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
     GLfloat m_offFactor = 0.f, m_offUnits = 0.f;
 };
 
-struct ActorGlBuffer
+struct ActorLodGlMesh
 {
     GLuint vao = 0;
     GLuint vbo = 0;
     GLuint ebo = 0;
+    GLsizei indexCount = 0;
+};
+
+struct ActorGlBuffer
+{
+    ActorLodGlMesh lods[3];
     GLuint poseTex = 0;
     GLuint customAlbedoTex = 0;
+    GLuint customMaskTex = 0;
     GLuint helmetTex = 0;
-    GLsizei indexCount = 0;
+    GLuint bareSkinTex = 0;
+    GLuint wingTex = 0;
     uint32_t boneCount = 61u;
     uint32_t poseClipCount = 1u;
     uint32_t poseFramesPerClip = 1u;
     uint32_t poseVersion = 0u;
     bool hasCustomAlbedo = false;
+    bool hasCustomMask = false;
     bool hasHelmetTex = false;
+    bool hasBareSkinTex = false;
+    bool hasWingTex = false;
 };
 
 struct OutfitGlTextures
@@ -266,17 +435,27 @@ struct PropGlBuffer
     GLuint vao = 0;
     GLuint vbo = 0;
     GLuint ebo = 0;
+    GLuint tex = 0;
     GLsizei indexCount = 0;
     int vertCount = 0;
+    bool hasTex = false;
+    float emissive = 0.f;
+    bool doubleSided = false;
 };
 
 struct ActorGlState
 {
     QOpenGLContext* context = nullptr;
+    bool failed = false;
+    std::shared_ptr<QObject> watch;
     ActorGlProcs gl;
     GLuint program = 0;
     GLuint shadowProgram = 0;
     GLuint propProgram = 0;
+    GLuint occProgram = 0;
+    GLuint occVao = 0;
+    GLuint occVbo = 0;
+    GLuint occEbo = 0;
     GLuint instBuffer = 0;
     GLuint instTex = 0;
     GLuint propInstBuffer = 0;
@@ -284,29 +463,47 @@ struct ActorGlState
     GLuint whiteTex = 0;
     GLuint zeroMaskTex = 0;
 
+    GLint ouMvp = -1, ouBoxMin = -1, ouBoxSize = -1;
+    GLenum occQueryTarget = GL_SAMPLES_PASSED;
+    uint32_t occFrameCounter = 0;
+    std::unordered_map<CellKey, OcclusionCellState, CellKeyHash> occCells;
+
     GLint uMv = -1, uMvp = -1, uInstances = -1, uPoseTex = -1;
     GLint uBoneCount = -1, uClipCount = -1, uFramesPerClip = -1;
     GLint uNeckBone = -1, uHeadBone = -1, uNeckPivot = -1, uHeadPivot = -1;
     GLint uOutfitUOffset = -1, uBodyScale = -1;
     GLint uAlbedo = -1, uMask = -1, uAccentPrimary = -1, uAccentSecondary = -1;
     GLint uHelmetTex = -1, uHasHelmetTex = -1, uHelmetTint = -1;
-    GLint uAmbient = -1, uFogColor = -1, uFogDensity = -1;
+    GLint uBareSkinTex = -1, uHasBareSkin = -1, uWingTex = -1, uHasWingTex = -1;
+    GLint uAmbient = -1, uSunScale = -1, uUseSceneLights = -1;
+    GLint uHasExpLight = -1, uExpInterior = -1;
+    GLint uSunCount = -1, uSunDir = -1, uSunColor = -1;
+    GLint uFogColor = -1, uFogDensity = -1;
     GLint uFarStart = -1, uFarEnd = -1;
+    GLint uLightCount = -1, uLightPos = -1, uLightDir = -1, uLightColor = -1, uLightAtten = -1;
 
     GLint suMvp = -1, suInstances = -1, suPoseTex = -1;
     GLint suBoneCount = -1, suClipCount = -1, suFramesPerClip = -1;
     GLint suNeckBone = -1, suHeadBone = -1, suBodyScale = -1;
 
-    GLint puMvp = -1, puInstances = -1, puAmbient = -1;
+    GLint puMv = -1, puMvp = -1, puInstances = -1, puAmbient = -1, puSunScale = -1, puUseSceneLights = -1;
+    GLint puHasExpLight = -1, puExpInterior = -1;
+    GLint puSunCount = -1, puSunDir = -1, puSunColor = -1;
+    GLint puLightCount = -1, puLightPos = -1, puLightDir = -1, puLightColor = -1, puLightAtten = -1;
+    GLint puHasTex = -1, puTex = -1, puEmissive = -1;
 
     QHash<OsmArchetype, ActorGlBuffer> archetypes;
     QHash<uint64_t, OutfitGlTextures> outfits;
     QHash<OsmMesh, PropGlBuffer> props;
+    QVector<OsmArchetype> pendingArchFree;
+    QVector<uint64_t> pendingOutfitFree;
+
+    void destroyIfCurrent();
 };
 
-QHash<const Actors*, std::shared_ptr<ActorGlState>>& actorGlStates()
+QHash<const Actors*, QHash<QOpenGLContext*, std::shared_ptr<ActorGlState>>>& actorGlStates()
 {
-    static QHash<const Actors*, std::shared_ptr<ActorGlState>> s;
+    static QHash<const Actors*, QHash<QOpenGLContext*, std::shared_ptr<ActorGlState>>> s;
     return s;
 }
 
@@ -326,6 +523,7 @@ uniform float u_outfitUOffset;
 uniform float u_bodyScale;
 uniform float u_farStart;
 uniform float u_farEnd;
+uniform vec3 u_ambient;
 
 in vec3 a_pos;
 in vec3 a_norm;
@@ -341,6 +539,10 @@ out vec4 v_light;
 out float v_viewDist;
 out float v_alpha;
 out float v_matSlot;
+out vec3 v_relPos;
+out vec3 v_sunDir;
+out vec3 v_upDir;
+out vec3 v_eyeNorm;
 
 void fetchBoneRows(int bone, int clipId, float phase, out vec4 r0, out vec4 r1, out vec4 r2)
 {
@@ -371,6 +573,18 @@ mat3 rotYawPitch(float yaw, float pitch)
     );
 }
 
+vec3 sunDirFromUp(vec3 rawUp)
+{
+    float ul = length(rawUp);
+    vec3 upDir = ul > 1e-4 ? (rawUp / ul) : vec3(0.0, 0.0, 1.0);
+    if (upDir.z > 0.999)
+        return normalize(vec3(0.45, 0.35, 0.82));
+    vec3 refAxis = abs(upDir.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 eastDir = normalize(cross(refAxis, upDir));
+    vec3 northDir = cross(upDir, eastDir);
+    return normalize(eastDir * 0.45 + northDir * 0.35 + upDir * 0.82);
+}
+
 void main()
 {
     int base = gl_InstanceID * 7;
@@ -388,6 +602,8 @@ void main()
     float headYaw = ctrl.y;
     float headPitch = ctrl.z;
     int flags = int(ctrl.w + 0.5);
+    if ((flags & 256) != 0)
+        v_light = vec4(u_ambient + v_light.rgb, 1.0);
 
     vec3 localPos = a_pos * u_bodyScale;
     if ((flags & 1) != 0 && a_matSlot > 1.5 && a_matSlot < 2.5) {
@@ -407,12 +623,15 @@ void main()
         if (w <= 0.0)
             continue;
         int bi = int(bIdx[i] + 0.5);
-        vec4 a0, a1, a2, b0, b1, b2;
-        fetchBoneRows(bi, clipA, anim.z, a0, a1, a2);
-        fetchBoneRows(bi, clipB, anim.w, b0, b1, b2);
-        vec4 r0 = mix(a0, b0, blend);
-        vec4 r1 = mix(a1, b1, blend);
-        vec4 r2 = mix(a2, b2, blend);
+        vec4 r0, r1, r2;
+        fetchBoneRows(bi, clipA, anim.z, r0, r1, r2);
+        if (blend > 0.001) {
+            vec4 b0, b1, b2;
+            fetchBoneRows(bi, clipB, anim.w, b0, b1, b2);
+            r0 = mix(r0, b0, blend);
+            r1 = mix(r1, b1, blend);
+            r2 = mix(r2, b2, blend);
+        }
         vec3 sp = vec3(dot(r0, vec4(localPos, 1.0)), dot(r1, vec4(localPos, 1.0)), dot(r2, vec4(localPos, 1.0)));
         vec3 sn = vec3(dot(r0.xyz, a_norm), dot(r1.xyz, a_norm), dot(r2.xyz, a_norm));
         if (bi == u_neckBone) {
@@ -428,16 +647,22 @@ void main()
         pNorm += sn * w;
     }
 
-    vec3 worldPos = vec3(dot(xf0, pPos), dot(xf1, pPos), dot(xf2, pPos));
-    vec3 worldNorm = vec3(dot(xf0.xyz, pNorm), dot(xf1.xyz, pNorm), dot(xf2.xyz, pNorm));
-    v_norm = normalize(length(worldNorm) > 1e-5 ? worldNorm : vec3(0.0, 0.0, 1.0));
+    vec3 relPos = vec3(dot(xf0, pPos), dot(xf1, pPos), dot(xf2, pPos));
+    vec3 relNorm = vec3(dot(xf0.xyz, pNorm), dot(xf1.xyz, pNorm), dot(xf2.xyz, pNorm));
+    v_relPos = relPos;
+    vec3 rawUp = vec3(xf0.z, xf1.z, xf2.z);
+    v_upDir = length(rawUp) > 1e-4 ? normalize(rawUp) : vec3(0.0, 0.0, 1.0);
+    v_sunDir = sunDirFromUp(rawUp);
+    v_norm = normalize(length(relNorm) > 1e-5 ? relNorm : vec3(0.0, 0.0, 1.0));
+    vec3 eyeN = mat3(u_mv) * v_norm;
+    v_eyeNorm = normalize(length(eyeN) > 1e-5 ? eyeN : vec3(0.0, 0.0, 1.0));
     v_uv = vec2(a_uv.x + u_outfitUOffset, a_uv.y);
     v_matSlot = a_matSlot;
 
-    vec4 viewPos = u_mv * vec4(worldPos, 1.0);
+    vec4 viewPos = u_mv * vec4(relPos, 1.0);
     v_viewDist = length(viewPos.xyz);
     v_alpha = 1.0 - smoothstep(u_farStart, u_farEnd, v_viewDist);
-    gl_Position = u_mvp * vec4(worldPos, 1.0);
+    gl_Position = u_mvp * vec4(relPos, 1.0);
 }
 )";
 
@@ -447,11 +672,92 @@ uniform sampler2D u_mask;
 uniform sampler2D u_helmetTex;
 uniform int u_hasHelmetTex;
 uniform vec3 u_helmetTint;
+uniform sampler2D u_bareSkinTex;
+uniform int u_hasBareSkin;
+uniform sampler2D u_wingTex;
+uniform int u_hasWingTex;
 uniform vec4 u_accentPrimary;
 uniform vec4 u_accentSecondary;
 uniform vec3 u_ambient;
+uniform float u_sunScale;
+uniform int u_useSceneLights;
+uniform int u_hasExpLight;
+uniform float u_expInterior;
+uniform int u_sunCount;
+uniform vec3 u_sunDir[3];
+uniform vec3 u_sunColor[3];
 uniform vec3 u_fogColor;
 uniform float u_fogDensity;
+uniform int u_lightCount;
+uniform vec3 u_lightPos[16];
+uniform vec3 u_lightDir[16];
+uniform vec3 u_lightColor[16];
+uniform vec4 u_lightAtten[16];
+
+// Matches OpenShoresMain H_ExpLight.glsl ExpLightBlock bound at GL_UNIFORM_BUFFER binding 8 (auglsl.cpp:105).
+layout(std140) uniform ExpLightBlock
+{
+    vec4 expLightA;
+    vec4 expLightB;
+    vec4 expLightC;
+    vec4 expLightD;
+    vec4 expSkySH[9];
+    vec4 expSkyRot[3];
+    vec4 expGroundA;
+    vec4 expGroundB;
+    vec4 expGroundC;
+};
+
+vec3 expDecode(vec3 c)
+{
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 expEncode(vec3 c)
+{
+    return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+vec3 expSkyIrr(vec3 N)
+{
+    vec3 rv = vec3(dot(expSkyRot[0].xyz, N), dot(expSkyRot[1].xyz, N), dot(expSkyRot[2].xyz, N));
+    vec3 n = normalize(length(rv) > 1e-5 ? rv : vec3(0.0, 0.0, 1.0));
+    vec3 band0 = expSkySH[0].rgb * 0.282095;
+    vec3 band1 = (expSkySH[1].rgb * n.y + expSkySH[2].rgb * n.z + expSkySH[3].rgb * n.x) * 0.488603;
+    vec3 band2 = (expSkySH[4].rgb * n.x * n.y + expSkySH[5].rgb * n.y * n.z + expSkySH[7].rgb * n.x * n.z) * 1.092548;
+    vec3 e = band0 + band1 + band2 + expSkySH[6].rgb * 0.315392 * (3.0 * n.z * n.z - 1.0)
+             + expSkySH[8].rgb * 0.546274 * (n.x * n.x - n.y * n.y);
+    return max(e, vec3(0.0));
+}
+
+vec3 expCity(vec3 ambient)
+{
+    vec3 c = expGroundC.rgb;
+    float k = max((ambient.r - ambient.b) / max(c.r - c.b, 1e-3), 0.0);
+    vec3 base = vec3(max(ambient.b - k * c.b, 0.0));
+    return max(expDecode(base + k * c) - expDecode(base), vec3(0.0));
+}
+
+vec3 expGroundFill(vec3 N)
+{
+    vec3 n = normalize(N);
+    return expGroundA.rgb * clamp(dot(n, expGroundB.xyz) * 0.5 + 0.5, 0.0, 1.0) + expSkyIrr(n) + vec3(expGroundB.w);
+}
+
+vec3 applyExpLight(vec3 color, vec3 ambient, vec3 N)
+{
+    if (expGroundA.w > 0.0) {
+        vec3 fill = (u_expInterior > 0.5) ? expDecode(ambient) : (expGroundFill(N) + expCity(ambient));
+        return mix(color, expEncode(max(color - ambient, vec3(0.0)) + fill), expGroundA.w);
+    }
+    if (expLightA.w <= 0.0)
+        return color;
+    vec3 sky = max(pow(max(ambient, vec3(0.0)), vec3(2.2)), expLightA.rgb * (1.0 - u_expInterior));
+    float wrap = expLightB.w;
+    float shine = clamp((dot(normalize(N), expLightC.xyz) + wrap) / (1.0 + wrap), 0.0, 1.0);
+    vec3 lin = max(color - ambient, vec3(0.0)) + sky + expLightB.rgb * shine * (1.0 - u_expInterior);
+    return mix(color, pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2)), expLightA.w);
+}
 
 in vec3 v_norm;
 in vec2 v_uv;
@@ -460,6 +766,10 @@ in vec4 v_light;
 in float v_viewDist;
 in float v_alpha;
 in float v_matSlot;
+in vec3 v_relPos;
+in vec3 v_sunDir;
+in vec3 v_upDir;
+in vec3 v_eyeNorm;
 
 out vec4 o_color;
 
@@ -469,13 +779,28 @@ void main()
         discard;
     vec3 tinted;
     float outAlpha;
-    if (u_hasHelmetTex != 0 && v_matSlot > 1.5) {
+    if (u_hasHelmetTex != 0 && v_matSlot > 1.5 && v_matSlot < 2.5) {
         // PA<0..7>Skull.3dsN carries its own helmet UV space (Vac<0..7>Helmet.png / PA<0..7>Helmet0.png) separate from the body suit sheet.
         vec4 hTex = texture(u_helmetTex, v_uv);
         if (hTex.a <= 0.05)
             discard;
         tinted = hTex.rgb * u_helmetTint;
         outAlpha = hTex.a;
+    } else if (v_matSlot > 3.5 && u_hasWingTex != 0) {
+        // Wings use their own horizontal strip cropped from Wings.png and never receive outfit fabric tinting.
+        vec4 wTex = texture(u_wingTex, v_uv);
+        if (wTex.a <= 0.05)
+            discard;
+        tinted = wTex.rgb;
+        outAlpha = wTex.a;
+    } else if ((u_hasBareSkin == 1 && v_matSlot > 1.5) || (u_hasBareSkin == 2 && v_matSlot > 2.5)) {
+        // Organic head/neck (slot 2) and tail/tip (slot 3, even in a suit) sample pure species skin/fur/scales without outfit tinting.
+        // When suited (u_hasBareSkin == 2), slot 2 (helmet) never falls back to bare skin if helmetTex is absent.
+        vec4 sTex = texture(u_bareSkinTex, v_uv);
+        if (sTex.a <= 0.05)
+            discard;
+        tinted = sTex.rgb;
+        outAlpha = sTex.a;
     } else {
         vec4 base = texture(u_albedo, v_uv);
         if (base.a <= 0.05)
@@ -489,12 +814,57 @@ void main()
     }
 
     vec3 n = normalize(v_norm);
-    float ndl = max(dot(n, normalize(vec3(0.45, 0.35, 0.82))), 0.0);
     // Light-space shadow attenuation awaits verified cascade VP offsets in builds.h.
     float shadow = 1.0;
 
-    vec3 amb = (v_light.a >= 0.0) ? v_light.rgb : u_ambient;
-    vec3 lit = amb + vec3(0.45 * ndl * shadow);
+    vec3 baseAmb = (v_light.a >= 0.0) ? v_light.rgb : (v_light.a < -1.5 ? (u_ambient + v_light.rgb) : u_ambient);
+    vec3 amb = baseAmb;
+    vec3 lit;
+    if (u_useSceneLights != 0) {
+        vec3 upDir = normalize(length(v_upDir) > 1e-4 ? v_upDir : vec3(0.0, 0.0, 1.0));
+        // Matches Body.f.glsl:360 spherical ambient hemisphere term.
+        amb = mix(baseAmb * 0.15, baseAmb, (dot(n, upDir) + 1.0) * 0.5);
+        lit = amb;
+        for (int i = 0; i < 3; ++i) {
+            if (i >= u_sunCount)
+                break;
+            vec3 sDir = normalize(length(u_sunDir[i]) > 1e-4 ? u_sunDir[i] : vec3(0.0, 0.0, 1.0));
+            lit += u_sunColor[i] * (max(dot(n, sDir), 0.0) * shadow);
+        }
+    } else {
+        vec3 sDir = normalize(length(v_sunDir) > 1e-4 ? v_sunDir : vec3(0.45, 0.35, 0.82));
+        float ndl = max(dot(n, sDir), 0.0);
+        lit = baseAmb + vec3(u_sunScale * ndl * shadow);
+    }
+
+    for (int i = 0; i < 16; ++i) {
+        if (i >= u_lightCount)
+            break;
+        vec3 toLight = u_lightPos[i] - v_relPos;
+        float dist = length(toLight);
+        if (dist < 1e-4)
+            continue;
+        vec3 lDir = toLight / dist;
+        float lNdl = max(dot(n, lDir), 0.0);
+        if (lNdl <= 0.0)
+            continue;
+        vec4 att = u_lightAtten[i];
+        // Matches Body.f.glsl:297 linear+quadratic attenuation with a 1.0 constant term to prevent close-range blowout under kL=0.005..0.0065 lamps.
+        float denom = 1.0 + max(att.x * dist + att.y * dist * dist, 0.0);
+        float falloff = 1.0 / denom;
+        if (att.w > -1.0 || att.z > -1.0) {
+            float cosAng = dot(-lDir, normalize(u_lightDir[i]));
+            float spot = (att.z > att.w) ? smoothstep(att.w, att.z, cosAng) : step(att.w, cosAng);
+            falloff *= spot;
+        }
+        lit += u_lightColor[i] * (lNdl * falloff);
+    }
+    if (u_hasExpLight != 0) {
+        vec3 eyeN = normalize(length(v_eyeNorm) > 1e-5 ? v_eyeNorm : vec3(0.0, 0.0, 1.0));
+        lit = applyExpLight(lit, amb, eyeN);
+    }
+    // Clamp lighting like Body.f.glsl:367 (leaving headroom for OSM_ACTOR_GLOW).
+    lit = (v_light.a < -1.5) ? clamp(lit, vec3(0.0), vec3(1.5)) : clamp(lit, vec3(0.0), vec3(1.0));
     vec3 color = tinted * lit;
     float fogFactor = clamp(1.0 - exp(-u_fogDensity * v_viewDist), 0.0, 1.0);
     color = mix(color, u_fogColor, fogFactor);
@@ -558,12 +928,15 @@ void main()
         if (w <= 0.0)
             continue;
         int bi = int(bIdx[i] + 0.5);
-        vec4 a0, a1, a2, b0, b1, b2;
-        fetchBoneRows(bi, clipA, anim.z, a0, a1, a2);
-        fetchBoneRows(bi, clipB, anim.w, b0, b1, b2);
-        vec4 r0 = mix(a0, b0, blend);
-        vec4 r1 = mix(a1, b1, blend);
-        vec4 r2 = mix(a2, b2, blend);
+        vec4 r0, r1, r2;
+        fetchBoneRows(bi, clipA, anim.z, r0, r1, r2);
+        if (blend > 0.001) {
+            vec4 b0, b1, b2;
+            fetchBoneRows(bi, clipB, anim.w, b0, b1, b2);
+            r0 = mix(r0, b0, blend);
+            r1 = mix(r1, b1, blend);
+            r2 = mix(r2, b2, blend);
+        }
         vec3 sp = vec3(dot(r0, vec4(localPos, 1.0)), dot(r1, vec4(localPos, 1.0)), dot(r2, vec4(localPos, 1.0)));
         pPos += vec4(sp, 1.0) * w;
     }
@@ -578,16 +951,43 @@ void main()
 }
 )";
 
+const char* const kOccVS = R"(#version 150
+uniform mat4 u_mvp;
+uniform vec3 u_boxMin;
+uniform vec3 u_boxSize;
+
+in vec3 a_pos;
+
+void main()
+{
+    vec3 p = u_boxMin + a_pos * u_boxSize;
+    gl_Position = u_mvp * vec4(p, 1.0);
+}
+)";
+
+const char* const kOccFS = R"(#version 150
+void main()
+{
+}
+)";
+
 const char* const kPropVS = R"(#version 150
+uniform mat4 u_mv;
 uniform mat4 u_mvp;
 uniform samplerBuffer u_instances;
 
 in vec3 a_pos;
 in vec3 a_norm;
+in vec2 a_uv;
 
 out vec3 v_norm;
+out vec2 v_uv;
 out vec4 v_tint;
 out vec4 v_light;
+out vec3 v_relPos;
+out vec3 v_sunDir;
+out vec3 v_upDir;
+out vec3 v_eyeNorm;
 
 void main()
 {
@@ -600,22 +1000,171 @@ void main()
     vec4 lp = vec4(a_pos, 1.0);
     vec3 wp = vec3(dot(xf0, lp), dot(xf1, lp), dot(xf2, lp));
     vec3 wn = vec3(dot(xf0.xyz, a_norm), dot(xf1.xyz, a_norm), dot(xf2.xyz, a_norm));
+    v_relPos = wp;
     v_norm = normalize(length(wn) > 1e-5 ? wn : vec3(0.0, 0.0, 1.0));
+    vec3 eyeN = mat3(u_mv) * v_norm;
+    v_eyeNorm = normalize(length(eyeN) > 1e-5 ? eyeN : vec3(0.0, 0.0, 1.0));
+    v_uv = a_uv;
+    vec3 rawUp = vec3(xf0.z, xf1.z, xf2.z);
+    float ul = length(rawUp);
+    vec3 upDir = ul > 1e-4 ? (rawUp / ul) : vec3(0.0, 0.0, 1.0);
+    v_upDir = upDir;
+    if (upDir.z > 0.999) {
+        v_sunDir = normalize(vec3(0.45, 0.35, 0.82));
+    } else {
+        vec3 refAxis = abs(upDir.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+        vec3 eastDir = normalize(cross(refAxis, upDir));
+        vec3 northDir = cross(upDir, eastDir);
+        v_sunDir = normalize(eastDir * 0.45 + northDir * 0.35 + upDir * 0.82);
+    }
     gl_Position = u_mvp * vec4(wp, 1.0);
 }
 )";
 
 const char* const kPropFS = R"(#version 150
 uniform vec3 u_ambient;
+uniform float u_sunScale;
+uniform int u_useSceneLights;
+uniform int u_hasExpLight;
+uniform float u_expInterior;
+uniform int u_sunCount;
+uniform vec3 u_sunDir[3];
+uniform vec3 u_sunColor[3];
+uniform int u_lightCount;
+uniform vec3 u_lightPos[16];
+uniform vec3 u_lightDir[16];
+uniform vec3 u_lightColor[16];
+uniform vec4 u_lightAtten[16];
+uniform int u_hasTex;
+uniform sampler2D u_tex;
+uniform float u_emissive;
+
+layout(std140) uniform ExpLightBlock
+{
+    vec4 expLightA;
+    vec4 expLightB;
+    vec4 expLightC;
+    vec4 expLightD;
+    vec4 expSkySH[9];
+    vec4 expSkyRot[3];
+    vec4 expGroundA;
+    vec4 expGroundB;
+    vec4 expGroundC;
+};
+
+vec3 expDecode(vec3 c)
+{
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 expEncode(vec3 c)
+{
+    return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+vec3 expSkyIrr(vec3 N)
+{
+    vec3 rv = vec3(dot(expSkyRot[0].xyz, N), dot(expSkyRot[1].xyz, N), dot(expSkyRot[2].xyz, N));
+    vec3 n = normalize(length(rv) > 1e-5 ? rv : vec3(0.0, 0.0, 1.0));
+    vec3 band0 = expSkySH[0].rgb * 0.282095;
+    vec3 band1 = (expSkySH[1].rgb * n.y + expSkySH[2].rgb * n.z + expSkySH[3].rgb * n.x) * 0.488603;
+    vec3 band2 = (expSkySH[4].rgb * n.x * n.y + expSkySH[5].rgb * n.y * n.z + expSkySH[7].rgb * n.x * n.z) * 1.092548;
+    vec3 e = band0 + band1 + band2 + expSkySH[6].rgb * 0.315392 * (3.0 * n.z * n.z - 1.0)
+             + expSkySH[8].rgb * 0.546274 * (n.x * n.x - n.y * n.y);
+    return max(e, vec3(0.0));
+}
+
+vec3 expCity(vec3 ambient)
+{
+    vec3 c = expGroundC.rgb;
+    float k = max((ambient.r - ambient.b) / max(c.r - c.b, 1e-3), 0.0);
+    vec3 base = vec3(max(ambient.b - k * c.b, 0.0));
+    return max(expDecode(base + k * c) - expDecode(base), vec3(0.0));
+}
+
+vec3 expGroundFill(vec3 N)
+{
+    vec3 n = normalize(N);
+    return expGroundA.rgb * clamp(dot(n, expGroundB.xyz) * 0.5 + 0.5, 0.0, 1.0) + expSkyIrr(n) + vec3(expGroundB.w);
+}
+
+vec3 applyExpLight(vec3 color, vec3 ambient, vec3 N)
+{
+    if (expGroundA.w > 0.0) {
+        vec3 fill = (u_expInterior > 0.5) ? expDecode(ambient) : (expGroundFill(N) + expCity(ambient));
+        return mix(color, expEncode(max(color - ambient, vec3(0.0)) + fill), expGroundA.w);
+    }
+    if (expLightA.w <= 0.0)
+        return color;
+    vec3 sky = max(pow(max(ambient, vec3(0.0)), vec3(2.2)), expLightA.rgb * (1.0 - u_expInterior));
+    float wrap = expLightB.w;
+    float shine = clamp((dot(normalize(N), expLightC.xyz) + wrap) / (1.0 + wrap), 0.0, 1.0);
+    vec3 lin = max(color - ambient, vec3(0.0)) + sky + expLightB.rgb * shine * (1.0 - u_expInterior);
+    return mix(color, pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2)), expLightA.w);
+}
+
 in vec3 v_norm;
+in vec2 v_uv;
 in vec4 v_tint;
 in vec4 v_light;
+in vec3 v_relPos;
+in vec3 v_sunDir;
+in vec3 v_upDir;
+in vec3 v_eyeNorm;
+
 out vec4 o_color;
+
 void main()
 {
-    float ndl = max(dot(normalize(v_norm), normalize(vec3(0.45, 0.35, 0.82))), 0.0);
-    vec3 amb = (v_light.a >= 0.0) ? v_light.rgb : u_ambient;
-    o_color = vec4(v_tint.rgb * (amb + vec3(0.45 * ndl)), v_tint.a);
+    vec4 base = (u_hasTex != 0) ? texture(u_tex, v_uv) : vec4(1.0);
+    if (base.a <= 0.05)
+        discard;
+    vec3 n = normalize(v_norm);
+    vec3 baseAmb = (v_light.a >= 0.0) ? v_light.rgb : (v_light.a < -1.5 ? (u_ambient + v_light.rgb) : u_ambient);
+    vec3 amb = baseAmb;
+    vec3 lit;
+    if (u_useSceneLights != 0) {
+        vec3 upDir = normalize(length(v_upDir) > 1e-4 ? v_upDir : vec3(0.0, 0.0, 1.0));
+        amb = mix(baseAmb * 0.15, baseAmb, (dot(n, upDir) + 1.0) * 0.5);
+        lit = amb;
+        for (int i = 0; i < 3; ++i) {
+            if (i >= u_sunCount)
+                break;
+            vec3 sDir = normalize(length(u_sunDir[i]) > 1e-4 ? u_sunDir[i] : vec3(0.0, 0.0, 1.0));
+            lit += u_sunColor[i] * max(dot(n, sDir), 0.0);
+        }
+    } else {
+        vec3 sDir = normalize(length(v_sunDir) > 1e-4 ? v_sunDir : vec3(0.45, 0.35, 0.82));
+        float ndl = max(dot(n, sDir), 0.0);
+        lit = baseAmb + vec3(u_sunScale * ndl);
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (i >= u_lightCount)
+            break;
+        vec3 toLight = u_lightPos[i] - v_relPos;
+        float dist = length(toLight);
+        if (dist < 1e-4)
+            continue;
+        vec3 lDir = toLight / dist;
+        float lNdl = max(dot(n, lDir), 0.0);
+        if (lNdl <= 0.0)
+            continue;
+        vec4 att = u_lightAtten[i];
+        float denom = 1.0 + max(att.x * dist + att.y * dist * dist, 0.0);
+        float falloff = 1.0 / denom;
+        if (att.w > -1.0 || att.z > -1.0) {
+            float cosAng = dot(-lDir, normalize(u_lightDir[i]));
+            float spot = (att.z > att.w) ? smoothstep(att.w, att.z, cosAng) : step(att.w, cosAng);
+            falloff *= spot;
+        }
+        lit += u_lightColor[i] * (lNdl * falloff);
+    }
+    if (u_hasExpLight != 0) {
+        vec3 eyeN = normalize(length(v_eyeNorm) > 1e-5 ? v_eyeNorm : vec3(0.0, 0.0, 1.0));
+        lit = applyExpLight(lit, amb, eyeN);
+    }
+    lit = clamp(lit + vec3(u_emissive), vec3(0.0), vec3(1.5));
+    o_color = vec4(base.rgb * v_tint.rgb * lit, base.a * v_tint.a);
 }
 )";
 
@@ -649,8 +1198,8 @@ GLuint linkActorProgram(const ActorGlProcs& gl, const char* vsSrc, const char* f
     gl.AttachShader(prog, fs);
     gl.BindAttribLocation(prog, 0, "a_pos");
     gl.BindAttribLocation(prog, 1, "a_norm");
+    gl.BindAttribLocation(prog, 2, "a_uv");
     if (withSkinAttribs) {
-        gl.BindAttribLocation(prog, 2, "a_uv");
         gl.BindAttribLocation(prog, 3, "a_boneIdx");
         gl.BindAttribLocation(prog, 4, "a_boneWt");
         gl.BindAttribLocation(prog, 5, "a_matSlot");
@@ -667,14 +1216,44 @@ GLuint linkActorProgram(const ActorGlProcs& gl, const char* vsSrc, const char* f
     return prog;
 }
 
+GLuint linkOccProgram(const ActorGlProcs& gl)
+{
+    const GLuint vs = compileShader(gl, GL_VERTEX_SHADER, kOccVS);
+    const GLuint fs = compileShader(gl, GL_FRAGMENT_SHADER, kOccFS);
+    if (!vs || !fs) {
+        if (vs) gl.DeleteShader(vs);
+        if (fs) gl.DeleteShader(fs);
+        return 0;
+    }
+    const GLuint prog = gl.CreateProgram();
+    gl.AttachShader(prog, vs);
+    gl.AttachShader(prog, fs);
+    gl.BindAttribLocation(prog, 0, "a_pos");
+    gl.LinkProgram(prog);
+    gl.DeleteShader(vs);
+    gl.DeleteShader(fs);
+    GLint linked = 0;
+    gl.GetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        gl.DeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
 void destroyActorBuf(const ActorGlProcs& gl, ActorGlBuffer& b)
 {
+    if (b.wingTex) gl.DeleteTextures(1, &b.wingTex);
+    if (b.bareSkinTex) gl.DeleteTextures(1, &b.bareSkinTex);
     if (b.helmetTex) gl.DeleteTextures(1, &b.helmetTex);
+    if (b.customMaskTex) gl.DeleteTextures(1, &b.customMaskTex);
     if (b.customAlbedoTex) gl.DeleteTextures(1, &b.customAlbedoTex);
     if (b.poseTex) gl.DeleteTextures(1, &b.poseTex);
-    if (b.ebo) gl.DeleteBuffers(1, &b.ebo);
-    if (b.vbo) gl.DeleteBuffers(1, &b.vbo);
-    if (b.vao) gl.DeleteVertexArrays(1, &b.vao);
+    for (ActorLodGlMesh& lod : b.lods) {
+        if (lod.ebo) gl.DeleteBuffers(1, &lod.ebo);
+        if (lod.vbo) gl.DeleteBuffers(1, &lod.vbo);
+        if (lod.vao) gl.DeleteVertexArrays(1, &lod.vao);
+    }
     b = {};
 }
 
@@ -687,54 +1266,100 @@ void destroyOutfitTex(const ActorGlProcs& gl, OutfitGlTextures& t)
 
 void destroyPropBuf(const ActorGlProcs& gl, PropGlBuffer& p)
 {
+    if (p.tex) gl.DeleteTextures(1, &p.tex);
     if (p.ebo) gl.DeleteBuffers(1, &p.ebo);
     if (p.vbo) gl.DeleteBuffers(1, &p.vbo);
     if (p.vao) gl.DeleteVertexArrays(1, &p.vao);
     p = {};
 }
 
+void ActorGlState::destroyIfCurrent()
+{
+    if (context && QOpenGLContext::currentContext() == context && !failed) {
+        if (gl.DeleteQueries) {
+            for (auto& kv : occCells) {
+                if (kv.second.queryId)
+                    gl.DeleteQueries(1, &kv.second.queryId);
+            }
+        }
+        if (occEbo) gl.DeleteBuffers(1, &occEbo);
+        if (occVbo) gl.DeleteBuffers(1, &occVbo);
+        if (occVao) gl.DeleteVertexArrays(1, &occVao);
+        if (occProgram) gl.DeleteProgram(occProgram);
+        for (ActorGlBuffer& b : archetypes)
+            destroyActorBuf(gl, b);
+        for (OutfitGlTextures& t : outfits)
+            destroyOutfitTex(gl, t);
+        for (PropGlBuffer& p : props)
+            destroyPropBuf(gl, p);
+        if (zeroMaskTex) gl.DeleteTextures(1, &zeroMaskTex);
+        if (whiteTex) gl.DeleteTextures(1, &whiteTex);
+        if (propInstTex) gl.DeleteTextures(1, &propInstTex);
+        if (propInstBuffer) gl.DeleteBuffers(1, &propInstBuffer);
+        if (instTex) gl.DeleteTextures(1, &instTex);
+        if (instBuffer) gl.DeleteBuffers(1, &instBuffer);
+        if (propProgram) gl.DeleteProgram(propProgram);
+        if (shadowProgram) gl.DeleteProgram(shadowProgram);
+        if (program) gl.DeleteProgram(program);
+    }
+    occCells.clear();
+    archetypes.clear();
+    outfits.clear();
+    props.clear();
+    occProgram = 0;
+    occVao = 0;
+    occVbo = 0;
+    occEbo = 0;
+    occFrameCounter = 0;
+    program = 0;
+    shadowProgram = 0;
+    propProgram = 0;
+    instBuffer = 0;
+    instTex = 0;
+    propInstBuffer = 0;
+    propInstTex = 0;
+    whiteTex = 0;
+    zeroMaskTex = 0;
+    context = nullptr;
+}
+
 void destroyActorGlState(ActorGlState* st)
 {
-    if (!st)
-        return;
-    if (st->context && QOpenGLContext::currentContext() == st->context) {
-        for (ActorGlBuffer& b : st->archetypes)
-            destroyActorBuf(st->gl, b);
-        for (OutfitGlTextures& t : st->outfits)
-            destroyOutfitTex(st->gl, t);
-        for (PropGlBuffer& p : st->props)
-            destroyPropBuf(st->gl, p);
-        if (st->zeroMaskTex) st->gl.DeleteTextures(1, &st->zeroMaskTex);
-        if (st->whiteTex) st->gl.DeleteTextures(1, &st->whiteTex);
-        if (st->propInstTex) st->gl.DeleteTextures(1, &st->propInstTex);
-        if (st->propInstBuffer) st->gl.DeleteBuffers(1, &st->propInstBuffer);
-        if (st->instTex) st->gl.DeleteTextures(1, &st->instTex);
-        if (st->instBuffer) st->gl.DeleteBuffers(1, &st->instBuffer);
-        if (st->propProgram) st->gl.DeleteProgram(st->propProgram);
-        if (st->shadowProgram) st->gl.DeleteProgram(st->shadowProgram);
-        if (st->program) st->gl.DeleteProgram(st->program);
-    }
-    st->archetypes.clear();
-    st->outfits.clear();
-    st->props.clear();
-    st->program = 0;
-    st->shadowProgram = 0;
-    st->propProgram = 0;
+    if (st)
+        st->destroyIfCurrent();
 }
 
 ActorGlState* ensureActorGlState(const Actors* self, QOpenGLContext* ctx)
 {
-    auto& slot = actorGlStates()[self];
-    if (slot && slot->context == ctx && slot->program)
-        return slot.get();
-    if (slot)
-        destroyActorGlState(slot.get());
+    auto& byCtx = actorGlStates()[self];
+    auto it = byCtx.find(ctx);
+    if (it != byCtx.end() && it.value()) {
+        if (it.value()->failed)
+            return nullptr;
+        if (it.value()->program)
+            return it.value().get();
+    }
     auto st = std::make_shared<ActorGlState>();
+    st->context = ctx;
+    st->watch = std::make_shared<QObject>();
+    QObject::connect(ctx, &QOpenGLContext::aboutToBeDestroyed, st->watch.get(), [self, ctx] {
+        auto sit = actorGlStates().find(self);
+        if (sit == actorGlStates().end())
+            return;
+        auto cit = sit->find(ctx);
+        if (cit == sit->end())
+            return;
+        std::shared_ptr<ActorGlState> dying = cit.value();
+        sit->erase(cit);
+        if (dying)
+            destroyActorGlState(dying.get());
+    }, Qt::DirectConnection);
+
     if (!st->gl.resolve(ctx)) {
-        slot.reset();
+        st->failed = true;
+        byCtx.insert(ctx, std::move(st));
         return nullptr;
     }
-    st->context = ctx;
     const ActorGlProcs& gl = st->gl;
     // Guard all first-time init GL calls (including whiteTex/zeroMaskTex) so game state is untouched.
     const KeptGl keptInit(gl);
@@ -742,8 +1367,12 @@ ActorGlState* ensureActorGlState(const Actors* self, QOpenGLContext* ctx)
     st->shadowProgram = linkActorProgram(gl, kShadowVS, kShadowFS, true);
     st->propProgram = linkActorProgram(gl, kPropVS, kPropFS, false);
     if (!st->program || !st->shadowProgram || !st->propProgram) {
-        destroyActorGlState(st.get());
-        slot.reset();
+        if (st->program) gl.DeleteProgram(st->program);
+        if (st->shadowProgram) gl.DeleteProgram(st->shadowProgram);
+        if (st->propProgram) gl.DeleteProgram(st->propProgram);
+        st->program = st->shadowProgram = st->propProgram = 0;
+        st->failed = true;
+        byCtx.insert(ctx, std::move(st));
         return nullptr;
     }
     gl.GenBuffers(1, &st->instBuffer);
@@ -784,13 +1413,34 @@ ActorGlState* ensureActorGlState(const Actors* self, QOpenGLContext* ctx)
     st->uHelmetTex = gl.GetUniformLocation(st->program, "u_helmetTex");
     st->uHasHelmetTex = gl.GetUniformLocation(st->program, "u_hasHelmetTex");
     st->uHelmetTint = gl.GetUniformLocation(st->program, "u_helmetTint");
+    st->uBareSkinTex = gl.GetUniformLocation(st->program, "u_bareSkinTex");
+    st->uHasBareSkin = gl.GetUniformLocation(st->program, "u_hasBareSkin");
+    st->uWingTex = gl.GetUniformLocation(st->program, "u_wingTex");
+    st->uHasWingTex = gl.GetUniformLocation(st->program, "u_hasWingTex");
     st->uAccentPrimary = gl.GetUniformLocation(st->program, "u_accentPrimary");
     st->uAccentSecondary = gl.GetUniformLocation(st->program, "u_accentSecondary");
     st->uAmbient = gl.GetUniformLocation(st->program, "u_ambient");
+    st->uSunScale = gl.GetUniformLocation(st->program, "u_sunScale");
+    st->uUseSceneLights = gl.GetUniformLocation(st->program, "u_useSceneLights");
+    st->uHasExpLight = gl.GetUniformLocation(st->program, "u_hasExpLight");
+    st->uExpInterior = gl.GetUniformLocation(st->program, "u_expInterior");
+    if (gl.GetUniformBlockIndex && gl.UniformBlockBinding) {
+        const GLuint expBi = gl.GetUniformBlockIndex(st->program, "ExpLightBlock");
+        if (expBi != GL_INVALID_INDEX)
+            gl.UniformBlockBinding(st->program, expBi, 8u);
+    }
+    st->uSunCount = gl.GetUniformLocation(st->program, "u_sunCount");
+    st->uSunDir = gl.GetUniformLocation(st->program, "u_sunDir");
+    st->uSunColor = gl.GetUniformLocation(st->program, "u_sunColor");
     st->uFogColor = gl.GetUniformLocation(st->program, "u_fogColor");
     st->uFogDensity = gl.GetUniformLocation(st->program, "u_fogDensity");
     st->uFarStart = gl.GetUniformLocation(st->program, "u_farStart");
     st->uFarEnd = gl.GetUniformLocation(st->program, "u_farEnd");
+    st->uLightCount = gl.GetUniformLocation(st->program, "u_lightCount");
+    st->uLightPos = gl.GetUniformLocation(st->program, "u_lightPos");
+    st->uLightDir = gl.GetUniformLocation(st->program, "u_lightDir");
+    st->uLightColor = gl.GetUniformLocation(st->program, "u_lightColor");
+    st->uLightAtten = gl.GetUniformLocation(st->program, "u_lightAtten");
 
     st->suMvp = gl.GetUniformLocation(st->shadowProgram, "u_mvp");
     st->suInstances = gl.GetUniformLocation(st->shadowProgram, "u_instances");
@@ -802,34 +1452,118 @@ ActorGlState* ensureActorGlState(const Actors* self, QOpenGLContext* ctx)
     st->suHeadBone = gl.GetUniformLocation(st->shadowProgram, "u_headBone");
     st->suBodyScale = gl.GetUniformLocation(st->shadowProgram, "u_bodyScale");
 
+    st->puMv = gl.GetUniformLocation(st->propProgram, "u_mv");
     st->puMvp = gl.GetUniformLocation(st->propProgram, "u_mvp");
     st->puInstances = gl.GetUniformLocation(st->propProgram, "u_instances");
     st->puAmbient = gl.GetUniformLocation(st->propProgram, "u_ambient");
+    st->puSunScale = gl.GetUniformLocation(st->propProgram, "u_sunScale");
+    st->puUseSceneLights = gl.GetUniformLocation(st->propProgram, "u_useSceneLights");
+    st->puHasExpLight = gl.GetUniformLocation(st->propProgram, "u_hasExpLight");
+    st->puExpInterior = gl.GetUniformLocation(st->propProgram, "u_expInterior");
+    if (gl.GetUniformBlockIndex && gl.UniformBlockBinding) {
+        const GLuint expBi = gl.GetUniformBlockIndex(st->propProgram, "ExpLightBlock");
+        if (expBi != GL_INVALID_INDEX)
+            gl.UniformBlockBinding(st->propProgram, expBi, 8u);
+    }
+    st->puSunCount = gl.GetUniformLocation(st->propProgram, "u_sunCount");
+    st->puSunDir = gl.GetUniformLocation(st->propProgram, "u_sunDir");
+    st->puSunColor = gl.GetUniformLocation(st->propProgram, "u_sunColor");
+    st->puLightCount = gl.GetUniformLocation(st->propProgram, "u_lightCount");
+    st->puLightPos = gl.GetUniformLocation(st->propProgram, "u_lightPos");
+    st->puLightDir = gl.GetUniformLocation(st->propProgram, "u_lightDir");
+    st->puLightColor = gl.GetUniformLocation(st->propProgram, "u_lightColor");
+    st->puLightAtten = gl.GetUniformLocation(st->propProgram, "u_lightAtten");
+    st->puHasTex = gl.GetUniformLocation(st->propProgram, "u_hasTex");
+    st->puTex = gl.GetUniformLocation(st->propProgram, "u_tex");
+    st->puEmissive = gl.GetUniformLocation(st->propProgram, "u_emissive");
+
+    if (gl.hasOcclusionQueries()) {
+        GLint glMajor = 0, glMinor = 0;
+        gl.GetIntegerv(GL_MAJOR_VERSION, &glMajor);
+        gl.GetIntegerv(GL_MINOR_VERSION, &glMinor);
+        st->occQueryTarget = GLenum(Actors::occlusionQueryTargetForGlVersion(glMajor, glMinor));
+        st->occProgram = linkOccProgram(gl);
+        if (st->occProgram) {
+            st->ouMvp = gl.GetUniformLocation(st->occProgram, "u_mvp");
+            st->ouBoxMin = gl.GetUniformLocation(st->occProgram, "u_boxMin");
+            st->ouBoxSize = gl.GetUniformLocation(st->occProgram, "u_boxSize");
+            static constexpr float kOccCubeVerts[8 * 3] = {
+                0.f, 0.f, 0.f,
+                1.f, 0.f, 0.f,
+                1.f, 1.f, 0.f,
+                0.f, 1.f, 0.f,
+                0.f, 0.f, 1.f,
+                1.f, 0.f, 1.f,
+                1.f, 1.f, 1.f,
+                0.f, 1.f, 1.f,
+            };
+            static constexpr uint16_t kOccCubeIndices[36] = {
+                0, 3, 2, 0, 2, 1,
+                4, 5, 6, 4, 6, 7,
+                0, 1, 5, 0, 5, 4,
+                3, 7, 6, 3, 6, 2,
+                0, 4, 7, 0, 7, 3,
+                1, 2, 6, 1, 6, 5,
+            };
+            gl.GenVertexArrays(1, &st->occVao);
+            gl.GenBuffers(1, &st->occVbo);
+            gl.GenBuffers(1, &st->occEbo);
+            gl.BindVertexArray(st->occVao);
+            gl.BindBuffer(GL_ARRAY_BUFFER, st->occVbo);
+            gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(sizeof(kOccCubeVerts)), kOccCubeVerts, GL_STATIC_DRAW);
+            gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, st->occEbo);
+            gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(sizeof(kOccCubeIndices)), kOccCubeIndices, GL_STATIC_DRAW);
+            gl.EnableVertexAttribArray(0);
+            gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, GLsizei(3 * sizeof(float)), nullptr);
+        }
+    }
 
     ActorGlState* raw = st.get();
-    slot = std::move(st);
+    byCtx.insert(ctx, std::move(st));
     return raw;
 }
 
-void drainPendingGl(ActorGlState* st, const QVector<OsmArchetype>& freeArch, const QVector<uint64_t>& freeOutfits)
+void drainPendingGl(const Actors* self, ActorGlState* st, const QVector<OsmArchetype>& freeArch, const QVector<uint64_t>& freeOutfits)
 {
     if (!st)
         return;
+    // Propagate newly freed handles to all other live contexts of this Actors instance so none leak.
+    if (!freeArch.isEmpty() || !freeOutfits.isEmpty()) {
+        auto sit = actorGlStates().find(self);
+        if (sit != actorGlStates().end()) {
+            for (auto cit = sit->begin(); cit != sit->end(); ++cit) {
+                if (cit.value() && cit.value().get() != st && !cit.value()->failed) {
+                    cit.value()->pendingArchFree += freeArch;
+                    cit.value()->pendingOutfitFree += freeOutfits;
+                }
+            }
+        }
+    }
     const ActorGlProcs& gl = st->gl;
-    for (OsmArchetype a : freeArch) {
+    auto freeOneArch = [&](OsmArchetype a) {
         auto it = st->archetypes.find(a);
         if (it != st->archetypes.end()) {
             destroyActorBuf(gl, it.value());
             st->archetypes.erase(it);
         }
-    }
-    for (uint64_t o : freeOutfits) {
+    };
+    auto freeOneOutfit = [&](uint64_t o) {
         auto it = st->outfits.find(o);
         if (it != st->outfits.end()) {
             destroyOutfitTex(gl, it.value());
             st->outfits.erase(it);
         }
-    }
+    };
+    for (OsmArchetype a : freeArch)
+        freeOneArch(a);
+    for (OsmArchetype a : qAsConst(st->pendingArchFree))
+        freeOneArch(a);
+    st->pendingArchFree.clear();
+    for (uint64_t o : freeOutfits)
+        freeOneOutfit(o);
+    for (uint64_t o : qAsConst(st->pendingOutfitFree))
+        freeOneOutfit(o);
+    st->pendingOutfitFree.clear();
 }
 
 bool isFiniteAffine12(const float m[12])
@@ -887,11 +1621,75 @@ void mulColMajor4(const double a[16], const double b[16], float out[16])
         }
 }
 
+void eyeFromModelColD(const double model[16], double outEye[3])
+{
+    outEye[0] = -(model[0] * model[12] + model[1] * model[13] + model[2] * model[14]);
+    outEye[1] = -(model[4] * model[12] + model[5] * model[13] + model[6] * model[14]);
+    outEye[2] = -(model[8] * model[12] + model[9] * model[13] + model[10] * model[14]);
+}
+
 void eyeFromModelCol(const double model[16], float outEye[3])
 {
-    outEye[0] = float(-(model[0] * model[12] + model[1] * model[13] + model[2] * model[14]));
-    outEye[1] = float(-(model[4] * model[12] + model[5] * model[13] + model[6] * model[14]));
-    outEye[2] = float(-(model[8] * model[12] + model[9] * model[13] + model[10] * model[14]));
+    double e[3];
+    eyeFromModelColD(model, e);
+    outEye[0] = float(e[0]);
+    outEye[1] = float(e[1]);
+    outEye[2] = float(e[2]);
+}
+
+void shiftModelToEye(const double model[16], const double eye[3], double outShifted[16])
+{
+    std::memcpy(outShifted, model, 16u * sizeof(double));
+    for (int row = 0; row < 4; ++row)
+        outShifted[12 + row] = model[row] * eye[0] + model[4 + row] * eye[1] + model[8 + row] * eye[2] + model[12 + row];
+}
+
+void restLocal(const OsmmJoint& j, float o[12])
+{
+    float x = j.restRot[0], y = j.restRot[1], z = j.restRot[2], w = j.restRot[3];
+    const float l = std::sqrt(x * x + y * y + z * z + w * w);
+    if (l > 1e-6f && std::isfinite(l)) {
+        x /= l; y /= l; z /= l; w /= l;
+    } else {
+        x = y = z = 0.f; w = 1.f;
+    }
+    const float* s = j.restScale;
+    const float* t = j.restPos;
+    o[0] = (1.f - 2.f * (y * y + z * z)) * s[0]; o[1] = 2.f * (x * y - w * z) * s[1];         o[2] = 2.f * (x * z + w * y) * s[2];         o[3] = t[0];
+    o[4] = 2.f * (x * y + w * z) * s[0];         o[5] = (1.f - 2.f * (x * x + z * z)) * s[1]; o[6] = 2.f * (y * z - w * x) * s[2];         o[7] = t[1];
+    o[8] = 2.f * (x * z - w * y) * s[0];         o[9] = 2.f * (y * z + w * x) * s[1];         o[10] = (1.f - 2.f * (x * x + y * y)) * s[2]; o[11] = t[2];
+}
+
+bool invBindOrigin(const float ib[12], float out[3])
+{
+    const double a00 = ib[0], a01 = ib[1], a02 = ib[2];
+    const double a10 = ib[4], a11 = ib[5], a12 = ib[6];
+    const double a20 = ib[8], a21 = ib[9], a22 = ib[10];
+    const double det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+    if (!std::isfinite(det) || std::fabs(det) <= 1e-8)
+        return false;
+    const double invDet = 1.0 / det;
+    const double tx = -double(ib[3]), ty = -double(ib[7]), tz = -double(ib[11]);
+    const double ox = ((a11 * a22 - a12 * a21) * tx + (a02 * a21 - a01 * a22) * ty + (a01 * a12 - a02 * a11) * tz) * invDet;
+    const double oy = ((a12 * a20 - a10 * a22) * tx + (a00 * a22 - a02 * a20) * ty + (a02 * a10 - a00 * a12) * tz) * invDet;
+    const double oz = ((a10 * a21 - a11 * a20) * tx + (a01 * a20 - a00 * a21) * ty + (a00 * a11 - a01 * a10) * tz) * invDet;
+    if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz))
+        return false;
+    out[0] = float(ox);
+    out[1] = float(oy);
+    out[2] = float(oz);
+    return true;
+}
+
+QByteArray bottomRowFirstRgba(const QByteArray& rgba, uint32_t w, uint32_t h)
+{
+    const size_t row = size_t(w) * 4u;
+    if (w == 0u || h == 0u || size_t(rgba.size()) < row * size_t(h))
+        return {};
+    QByteArray out(int(row * size_t(h)), Qt::Uninitialized);
+    for (uint32_t y = 0u; y < h; ++y)
+        std::memcpy(out.data() + size_t(y) * row, rgba.constData() + size_t(h - 1u - y) * row, row);
+    return out;
 }
 
 void unpackRgbaVec4(uint32_t rgba, float out[4])
@@ -917,7 +1715,7 @@ bool decodePngRgba(const QByteArray& bytes, QByteArray* outRgba, uint32_t* outW,
     const int rowBytes = img.width() * 4;
     outRgba->resize(rowBytes * img.height());
     for (int y = 0; y < img.height(); ++y)
-        std::memcpy(outRgba->data() + size_t(y) * size_t(rowBytes), img.constScanLine(y), size_t(rowBytes));
+        std::memcpy(outRgba->data() + size_t(y) * size_t(rowBytes), img.constScanLine(img.height() - 1 - y), size_t(rowBytes)); // bottom row first, as the game uploads (v = 0 at the bottom)
     return true;
 }
 
@@ -952,9 +1750,10 @@ QByteArray compositeSkinAndOutfitPng(const QByteArray& baseSkinPng, const QByteA
     QByteArray out(w * h * 4, '\0');
     uint8_t* dst = reinterpret_cast<uint8_t*>(out.data());
     for (int y = 0; y < h; ++y) {
-        const uint8_t* sr = skin.constScanLine(y);
-        const uint8_t* orow = outfit.constScanLine(y);
-        const uint8_t* mr = mask.isNull() ? nullptr : mask.constScanLine(y);
+        const int sy = h - 1 - y;
+        const uint8_t* sr = skin.constScanLine(sy);
+        const uint8_t* orow = outfit.constScanLine(sy);
+        const uint8_t* mr = mask.isNull() ? nullptr : mask.constScanLine(sy);
         for (int x = 0; x < w; ++x) {
             const int i = x * 4;
             const float oa = float(orow[i + 3]) / 255.f;
@@ -968,6 +1767,213 @@ QByteArray compositeSkinAndOutfitPng(const QByteArray& baseSkinPng, const QByteA
     *outW = uint32_t(w);
     *outH = uint32_t(h);
     return out;
+}
+
+QImage cropAtlasCell(const QImage& img, int col, int row, int targetSize)
+{
+    if (img.isNull() || img.width() < 4 || img.height() < 4)
+        return {};
+    const int cw = img.width() / 4;
+    const int ch = img.height() / 4;
+    const int cx = std::clamp(col, 0, 3) * cw;
+    const int cy = std::clamp(row, 0, 3) * ch;
+    QImage cell = img.copy(cx, cy, cw, ch);
+    if (targetSize > 0 && (cell.width() != targetSize || cell.height() != targetSize))
+        cell = cell.scaled(targetSize, targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    return cell.convertToFormat(QImage::Format_RGBA8888);
+}
+
+QByteArray imageToBottomRowFirstRgba(const QImage& rgbaImg)
+{
+    if (rgbaImg.isNull() || rgbaImg.width() <= 0 || rgbaImg.height() <= 0)
+        return {};
+    const int w = rgbaImg.width(), h = rgbaImg.height();
+    const int rowBytes = w * 4;
+    QByteArray out(rowBytes * h, Qt::Uninitialized);
+    for (int y = 0; y < h; ++y)
+        std::memcpy(out.data() + size_t(y) * size_t(rowBytes), rgbaImg.constScanLine(h - 1 - y), size_t(rowBytes));
+    return out;
+}
+
+bool loadSkinAtlasCached(const QString& path, int col, int row, QImage* outCell)
+{
+    if (path.isEmpty() || !outCell)
+        return false;
+    static QMutex cacheLock;
+    static QHash<QString, QImage> cellCache;
+    const QString key = QStringLiteral("%1|%2|%3").arg(path).arg(col).arg(row);
+    {
+        QMutexLocker locked(&cacheLock);
+        const auto it = cellCache.constFind(key);
+        if (it != cellCache.constEnd()) {
+            *outCell = it.value();
+            return !outCell->isNull();
+        }
+    }
+    const QByteArray bytes = readRuntimeFile(path, Actors::kMaxGameTexBytes);
+    if (bytes.isEmpty())
+        return false;
+    QImage full;
+    if (!full.loadFromData(bytes, "PNG") || full.width() < 4 || full.height() < 4)
+        return false;
+    QImage cell = cropAtlasCell(full, col, row, 512);
+    if (cell.isNull())
+        return false;
+    {
+        QMutexLocker locked(&cacheLock);
+        if (cellCache.size() >= 16)
+            cellCache.clear();
+        cellCache.insert(key, cell);
+    }
+    *outCell = std::move(cell);
+    return true;
+}
+
+bool loadWingStripCached(const QString& path, int wingSubType, QByteArray* outRgba, uint32_t* outW, uint32_t* outH)
+{
+    if (path.isEmpty() || !outRgba || !outW || !outH)
+        return false;
+    const int stripIdx = std::clamp(wingSubType, 0, 7);
+    static QMutex cacheLock;
+    static QHash<QString, QImage> stripCache;
+    const QString key = QStringLiteral("%1|%2").arg(path).arg(stripIdx);
+    QImage strip;
+    {
+        QMutexLocker locked(&cacheLock);
+        const auto it = stripCache.constFind(key);
+        if (it != stripCache.constEnd())
+            strip = it.value();
+    }
+    if (strip.isNull()) {
+        const QByteArray bytes = readRuntimeFile(path, Actors::kMaxGameTexBytes);
+        if (bytes.isEmpty())
+            return false;
+        QImage full;
+        if (!full.loadFromData(bytes, "PNG") || full.width() < 8 || full.height() < 8)
+            return false;
+        // Wings.png is a 1x8 vertical strip; strip 0 is at the top of the PNG (dpbody.cpp:2362-2364).
+        const int stripH = full.height() / 8;
+        strip = full.copy(0, stripIdx * stripH, full.width(), stripH).convertToFormat(QImage::Format_RGBA8888);
+        if (strip.isNull())
+            return false;
+        QMutexLocker locked(&cacheLock);
+        if (stripCache.size() >= 16)
+            stripCache.clear();
+        stripCache.insert(key, strip);
+    }
+    *outRgba = imageToBottomRowFirstRgba(strip);
+    *outW = uint32_t(strip.width());
+    *outH = uint32_t(strip.height());
+    return !outRgba->isEmpty();
+}
+
+QImage scaleCellRgbForceOpaque(const QImage& src, float dim)
+{
+    if (src.isNull())
+        return {};
+    QImage out = src.convertToFormat(QImage::Format_RGBA8888);
+    const int w = out.width(), h = out.height();
+    const float k = std::clamp(dim, 0.f, 1.f);
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = out.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            const int i = x * 4;
+            row[i + 0] = uint8_t(std::clamp(float(row[i + 0]) * k, 0.f, 255.f));
+            row[i + 1] = uint8_t(std::clamp(float(row[i + 1]) * k, 0.f, 255.f));
+            row[i + 2] = uint8_t(std::clamp(float(row[i + 2]) * k, 0.f, 255.f));
+            row[i + 3] = 255u;
+        }
+    }
+    return out;
+}
+
+bool compositeOrganicCells(const QString& skinPath, int skinCol, int skinRow, float skinDim,
+                           const QByteArray& outfitPng, const QByteArray& maskPng,
+                           int outfitCol, int outfitRow,
+                           QByteArray* outBareSkin, uint32_t* outBareW, uint32_t* outBareH,
+                           QByteArray* outAlbedo, uint32_t* outW, uint32_t* outH,
+                           QByteArray* outMask, uint32_t* outMaskW, uint32_t* outMaskH)
+{
+    QImage skinCell;
+    const bool hasSkin = loadSkinAtlasCached(skinPath, skinCol, skinRow, &skinCell);
+    if (hasSkin) {
+        skinCell = scaleCellRgbForceOpaque(skinCell, skinDim);
+        if (outBareSkin && outBareW && outBareH) {
+            *outBareSkin = imageToBottomRowFirstRgba(skinCell);
+            *outBareW = uint32_t(skinCell.width());
+            *outBareH = uint32_t(skinCell.height());
+        }
+    }
+    QImage outfitCell;
+    if (!outfitPng.isEmpty()) {
+        QImage fullOutfit;
+        if (fullOutfit.loadFromData(outfitPng, "PNG")) {
+            outfitCell = (fullOutfit.width() >= 256 && fullOutfit.height() >= 256)
+                             ? cropAtlasCell(fullOutfit, outfitCol, outfitRow, 512)
+                             : fullOutfit.convertToFormat(QImage::Format_RGBA8888);
+        }
+    }
+    QImage maskCell;
+    if (!maskPng.isEmpty()) {
+        QImage fullMask;
+        if (fullMask.loadFromData(maskPng, "PNG")) {
+            maskCell = (fullMask.width() >= 256 && fullMask.height() >= 256)
+                           ? cropAtlasCell(fullMask, outfitCol, outfitRow, 256)
+                           : fullMask.convertToFormat(QImage::Format_RGBA8888);
+        }
+    }
+    if (!maskCell.isNull() && outMask && outMaskW && outMaskH) {
+        *outMask = imageToBottomRowFirstRgba(maskCell);
+        *outMaskW = uint32_t(maskCell.width());
+        *outMaskH = uint32_t(maskCell.height());
+    }
+    if (!hasSkin && outfitCell.isNull())
+        return false;
+    if (hasSkin && outfitCell.isNull()) {
+        *outAlbedo = imageToBottomRowFirstRgba(skinCell);
+        *outW = uint32_t(skinCell.width());
+        *outH = uint32_t(skinCell.height());
+        return !outAlbedo->isEmpty();
+    }
+    if (!hasSkin && !outfitCell.isNull()) {
+        *outAlbedo = imageToBottomRowFirstRgba(outfitCell);
+        *outW = uint32_t(outfitCell.width());
+        *outH = uint32_t(outfitCell.height());
+        return !outAlbedo->isEmpty();
+    }
+
+    const int w = outfitCell.width();
+    const int h = outfitCell.height();
+    if (skinCell.width() != w || skinCell.height() != h)
+        skinCell = skinCell.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGBA8888);
+    QImage scaledMask;
+    if (!maskCell.isNull()) {
+        scaledMask = (maskCell.width() == w && maskCell.height() == h)
+                         ? maskCell
+                         : maskCell.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGBA8888);
+    }
+
+    QByteArray out(w * h * 4, '\0');
+    uint8_t* dst = reinterpret_cast<uint8_t*>(out.data());
+    for (int y = 0; y < h; ++y) {
+        const int sy = h - 1 - y;
+        const uint8_t* sr = skinCell.constScanLine(sy);
+        const uint8_t* orow = outfitCell.constScanLine(sy);
+        const uint8_t* mr = scaledMask.isNull() ? nullptr : scaledMask.constScanLine(sy);
+        for (int x = 0; x < w; ++x) {
+            const int i = x * 4;
+            const float oa = float(orow[i + 3]) / 255.f;
+            const float ma = mr ? std::min(1.f, (float(mr[i]) + float(mr[i + 1]) + float(mr[i + 2])) / 255.f) : 0.f;
+            const float alpha = std::max(oa, ma * 0.85f);
+            for (int c = 0; c < 3; ++c)
+                dst[y * w * 4 + i + c] = uint8_t(std::clamp(float(sr[i + c]) * (1.f - alpha) + float(orow[i + c]) * alpha, 0.f, 255.f));
+            dst[y * w * 4 + i + 3] = 255u;
+        }
+    }
+    *outAlbedo = std::move(out);
+    *outW = uint32_t(w);
+    *outH = uint32_t(h);
+    return true;
 }
 
 QString fixedText(const char* buf, size_t maxLen)
@@ -1175,205 +2181,30 @@ bool read3dsMesh(Reader3ds& r, size_t end, Mesh3dsObject* obj)
     return true;
 }
 
-uint8_t guessBoneForPieceName(const QString& pieceName)
+bool hasRealQtBodyResources()
 {
-    const QString low = pieceName.toLower();
-    const bool isLeft = low.contains(QStringLiteral("left")) || low.contains(QStringLiteral("_l."));
-    if (low.contains(QStringLiteral("skull")) || low.contains(QStringLiteral("head"))) return 7u;
-    if (low.contains(QStringLiteral("neck"))) return 8u;
-    if (low.contains(QStringLiteral("hand"))) return isLeft ? 23u : 26u;
-    if (low.contains(QStringLiteral("arm"))) return isLeft ? 25u : 28u;
-    if (low.contains(QStringLiteral("foot"))) return isLeft ? 41u : 44u;
-    if (low.contains(QStringLiteral("leg"))) return isLeft ? 43u : 46u;
-    if (low.contains(QStringLiteral("tail"))) return 17u;
-    return 1u; // torso / pelvis root
+    static int cached = -1;
+    if (cached < 0)
+        cached = QFile::exists(QStringLiteral(":/data/2TopLimbToNoLimb.3dsN")) ? 1 : 0;
+    return cached == 1;
 }
 
-bool loadDna3FromQtResources(const SpeciesMapping& sm, const OutfitSpec& outfit,
-                             const QString& modId, const QString& outfitPack, const QString& outfitTexOverride,
-                             const mods::Packs* packs,
-                             QVector<float>& outPos, QVector<float>& outNorm, QVector<float>& outUv,
-                             QVector<uint32_t>& outIdx, QVector<uint8_t>& outBoneIdx, QVector<uint8_t>& outBoneWt,
-                             QVector<float>& outMatSlot,
-                             QByteArray& outCompositeRgba, uint32_t& outCompW, uint32_t& outCompH,
-                             QByteArray& outHelmetRgba, uint32_t& outHelmetW, uint32_t& outHelmetH)
+bool loadQtBodyPiece(const QString& name, Mesh3dsData* out)
 {
-    static QMutex resLock;
-    static bool scanned = false;
-    static QStringList all3dsN;
-    {
-        QMutexLocker locked(&resLock);
-        if (!scanned) {
-            scanned = true;
-            QDirIterator it(QStringLiteral(":/"), QStringList{QStringLiteral("*.3dsN")},
-                            QDir::Files, QDirIterator::Subdirectories);
-            while (it.hasNext())
-                all3dsN.append(it.next());
-            all3dsN.sort();
-        }
-    }
-    if (all3dsN.isEmpty())
+    QFile f(QStringLiteral(":/data/") + name + QStringLiteral(".3dsN"));
+    if (!f.exists() || !f.open(QIODevice::ReadOnly))
         return false;
+    return Actors::parse3dsN(f.read(Actors::kMaxAssetBytes), out);
+}
 
-    const int skinIdx = std::clamp(sm.skinFamily, 0, 7);
-    const QString skinType = sm.skinFamily == 1 ? QStringLiteral("Exo")
-                             : sm.skinFamily == 2 ? QStringLiteral("Scales")
-                             : sm.skinFamily == 3 ? QStringLiteral("FurFeathers")
-                             : QStringLiteral("Skin");
-    const QString pieceSkinKey = outfit.isArmoredSuit ? QString::number(skinIdx) : skinType;
-
-    QStringList chosen;
-    QSet<QString> pickedRoles;
-    for (const QString& path : qAsConst(all3dsN)) {
-        const QString base = path.section(QLatin1Char('/'), -1);
-        const QString roleKey = Actors::dna3PieceRoleKey(base, pieceSkinKey, outfit.isArmoredSuit);
-        if (roleKey.isEmpty() || pickedRoles.contains(roleKey))
-            continue;
-        chosen.append(path);
-        pickedRoles.insert(roleKey);
-        if (chosen.size() >= 16)
-            break;
+QString skinFileNameForFamily(int skinFamily)
+{
+    switch (skinFamily) {
+    case 1: return QStringLiteral("Exo.png");
+    case 2: return QStringLiteral("Scales.png");
+    case 3: return QStringLiteral("FurFeathers.png");
+    default: return QStringLiteral("Skin.png");
     }
-    if (chosen.isEmpty())
-        return false;
-
-    struct WeldKey
-    {
-        uint32_t p[3], n[3], u[2];
-        uint8_t bone;
-        bool operator==(const WeldKey& o) const
-        {
-            return bone == o.bone && std::memcmp(p, o.p, sizeof p) == 0 &&
-                   std::memcmp(n, o.n, sizeof n) == 0 && std::memcmp(u, o.u, sizeof u) == 0;
-        }
-    };
-    auto hashWeld = [](const WeldKey& k) -> size_t {
-        size_t h = size_t(k.bone);
-        for (uint32_t x : k.p) h = h * 1315423911u ^ size_t(x);
-        for (uint32_t x : k.n) h = h * 2654435761u ^ size_t(x);
-        for (uint32_t x : k.u) h = h * 16777619u ^ size_t(x);
-        return h;
-    };
-    std::unordered_map<WeldKey, uint32_t, decltype(hashWeld)> weld(256, hashWeld);
-    outPos.clear(); outNorm.clear(); outUv.clear(); outIdx.clear();
-    outBoneIdx.clear(); outBoneWt.clear(); outMatSlot.clear();
-
-    // Flip CW OpenShores faces to CCW (i0, i2, i1) for OpenGL front-face culling.
-    for (const QString& path : qAsConst(chosen)) {
-        QFile f(path);
-        if (!f.open(QIODevice::ReadOnly))
-            continue;
-        const QByteArray bytes = f.read(Actors::kMaxAssetBytes);
-        Mesh3dsData md;
-        if (!Actors::parse3dsN(bytes, &md))
-            continue;
-        const QString base = path.section(QLatin1Char('/'), -1);
-        const uint8_t defaultBone = guessBoneForPieceName(base);
-        const float slotTag = Actors::dna3MatSlotForPiece(base, outfit.isArmoredSuit);
-        // Align piece origin to its ConnectPt vertex group (if present) so standing FK joints weld cleanly.
-        float cOff[3] = {0.f, 0.f, 0.f};
-        for (const Mesh3dsObject& obj : qAsConst(md.objects)) {
-            bool foundConnect = false;
-            for (const Mesh3dsGroup& g : qAsConst(obj.groups)) {
-                if (g.name.compare(QStringLiteral("ConnectPt"), Qt::CaseInsensitive) == 0 && g.points.size() >= 3) {
-                    const int n = g.points.size() / 3;
-                    for (int k = 0; k < n; ++k) {
-                        cOff[0] += g.points[k * 3 + 0];
-                        cOff[1] += g.points[k * 3 + 1];
-                        cOff[2] += g.points[k * 3 + 2];
-                    }
-                    cOff[0] /= float(n);
-                    cOff[1] /= float(n);
-                    cOff[2] /= float(n);
-                    foundConnect = true;
-                    break;
-                }
-            }
-            if (foundConnect)
-                break;
-        }
-        // Rest-frame joint anchor matching buildDefaultHumanStandRig (waist origin, +Y ahead, +Z up).
-        float jRest[3] = {0.f, 0.f, 0.f};
-        switch (defaultBone) {
-        case 1u:  jRest[1] = 0.0f;  break; // torso base
-        case 7u:  jRest[1] = 2.35f; break; // head center
-        case 8u:  jRest[1] = 1.75f; break; // neck base
-        case 23u: jRest[0] = -0.82f; jRest[1] = 3.50f; break; // left hand
-        case 25u: jRest[0] = -0.82f; jRest[1] = 1.60f; break; // left arm
-        case 26u: jRest[0] =  0.82f; jRest[1] = 3.50f; break; // right hand
-        case 28u: jRest[0] =  0.82f; jRest[1] = 1.60f; break; // right arm
-        case 41u: jRest[0] = -0.38f; jRest[1] = 2.65f; break; // left foot
-        case 43u: jRest[0] = -0.38f; jRest[1] = 0.0f;  break; // left leg
-        case 44u: jRest[0] =  0.38f; jRest[1] = 2.65f; break; // right foot
-        case 46u: jRest[0] =  0.38f; jRest[1] = 0.0f;  break; // right leg
-        default: break;
-        }
-        for (const Mesh3dsObject& obj : qAsConst(md.objects)) {
-            const uint32_t idxCount = uint32_t(obj.indices.size());
-            const bool hasUv = uint32_t(obj.uvs.size()) >= uint32_t(obj.positions.size() / 3) * 2u;
-            for (uint32_t t = 0; t + 2u < idxCount; t += 3u) {
-                const uint32_t order[3] = {t, t + 2u, t + 1u};
-                for (uint32_t ci : order) {
-                    const uint32_t vi = uint32_t(obj.indices[int(ci)]);
-                    const float px = obj.positions[int(vi * 3u + 0u)] - cOff[0] + jRest[0];
-                    const float py = obj.positions[int(vi * 3u + 1u)] - cOff[1] + jRest[1];
-                    const float pz = obj.positions[int(vi * 3u + 2u)] - cOff[2] + jRest[2];
-                    const float nx = obj.normals[int(ci * 3u + 0u)];
-                    const float ny = obj.normals[int(ci * 3u + 1u)];
-                    const float nz = obj.normals[int(ci * 3u + 2u)];
-                    const float u = hasUv ? obj.uvs[int(vi * 2u + 0u)] : 0.f;
-                    const float v = hasUv ? obj.uvs[int(vi * 2u + 1u)] : 0.f;
-                    WeldKey wk = {};
-                    std::memcpy(&wk.p[0], &px, 4); std::memcpy(&wk.p[1], &py, 4); std::memcpy(&wk.p[2], &pz, 4);
-                    std::memcpy(&wk.n[0], &nx, 4); std::memcpy(&wk.n[1], &ny, 4); std::memcpy(&wk.n[2], &nz, 4);
-                    std::memcpy(&wk.u[0], &u, 4); std::memcpy(&wk.u[1], &v, 4);
-                    wk.bone = defaultBone;
-                    const auto wit = weld.find(wk);
-                    if (wit != weld.end()) {
-                        outIdx.append(wit->second);
-                    } else {
-                        const uint32_t nv = uint32_t(outPos.size() / 3);
-                        weld.emplace(wk, nv);
-                        outPos << px << py << pz;
-                        outNorm << nx << ny << nz;
-                        outUv << u << v;
-                        outBoneIdx << defaultBone << 0u << 0u << 0u;
-                        outBoneWt << 255u << 0u << 0u << 0u;
-                        outMatSlot << slotTag;
-                        outIdx.append(nv);
-                    }
-                }
-            }
-        }
-    }
-
-    if (outPos.isEmpty() || outIdx.isEmpty())
-        return false;
-
-    const QString texDir = QCoreApplication::applicationDirPath() + QStringLiteral("/tex/");
-    QByteArray basePng;
-    if (outfit.isArmoredSuit) {
-        basePng = readRuntimeFile(texDir + Actors::suitBaseTexFile(outfit.outfitId), Actors::kMaxAssetBytes);
-        if (basePng.isEmpty() && outfit.outfitId != uint32_t(OSM_OUTFIT_VACSUIT))
-            basePng = readRuntimeFile(texDir + Actors::suitBaseTexFile(OSM_OUTFIT_VACSUIT), Actors::kMaxAssetBytes);
-    } else {
-        basePng = readRuntimeFile(texDir + skinType + QStringLiteral(".png"), Actors::kMaxAssetBytes);
-    }
-    if (!basePng.isEmpty()) {
-        Actors::resolveAlbedoRgba(basePng, outfit, modId, outfitPack, outfitTexOverride, packs,
-                                  &outCompositeRgba, &outCompW, &outCompH);
-    }
-    if (outfit.isArmoredSuit) {
-        QByteArray helmetPng = readRuntimeFile(texDir + Actors::helmetTexFileForSkin(skinIdx, outfit.outfitId),
-                                               Actors::kMaxAssetBytes);
-        if (helmetPng.isEmpty() && outfit.outfitId != uint32_t(OSM_OUTFIT_VACSUIT)) {
-            helmetPng = readRuntimeFile(texDir + Actors::helmetTexFileForSkin(skinIdx, OSM_OUTFIT_VACSUIT),
-                                        Actors::kMaxAssetBytes);
-        }
-        if (!helmetPng.isEmpty())
-            decodePngRgba(helmetPng, &outHelmetRgba, &outHelmetW, &outHelmetH);
-    }
-    return true;
 }
 
 // Compact procedural humanoid proxy used ONLY when running headless tests without libAuBodyPartsRes.dll.
@@ -1416,7 +2247,8 @@ void buildProxyHumanoid(QVector<float>& outPos, QVector<float>& outNorm, QVector
     }
 }
 
-void fillIdentityPoseTable(uint32_t boneCount, uint32_t clipCount, uint32_t framesPerClip, QVector<float>& outRgba32f)
+void fillPoseTableWithBones(uint32_t boneCount, uint32_t clipCount, uint32_t framesPerClip,
+                            const float* bones12, uint32_t srcBones, QVector<float>& outRgba32f)
 {
     const uint32_t texW = boneCount * 3u;
     const uint32_t texH = clipCount * framesPerClip;
@@ -1424,9 +2256,8 @@ void fillIdentityPoseTable(uint32_t boneCount, uint32_t clipCount, uint32_t fram
     for (uint32_t y = 0; y < texH; ++y) {
         for (uint32_t b = 0; b < boneCount; ++b) {
             const size_t base = (size_t(y) * size_t(texW) + size_t(b) * 3u) * 4u;
-            outRgba32f[int(base + 0)] = 1.f;
-            outRgba32f[int(base + 5)] = 1.f;
-            outRgba32f[int(base + 10)] = 1.f;
+            const float* src = (bones12 && b < srcBones) ? (bones12 + size_t(b) * 12u) : kIdentity3x4;
+            std::memcpy(outRgba32f.data() + base, src, 12u * sizeof(float));
         }
     }
 }
@@ -1452,76 +2283,6 @@ void writeLocalAboutPivot(const float delta[12], float px, float py, float pz, f
     out[7] = py + ty - (d10 * px + d11 * py + d12 * pz);
     out[8] = d20; out[9] = d21; out[10] = d22;
     out[11] = pz + tz - (d20 * px + d21 * py + d22 * pz);
-}
-
-void writeRotXAboutJoint(float restJoint[3], float targetWorld[3], float angleRad, float out[12])
-{
-    const float c = std::cos(angleRad);
-    const float s = std::sin(angleRad);
-    // R_x(angle) * (p - restJoint) + targetWorld
-    out[0] = 1.f; out[1] = 0.f; out[2] = 0.f;
-    out[3] = targetWorld[0] - restJoint[0];
-    out[4] = 0.f; out[5] = c; out[6] = -s;
-    out[7] = targetWorld[1] - (c * restJoint[1] - s * restJoint[2]);
-    out[8] = 0.f; out[9] = s; out[10] = c;
-    out[11] = targetWorld[2] - (s * restJoint[1] + c * restJoint[2]);
-}
-
-void buildDefaultHumanStandRig(float outBones[Actors::kCanonicalBoneCount * 12u],
-                               float outPivots[Actors::kCanonicalBoneCount * 3u])
-{
-    constexpr float kHipZ = 2.95f;
-    constexpr float kPiOver2 = 1.57079632679f;
-    for (uint32_t b = 0; b < Actors::kCanonicalBoneCount; ++b) {
-        std::memcpy(outBones + size_t(b) * 12u, kIdentity3x4, sizeof kIdentity3x4);
-        outBones[b * 12u + 11u] = kHipZ;
-        outPivots[b * 3u + 0u] = 0.f;
-        outPivots[b * 3u + 1u] = 0.f;
-        outPivots[b * 3u + 2u] = kHipZ;
-    }
-    // Torso, neck, head stand straight up (+Y rest -> +Z standing).
-    float torsoR[3] = {0.f, 0.f, 0.f}, torsoW[3] = {0.f, 0.f, kHipZ};
-    for (uint32_t b = 0; b < 7u; ++b)
-        writeRotXAboutJoint(torsoR, torsoW, kPiOver2, outBones + size_t(b) * 12u);
-    float neckR[3] = {0.f, 1.75f, 0.f}, neckW[3] = {0.f, 0.f, kHipZ + 1.75f};
-    for (uint32_t b = 8; b <= 11; ++b) {
-        writeRotXAboutJoint(neckR, neckW, kPiOver2, outBones + size_t(b) * 12u);
-        outPivots[b * 3u + 0u] = neckW[0];
-        outPivots[b * 3u + 1u] = neckW[1];
-        outPivots[b * 3u + 2u] = neckW[2];
-    }
-    float headR[3] = {0.f, 2.35f, 0.f}, headW[3] = {0.f, 0.f, kHipZ + 2.35f};
-    writeRotXAboutJoint(headR, headW, kPiOver2, outBones + 7u * 12u);
-    outPivots[7u * 3u + 0u] = headW[0];
-    outPivots[7u * 3u + 1u] = headW[1];
-    outPivots[7u * 3u + 2u] = headW[2];
-
-    // Arms hang down (-Z) from shoulders; legs hang down (-Z) from hips; feet stay flat (+Y).
-    for (int side = 0; side < 2; ++side) {
-        const float sx = side == 0 ? -0.82f : 0.82f;
-        float shR[3] = {sx, 1.60f, 0.f}, shW[3] = {sx, 0.f, kHipZ + 1.60f};
-        float elR[3] = {sx, 2.55f, 0.f}, elW[3] = {sx, 0.f, kHipZ + 0.65f};
-        float wrR[3] = {sx, 3.50f, 0.f}, wrW[3] = {sx, 0.f, kHipZ - 0.30f};
-        const uint32_t aBase = 23u + uint32_t(side) * 3u;
-        writeRotXAboutJoint(shR, shW, -kPiOver2, outBones + size_t(aBase + 2u) * 12u);
-        writeRotXAboutJoint(elR, elW, -kPiOver2, outBones + size_t(aBase + 1u) * 12u);
-        writeRotXAboutJoint(wrR, wrW, -kPiOver2, outBones + size_t(aBase + 0u) * 12u);
-        std::memcpy(outPivots + size_t(aBase + 2u) * 3u, shW, sizeof shW);
-        std::memcpy(outPivots + size_t(aBase + 1u) * 3u, elW, sizeof elW);
-        std::memcpy(outPivots + size_t(aBase + 0u) * 3u, wrW, sizeof wrW);
-
-        const float hx = side == 0 ? -0.38f : 0.38f;
-        float hpR[3] = {hx, 0.0f, 0.f}, hpW[3] = {hx, 0.f, kHipZ};
-        float knR[3] = {hx, 1.32f, 0.f}, knW[3] = {hx, 0.f, kHipZ - 1.32f};
-        float akR[3] = {hx, 2.65f, 0.f}, akW[3] = {hx, 0.f, kHipZ - 2.65f};
-        const uint32_t lBase = 41u + uint32_t(side) * 3u;
-        writeRotXAboutJoint(hpR, hpW, -kPiOver2, outBones + size_t(lBase + 2u) * 12u);
-        writeRotXAboutJoint(knR, knW, -kPiOver2, outBones + size_t(lBase + 1u) * 12u);
-        writeRotXAboutJoint(akR, akW, 0.f, outBones + size_t(lBase + 0u) * 12u);
-        std::memcpy(outPivots + size_t(lBase + 2u) * 3u, hpW, sizeof hpW);
-        std::memcpy(outPivots + size_t(lBase + 1u) * 3u, knW, sizeof knW);
-        std::memcpy(outPivots + size_t(lBase + 0u) * 3u, akW, sizeof akW);
-    }
 }
 
 } // namespace
@@ -1611,72 +2372,6 @@ int Actors::canonicalClipIndexForFile(const QString& file)
 bool Actors::shouldHideForCloak(bool aboard, float amount, float mode)
 {
     return !aboard && mode < 1.5f && amount >= 0.5f;
-}
-
-QString Actors::dna3PieceRoleKey(const QString& fileName, const QString& skinType, bool isArmoredSuit)
-{
-    const QString base = fileName.section(QLatin1Char('/'), -1).section(QLatin1Char('\\'), -1);
-    if (base.isEmpty() || base.contains(QStringLiteral("Missing"), Qt::CaseInsensitive))
-        return {};
-    const bool isPa = base.startsWith(QStringLiteral("PA"));
-    if (isArmoredSuit != isPa)
-        return {};
-    if (!isArmoredSuit && !base.startsWith(QLatin1Char('0')))
-        return {};
-
-    const QString low = base.toLower();
-    if (isArmoredSuit && low.contains(QStringLiteral("skull"))) {
-        QString wantDigit;
-        const QString stLow = skinType.trimmed().toLower();
-        if (stLow.size() == 1 && stLow[0] >= QLatin1Char('0') && stLow[0] <= QLatin1Char('7'))
-            wantDigit = stLow;
-        else if (stLow == QStringLiteral("skin"))
-            wantDigit = QStringLiteral("0");
-        else if (stLow == QStringLiteral("exo"))
-            wantDigit = QStringLiteral("1");
-        else if (stLow == QStringLiteral("scales"))
-            wantDigit = QStringLiteral("2");
-        else if (stLow == QStringLiteral("furfeathers"))
-            wantDigit = QStringLiteral("3");
-        else
-            return {};
-        const QString want = QStringLiteral("pa") + wantDigit + QStringLiteral("skull");
-        if (!low.startsWith(want))
-            return {};
-        if (low.size() > want.size() && low.at(want.size()).isLetter())
-            return {};
-        return QStringLiteral("skull");
-    }
-
-    auto sideSuffix = [&low]() -> QString {
-        if (low.contains(QStringLiteral("left")) || low.contains(QStringLiteral("_l.")))
-            return QStringLiteral("_left");
-        if (low.contains(QStringLiteral("right")) || low.contains(QStringLiteral("_r.")))
-            return QStringLiteral("_right");
-        return {};
-    };
-
-    if (low.contains(QStringLiteral("torso"))) return QStringLiteral("torso");
-    if (low.contains(QStringLiteral("skull"))) return QStringLiteral("skull");
-    if (!isArmoredSuit && low.contains(QStringLiteral("head"))) return QStringLiteral("head");
-    if (!isArmoredSuit && low.contains(QStringLiteral("neck"))) return QStringLiteral("neck");
-    if (low.contains(QStringLiteral("arm"))) return QStringLiteral("arm") + sideSuffix();
-    if (low.contains(QStringLiteral("hand"))) return QStringLiteral("hand") + sideSuffix();
-    if (low.contains(QStringLiteral("leg"))) return QStringLiteral("leg") + sideSuffix();
-    if (low.contains(QStringLiteral("foot"))) return QStringLiteral("foot") + sideSuffix();
-    return {};
-}
-
-float Actors::dna3MatSlotForPiece(const QString& fileName, bool isArmoredSuit)
-{
-    const QString base = fileName.section(QLatin1Char('/'), -1).section(QLatin1Char('\\'), -1);
-    if (isArmoredSuit) {
-        if (base.startsWith(QStringLiteral("PA")) && base.contains(QStringLiteral("skull"), Qt::CaseInsensitive))
-            return 2.f;
-        return 1.f;
-    }
-    const uint8_t defaultBone = guessBoneForPieceName(base);
-    return (defaultBone == 7u || defaultBone == 8u) ? 2.f : 1.f;
 }
 
 QString Actors::suitBaseTexFile(uint32_t outfitKind)
@@ -2353,6 +3048,39 @@ LodBucket Actors::classifyLod(float distanceFt, bool isShip)
     return LodBucket::Far;
 }
 
+uint8_t Actors::selectMeshLod(float pxH, bool isShip, bool hasMid, bool hasFar)
+{
+    const float nearMin = isShip ? 110.f : 150.f;
+    const float midMin = isShip ? 18.f : 48.f;
+    if (std::isfinite(pxH) && pxH >= nearMin)
+        return 0u;
+    if (std::isfinite(pxH) && pxH >= midMin)
+        return hasMid ? 1u : 0u;
+    if (hasFar)
+        return 2u;
+    if (hasMid)
+        return 1u;
+    return 0u;
+}
+
+bool Actors::isSphereInFrustum(const float mvpCol[16], const float center[3], float radius)
+{
+    return Frustum5::fromMvp(mvpCol).testSphere(center, radius);
+}
+
+bool Actors::isPointInAabb(const float pt[3], const float lo[3], const float hi[3])
+{
+    if (!pt || !lo || !hi)
+        return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(pt[i]) || !std::isfinite(lo[i]) || !std::isfinite(hi[i]))
+            return false;
+        if (pt[i] < lo[i] || pt[i] > hi[i])
+            return false;
+    }
+    return true;
+}
+
 const char* Actors::vertexShaderSource() { return kActorVS; }
 const char* Actors::fragmentShaderSource() { return kActorFS; }
 const char* Actors::shadowVertexShaderSource() { return kShadowVS; }
@@ -2364,9 +3092,20 @@ const char* Actors::propFragmentShaderSource() { return kPropFS; }
 
 Actors::~Actors()
 {
+    {
+        QMutexLocker lk(&m_jobMutex);
+        m_workerStop = true;
+    }
+    m_jobCv.wakeAll();
+    if (m_worker.joinable())
+        m_worker.join();
+
     auto it = actorGlStates().find(this);
     if (it != actorGlStates().end()) {
-        destroyActorGlState(it.value().get());
+        for (auto cit = it->begin(); cit != it->end(); ++cit) {
+            if (cit.value())
+                destroyActorGlState(cit.value().get());
+        }
         actorGlStates().erase(it);
     }
 }
@@ -2409,14 +3148,44 @@ void Actors::setRetargetMap(const RetargetMap& map)
     m_hasDefaultRetargetMap = true;
 }
 
+void Actors::setSceneLights(const SceneLights& lights)
+{
+    QMutexLocker locked(&m_lock);
+    m_sceneLights = lights;
+    m_sceneLights.sunCount = std::min<uint32_t>(m_sceneLights.sunCount, 3u);
+    m_sceneLights.lightCount = std::min<uint32_t>(m_sceneLights.lightCount, 8u);
+}
+
+void Actors::setSpeciesDnaLookup(SpeciesDnaFn fn)
+{
+    QMutexLocker locked(&m_lock);
+    m_speciesDnaLookup = std::move(fn);
+}
+
 uint32_t Actors::resolveClipRowLocked(const ArchetypeRecord& arch, uint32_t clipId)
 {
+    if (arch.isCustomRig) {
+        if (clipId < kFirstCustomClipHandle)
+            return arch.restPoseRow;
+        return arch.clipHandleToRow.value(OsmClip(clipId), arch.restPoseRow);
+    }
     if (clipId < kFirstCustomClipHandle) {
         if (arch.poseClipCount == 0u)
             return 0u;
         return std::min<uint32_t>(clipId, arch.poseClipCount - 1u);
     }
     return arch.clipHandleToRow.value(OsmClip(clipId), 0u);
+}
+
+float Actors::phaseForRow(const ArchetypeRecord& arch, uint32_t row, float phase)
+{
+    if (!std::isfinite(phase))
+        return 0.f;
+    if (row < uint32_t(arch.rowOneShot.size()) && arch.rowOneShot[int(row)] != 0u && arch.poseFramesPerClip > 1u) {
+        const float clamped = std::clamp(phase, 0.f, 1.f);
+        return clamped * float(arch.poseFramesPerClip - 1u) / float(arch.poseFramesPerClip);
+    }
+    return phase;
 }
 
 uint64_t Actors::ensureOutfitKeyLocked(const OutfitCacheKey& ock)
@@ -2462,9 +3231,16 @@ void Actors::handleEvictionsLocked(const QVector<uint64_t>& evicted)
                 it->readyState = 2u;
                 it->vertices.clear();
                 it->indices.clear();
+                it->midVertices.clear();
+                it->midIndices.clear();
+                it->farVertices.clear();
+                it->farIndices.clear();
                 it->poseTexRgba32f.clear();
                 it->customAlbedoRgba.clear();
+                it->customMaskRgba.clear();
                 it->helmetRgba.clear();
+                it->bareSkinRgba.clear();
+                it->wingRgba.clear();
                 m_pendingGlFree.append(arch);
             }
         }
@@ -2474,21 +3250,26 @@ void Actors::handleEvictionsLocked(const QVector<uint64_t>& evicted)
 void Actors::bakePoseTableLocked(ArchetypeRecord& rec)
 {
     rec.clipHandleToRow.clear();
+    rec.rowOneShot.clear();
     if (rec.boneCount == 0u)
         return;
-    const uint32_t framesPerClip = rec.poseFramesPerClip ? rec.poseFramesPerClip : kDefaultPoseFrames;
-    rec.poseFramesPerClip = framesPerClip;
 
     QVector<const ClipRecord*> modClips;
     for (auto it = m_clips.cbegin(); it != m_clips.cend(); ++it) {
-        if (it->modId == rec.modId)
-            modClips.append(&it.value());
+        if (it->modId != rec.modId)
+            continue;
+        if (rec.isCustomRig && it->packId != rec.customPack)
+            continue;
+        modClips.append(&it.value());
     }
     std::sort(modClips.begin(), modClips.end(), [](const ClipRecord* a, const ClipRecord* b) {
         return a->handle < b->handle;
     });
 
     if (!rec.isCustomRig) {
+        const uint32_t framesPerClip = rec.poseFramesPerClip ? rec.poseFramesPerClip : kDefaultPoseFrames;
+        rec.poseFramesPerClip = framesPerClip;
+
         uint32_t nextExtraRow = kCanonicalClipCount;
         QHash<OsmClip, uint32_t> clipRows;
         for (const ClipRecord* cr : qAsConst(modClips)) {
@@ -2499,7 +3280,11 @@ void Actors::bakePoseTableLocked(ArchetypeRecord& rec)
             }
         }
         rec.poseClipCount = std::max<uint32_t>(kCanonicalClipCount, nextExtraRow);
-        fillIdentityPoseTable(rec.boneCount, rec.poseClipCount, framesPerClip, rec.poseTexRgba32f);
+        rec.rowOneShot.fill(0u, int(rec.poseClipCount));
+        rec.restPoseRow = 0u;
+        const float* defaultBones = (rec.hasStandRig && rec.boneCount == kCanonicalBoneCount) ? rec.standBones : nullptr;
+        fillPoseTableWithBones(rec.boneCount, rec.poseClipCount, framesPerClip, defaultBones,
+                               defaultBones ? kCanonicalBoneCount : 0u, rec.poseTexRgba32f);
 
         QVector<float> sampled(int(kCanonicalBoneCount * 12u));
         QVector<float> composed(int(kCanonicalBoneCount * 12u));
@@ -2511,43 +3296,53 @@ void Actors::bakePoseTableLocked(ArchetypeRecord& rec)
             const uint32_t row = clipRows.value(cr->handle);
             rec.clipHandleToRow.insert(cr->handle, row);
             if (cr->data.jointMode == 0u) {
+                const bool oneShot = !cr->data.loop;
+                if (row < uint32_t(rec.rowOneShot.size()))
+                    rec.rowOneShot[int(row)] = oneShot ? 1u : 0u;
                 present.fill(0u);
                 for (uint8_t slot : qAsConst(cr->data.canonicalJoints)) {
                     if (slot < kCanonicalBoneCount)
                         present[int(slot)] = 1u;
                 }
                 for (uint32_t f = 0; f < framesPerClip; ++f) {
-                    const float phase = framesPerClip > 1u ? (float(f) / float(framesPerClip)) : 0.f;
+                    const float phase = framesPerClip > 1u
+                                            ? (oneShot ? (float(f) / float(framesPerClip - 1u))
+                                                       : (float(f) / float(framesPerClip)))
+                                            : 0.f;
                     if (!sampleOsmaPose(cr->data, phase, sampled.data(), kCanonicalBoneCount))
                         continue;
-                    const float* posePtr = sampled.constData();
                     if (rec.hasStandRig && rec.boneCount == kCanonicalBoneCount) {
-                        composeCanonicalFkPose(sampled.constData(), rec.standBones, rec.standPivots, composed.data());
-                        posePtr = composed.constData();
-                    }
-                    const auto rIt = m_retargetByMod.constFind(rec.modId);
-                    const RetargetMap* activeRt = (rIt != m_retargetByMod.constEnd())
-                                                      ? &rIt.value()
-                                                      : (m_hasDefaultRetargetMap ? &m_defaultRetargetMap : nullptr);
-                    if (activeRt) {
-                        retargetPose(posePtr, kCanonicalBoneCount, present.constData(),
-                                     rec.boneCount, activeRt, retargeted.data());
+                        composeCanonicalFkPose(sampled.constData(), rec.standBones, rec.standPivots, rec.morph, composed.data());
                         writeBonePoseRow(rec.poseTexRgba32f, rec.boneCount, row * framesPerClip + f,
-                                         retargeted.constData(), rec.boneCount);
+                                         composed.constData(), kCanonicalBoneCount);
                     } else {
-                        writeBonePoseRow(rec.poseTexRgba32f, rec.boneCount, row * framesPerClip + f,
-                                         posePtr, kCanonicalBoneCount);
+                        const auto rIt = m_retargetByMod.constFind(rec.modId);
+                        const RetargetMap* activeRt = (rIt != m_retargetByMod.constEnd())
+                                                          ? &rIt.value()
+                                                          : (m_hasDefaultRetargetMap ? &m_defaultRetargetMap : nullptr);
+                        if (activeRt) {
+                            retargetPose(sampled.constData(), kCanonicalBoneCount, present.constData(),
+                                         rec.boneCount, activeRt, retargeted.data());
+                            writeBonePoseRow(rec.poseTexRgba32f, rec.boneCount, row * framesPerClip + f,
+                                             retargeted.constData(), rec.boneCount);
+                        } else {
+                            writeBonePoseRow(rec.poseTexRgba32f, rec.boneCount, row * framesPerClip + f,
+                                             sampled.constData(), kCanonicalBoneCount);
+                        }
                     }
                 }
             }
         }
     } else {
-        uint32_t clipRowsNeeded = std::max<uint32_t>(1u, uint32_t(rec.clipNames.size()));
+        const uint32_t maxNamedRows = kMaxCustomPoseClips - 1u;
+        uint32_t clipRowsNeeded = std::min<uint32_t>(uint32_t(rec.clipNames.size()), maxNamedRows);
         QHash<QString, uint32_t> nameToRow;
-        for (int i = 0; i < rec.clipNames.size() && uint32_t(i) < kMaxPoseClips; ++i)
+        for (int i = 0; i < rec.clipNames.size() && uint32_t(i) < maxNamedRows; ++i)
             nameToRow.insert(rec.clipNames[i].toLower(), uint32_t(i));
         QVector<std::pair<const ClipRecord*, uint32_t>> matched;
         for (const ClipRecord* cr : qAsConst(modClips)) {
+            if (cr->data.jointMode == 0u)
+                continue;
             QString rawStem = cr->file.section(QLatin1Char('/'), -1).section(QLatin1Char('\\'), -1).toLower();
             if (rawStem.endsWith(QStringLiteral(".osma")))
                 rawStem.chop(5);
@@ -2558,7 +3353,7 @@ void Actors::bakePoseTableLocked(ArchetypeRecord& rec)
                 matched.append({cr, nameToRow.value(rawStem)});
             } else if (nameToRow.contains(strippedStem)) {
                 matched.append({cr, nameToRow.value(strippedStem)});
-            } else if (cr->data.jointMode == 1u && clipRowsNeeded < kMaxPoseClips) {
+            } else if (cr->data.jointMode == 1u && clipRowsNeeded < maxNamedRows) {
                 bool overlaps = false;
                 for (const QString& jn : qAsConst(cr->data.namedJoints)) {
                     if (rec.jointNameToIndex.contains(jn.toLower())) {
@@ -2570,19 +3365,76 @@ void Actors::bakePoseTableLocked(ArchetypeRecord& rec)
                     matched.append({cr, clipRowsNeeded++});
             }
         }
-        rec.poseClipCount = std::clamp<uint32_t>(clipRowsNeeded, 1u, kMaxPoseClips);
-        fillIdentityPoseTable(rec.boneCount, rec.poseClipCount, framesPerClip, rec.poseTexRgba32f);
+        rec.restPoseRow = clipRowsNeeded;
+        rec.poseClipCount = std::clamp<uint32_t>(clipRowsNeeded + 1u, 1u, kMaxCustomPoseClips);
+        uint32_t maxFrames = kDefaultPoseFrames;
+        for (const auto& pair : qAsConst(matched)) {
+            if (pair.first->data.jointMode == 1u)
+                maxFrames = std::max<uint32_t>(maxFrames, uint32_t(pair.first->data.frames));
+        }
+        uint32_t framesPerClip = std::clamp<uint32_t>(maxFrames, kDefaultPoseFrames, kMaxCustomPoseFrames);
+        if (rec.poseClipCount * framesPerClip > kMaxPoseTexHeight)
+            framesPerClip = std::max<uint32_t>(1u, kMaxPoseTexHeight / rec.poseClipCount);
+        rec.poseFramesPerClip = framesPerClip;
+        rec.rowOneShot.fill(0u, int(rec.poseClipCount));
 
-        QVector<float> frameBones(int(rec.boneCount * 12u));
+        // Compute rest-pose skin matrices (world * invBind) so unused/rest rows stand in the rig's rest pose.
+        QVector<float> restLocalBones(int(rec.boneCount * 12u));
+        for (uint32_t b = 0; b < rec.boneCount; ++b) {
+            if (int(b) < rec.joints.size())
+                restLocal(rec.joints[int(b)], restLocalBones.data() + size_t(b) * 12u);
+            else
+                std::memcpy(restLocalBones.data() + size_t(b) * 12u, kIdentity3x4, sizeof kIdentity3x4);
+        }
+        auto evaluateSkin = [&](const QVector<float>& locals, QVector<float>& outSkin) {
+            outSkin = locals;
+            if (rec.joints.isEmpty())
+                return;
+            QVector<float> world(locals.size());
+            const int jCount = std::min<int>(rec.joints.size(), int(rec.boneCount));
+            QVector<uint8_t> done(jCount, 0u);
+            auto evalWorld = [&](auto& self, int b) -> void {
+                if (done[b])
+                    return;
+                done[b] = 1u;
+                const int p = rec.joints[b].parentIndex;
+                if (p >= 0 && p < jCount && p != b) {
+                    self(self, p);
+                    mul3x4(world.constData() + size_t(p) * 12u, locals.constData() + size_t(b) * 12u, world.data() + size_t(b) * 12u);
+                } else {
+                    std::memcpy(world.data() + size_t(b) * 12u, locals.constData() + size_t(b) * 12u, 12u * sizeof(float));
+                }
+            };
+            for (int b = 0; b < jCount; ++b)
+                evalWorld(evalWorld, b);
+            for (int b = 0; b < jCount; ++b)
+                mul3x4(world.constData() + size_t(b) * 12u, rec.joints[b].invBind, outSkin.data() + size_t(b) * 12u);
+        };
+        QVector<float> restSkin;
+        evaluateSkin(restLocalBones, restSkin);
+        fillPoseTableWithBones(rec.boneCount, rec.poseClipCount, framesPerClip, restSkin.constData(), rec.boneCount, rec.poseTexRgba32f);
+
+        QVector<float> frameLocals(int(rec.boneCount * 12u));
+        QVector<float> frameSkin(int(rec.boneCount * 12u));
         for (const auto& pair : qAsConst(matched)) {
             const ClipRecord* cr = pair.first;
             const uint32_t row = pair.second;
+            if (row >= rec.restPoseRow)
+                continue;
             rec.clipHandleToRow.insert(cr->handle, row);
             const OsmaClipData& clip = cr->data;
+            // On a custom rig a joint_mode 0 clip moves nothing; the rig stands in its rest pose.
+            if (clip.jointMode == 0u)
+                continue;
+            const bool oneShot = !clip.loop;
+            if (row < uint32_t(rec.rowOneShot.size()))
+                rec.rowOneShot[int(row)] = oneShot ? 1u : 0u;
             for (uint32_t f = 0; f < framesPerClip; ++f) {
-                for (uint32_t b = 0; b < rec.boneCount; ++b)
-                    std::memcpy(frameBones.data() + size_t(b) * 12u, kIdentity3x4, sizeof kIdentity3x4);
-                const float phase = framesPerClip > 1u ? (float(f) / float(framesPerClip)) : 0.f;
+                frameLocals = restLocalBones;
+                const float phase = framesPerClip > 1u
+                                        ? (oneShot ? (float(f) / float(framesPerClip - 1u))
+                                                   : (float(f) / float(framesPerClip)))
+                                        : 0.f;
                 uint32_t f0 = 0u, f1 = 0u;
                 float t = 0.f;
                 if (clip.frames > 1u) {
@@ -2601,35 +3453,289 @@ void Actors::bakePoseTableLocked(ArchetypeRecord& rec)
                     }
                 }
                 for (uint16_t j = 0; j < clip.jointCount; ++j) {
-                    int dstBone = -1;
-                    if (clip.jointMode == 1u && j < clip.namedJoints.size()) {
-                        // Resolve strictly by joint name, never by array index.
-                        dstBone = rec.jointNameToIndex.value(clip.namedJoints[int(j)].toLower(), -1);
-                    } else if (clip.jointMode == 0u && j < clip.canonicalJoints.size()) {
-                        dstBone = int(clip.canonicalJoints[int(j)]);
-                    }
+                    if (j >= clip.namedJoints.size())
+                        continue;
+                    const int dstBone = rec.jointNameToIndex.value(clip.namedJoints[int(j)].toLower(), -1);
                     if (dstBone < 0 || uint32_t(dstBone) >= rec.boneCount)
                         continue;
                     const float* m0 = clip.poses.constData() + (size_t(f0) * size_t(clip.jointCount) + size_t(j)) * 12u;
                     const float* m1 = clip.poses.constData() + (size_t(f1) * size_t(clip.jointCount) + size_t(j)) * 12u;
-                    float* dst = frameBones.data() + size_t(dstBone) * 12u;
+                    float* dst = frameLocals.data() + size_t(dstBone) * 12u;
                     for (int k = 0; k < 12; ++k) {
                         const float v = m0[k] + (m1[k] - m0[k]) * t;
                         dst[k] = std::isfinite(v) ? v : kIdentity3x4[k];
                     }
                 }
+                evaluateSkin(frameLocals, frameSkin);
                 writeBonePoseRow(rec.poseTexRgba32f, rec.boneCount, row * framesPerClip + f,
-                                 frameBones.constData(), rec.boneCount);
+                                 frameSkin.constData(), rec.boneCount);
             }
         }
     }
 
-    const uint64_t geoBytes = uint64_t(rec.vertices.size()) * sizeof(SkinnedVertex) +
-                              uint64_t(rec.indices.size()) * sizeof(uint32_t);
+    const uint64_t geoBytes = uint64_t(rec.vertices.size() + rec.midVertices.size() + rec.farVertices.size()) * sizeof(SkinnedVertex) +
+                              uint64_t(rec.indices.size() + rec.midIndices.size() + rec.farIndices.size()) * sizeof(uint32_t);
     const uint64_t poseBytes = uint64_t(rec.poseTexRgba32f.size()) * sizeof(float);
-    const uint64_t texBytes = uint64_t(rec.customAlbedoRgba.size()) + uint64_t(rec.helmetRgba.size());
+    const uint64_t texBytes = uint64_t(rec.customAlbedoRgba.size()) + uint64_t(rec.customMaskRgba.size()) +
+                              uint64_t(rec.helmetRgba.size()) + uint64_t(rec.bareSkinRgba.size()) +
+                              uint64_t(rec.wingRgba.size());
     rec.geoPoseBytes = geoBytes + poseBytes + texBytes;
     ++rec.poseVersion;
+}
+
+void Actors::runBuildJob(const BuildJob& job, ArchetypeRecord& rec)
+{
+    if (job.isCustomRig) {
+        if (!job.rigPng.isEmpty())
+            decodePngRgba(job.rigPng, &rec.customAlbedoRgba, &rec.customAlbedoW, &rec.customAlbedoH);
+        return;
+    }
+
+    body::DhDna dna = body::DhDna::defaultHuman(body::skinTypeOfFamily(job.species.skinFamily));
+    if (job.hasDna && !job.dnaBytes.isEmpty()) {
+        body::DhDna parsed;
+        if (body::DhDna::fromBytes(reinterpret_cast<const uint8_t*>(job.dnaBytes.constData()), size_t(job.dnaBytes.size()), &parsed))
+            dna = parsed;
+    }
+    const int skinType = int(dna.SkinType & 7u);
+    const bool suit = job.outfit.isArmoredSuit;
+    const auto toSkinned = [&](const body::Figure& fig, float v0,
+                               QVector<SkinnedVertex>& outVerts, QVector<uint32_t>& outIdx) {
+        const int vCount = fig.slot.size();
+        outVerts.resize(vCount);
+        for (int v = 0; v < vCount; ++v) {
+            SkinnedVertex sv = {};
+            sv.pos[0] = fig.pos[v * 3 + 0]; sv.pos[1] = fig.pos[v * 3 + 1]; sv.pos[2] = fig.pos[v * 3 + 2];
+            sv.norm[0] = fig.norm[v * 3 + 0]; sv.norm[1] = fig.norm[v * 3 + 1]; sv.norm[2] = fig.norm[v * 3 + 2];
+            float u = fig.uv[v * 2 + 0];
+            float vv = fig.uv[v * 2 + 1];
+            const float slot = fig.slot[v];
+            if (slot > 3.5f) {
+                // Wing*.3dsN UVs lie in [0, 1] x [0.875, 1.0]; remap into cropped 1x8 Wings.png strip.
+                u = std::clamp(u, 0.f, 1.f);
+                vv = std::clamp((vv - 0.875f) * 8.f, 0.f, 1.f);
+            } else if (!suit || slot > 2.5f) {
+                // Bare body/head/neck and tail (slot 3, even in a suit) lie in the [0, 0.25] x [v0, v0+0.25] atlas cell.
+                u = std::clamp(u * 4.f, 0.f, 1.f);
+                vv = std::clamp((vv - v0) * 4.f, 0.f, 1.f);
+            }
+            sv.uv[0] = u; sv.uv[1] = vv;
+            for (int k = 0; k < 4; ++k) {
+                sv.boneIdx[k] = float(fig.bone[v * 4 + k]);
+                sv.boneWt[k] = fig.weight[v * 4 + k];
+            }
+            sv.matSlot = slot;
+            outVerts[v] = sv;
+        }
+        outIdx = fig.faces;
+    };
+
+    body::Figure fullFig;
+    const bool builtReal = job.pieces && body::build(dna, suit, job.pieces, &fullFig);
+    if (builtReal) {
+        body::Figure midFig, farFig;
+        body::coarser(fullFig, 0.14f, &midFig);
+        body::farFigure(fullFig, &farFig);
+        const float v0 = (skinType >= 4) ? 0.25f : 0.75f;
+        rec.croppedUvCell = !suit;
+        toSkinned(fullFig, v0, rec.vertices, rec.indices);
+        toSkinned(midFig, v0, rec.midVertices, rec.midIndices);
+        toSkinned(farFig, v0, rec.farVertices, rec.farIndices);
+
+        body::stand(dna, suit, rec.standBones, rec.standPivots);
+        rec.morph = body::morphology(dna, suit);
+        rec.hasStandRig = true;
+        std::memcpy(rec.neckPivot, rec.standPivots + 8u * 3u, sizeof rec.neckPivot);
+        std::memcpy(rec.headPivot, rec.standPivots + 7u * 3u, sizeof rec.headPivot);
+        // Invert standBones[kDefaultRightHandBone] on standPivots[kDefaultRightHandBone] for rest-pose wrist + 0.25 ft into palm.
+        if (dna.hasArms()) {
+            const float* rb = rec.standBones + size_t(kDefaultRightHandBone) * 12u;
+            const float* sp = rec.standPivots + size_t(kDefaultRightHandBone) * 3u;
+            const float a00 = rb[0], a01 = rb[1], a02 = rb[2];
+            const float a10 = rb[4], a11 = rb[5], a12 = rb[6];
+            const float a20 = rb[8], a21 = rb[9], a22 = rb[10];
+            const float det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+            if (std::fabs(det) > 1e-6f && std::isfinite(det)) {
+                const float invDet = 1.f / det;
+                const float dx = sp[0] - rb[3];
+                const float dy = sp[1] - rb[7];
+                const float dz = sp[2] - rb[11];
+                const float rx = ((a11 * a22 - a12 * a21) * dx + (a02 * a21 - a01 * a22) * dy + (a01 * a12 - a02 * a11) * dz) * invDet;
+                const float ry = ((a12 * a20 - a10 * a22) * dx + (a00 * a22 - a02 * a20) * dy + (a02 * a10 - a00 * a12) * dz) * invDet;
+                const float rz = ((a10 * a21 - a11 * a20) * dx + (a01 * a20 - a00 * a21) * dy + (a00 * a11 - a01 * a10) * dz) * invDet;
+                if (std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz)) {
+                    rec.handRestPivot[0] = rx;
+                    rec.handRestPivot[1] = ry + 0.25f;
+                    rec.handRestPivot[2] = rz;
+                }
+            }
+        }
+
+        const QString texDir = job.gameTexDir;
+        const int skinFamily = dna.skinFamily();
+        const QString skinPath = texDir + skinFileNameForFamily(skinFamily);
+        const int baseRow = (skinType >= 4) ? 2 : 0;
+        const int topSub = job.hasDna ? int(dna.TopSkinSubtype & 7u) : int(job.chroma & 7u);
+        const int skinCol = job.hasDna ? (topSub & 3)
+                                       : ((skinFamily == 0) ? ((2 + int(job.chroma)) & 3) : (int(job.chroma) & 3));
+        const int skinRow = baseRow + ((topSub & 4) ? 1 : 0);
+        // DpBody::SetupSkinMaterial (dpbody.cpp:1212): TopSkinThickness dims skin linearly by /14.
+        const float skinDim = job.hasDna ? std::clamp((255.f - 255.f * float(dna.TopSkinThickness) / 14.f) / 255.f, 0.f, 1.f) : 1.f;
+
+        if (dna.hasWings())
+            loadWingStripCached(texDir + QStringLiteral("Wings.png"), int(dna.WingSubType), &rec.wingRgba, &rec.wingW, &rec.wingH);
+
+        if (suit) {
+            QByteArray basePng = readRuntimeFile(texDir + suitBaseTexFile(job.outfit.outfitId), kMaxGameTexBytes);
+            if (basePng.isEmpty() && job.outfit.outfitId != uint32_t(OSM_OUTFIT_VACSUIT))
+                basePng = readRuntimeFile(texDir + suitBaseTexFile(OSM_OUTFIT_VACSUIT), kMaxGameTexBytes);
+            if (!basePng.isEmpty()) {
+                if (!job.outfitPng.isEmpty())
+                    rec.customAlbedoRgba = compositeSkinAndOutfitPng(basePng, job.outfitPng, job.maskPng, &rec.customAlbedoW, &rec.customAlbedoH);
+                else
+                    decodePngRgba(basePng, &rec.customAlbedoRgba, &rec.customAlbedoW, &rec.customAlbedoH);
+            }
+            QByteArray helmetPng = readRuntimeFile(texDir + helmetTexFileForSkin(skinType, job.outfit.outfitId), kMaxGameTexBytes);
+            if (helmetPng.isEmpty() && job.outfit.outfitId != uint32_t(OSM_OUTFIT_VACSUIT))
+                helmetPng = readRuntimeFile(texDir + helmetTexFileForSkin(skinType, OSM_OUTFIT_VACSUIT), kMaxGameTexBytes);
+            if (!helmetPng.isEmpty())
+                decodePngRgba(helmetPng, &rec.helmetRgba, &rec.helmetW, &rec.helmetH);
+            // Tail/tip (slot 3) shows bare species skin even when wearing a suit.
+            if (dna.TailType != 0) {
+                QImage tailCell;
+                if (loadSkinAtlasCached(skinPath, skinCol, skinRow, &tailCell)) {
+                    tailCell = scaleCellRgbForceOpaque(tailCell, skinDim);
+                    rec.bareSkinRgba = imageToBottomRowFirstRgba(tailCell);
+                    rec.bareSkinW = uint32_t(tailCell.width());
+                    rec.bareSkinH = uint32_t(tailCell.height());
+                }
+            }
+        } else {
+            const int outfitCol = std::clamp(skinFamily, 0, 3);
+            compositeOrganicCells(skinPath, skinCol, skinRow, skinDim, job.outfitPng, job.maskPng, outfitCol, baseRow,
+                                  &rec.bareSkinRgba, &rec.bareSkinW, &rec.bareSkinH,
+                                  &rec.customAlbedoRgba, &rec.customAlbedoW, &rec.customAlbedoH,
+                                  &rec.customMaskRgba, &rec.customMaskW, &rec.customMaskH);
+        }
+    } else {
+        QVector<float> pos, norm, uv, matSlot;
+        QVector<uint32_t> idx;
+        QVector<uint8_t> bIdx, bWt;
+        buildProxyHumanoid(pos, norm, uv, idx, bIdx, bWt, matSlot);
+        const int vCount = pos.size() / 3;
+        rec.vertices.resize(vCount);
+        for (int v = 0; v < vCount; ++v) {
+            SkinnedVertex sv = {};
+            sv.pos[0] = pos[v * 3 + 0]; sv.pos[1] = pos[v * 3 + 1]; sv.pos[2] = pos[v * 3 + 2];
+            sv.norm[0] = norm[v * 3 + 0]; sv.norm[1] = norm[v * 3 + 1]; sv.norm[2] = norm[v * 3 + 2];
+            sv.uv[0] = uv[v * 2 + 0]; sv.uv[1] = uv[v * 2 + 1];
+            for (int k = 0; k < 4; ++k) {
+                sv.boneIdx[k] = float(bIdx[v * 4 + k]);
+                sv.boneWt[k] = float(bWt[v * 4 + k]);
+            }
+            sv.matSlot = matSlot[v];
+            rec.vertices[v] = sv;
+        }
+        rec.indices = idx;
+        if (!rec.outfitTexOverride.isEmpty() && !job.outfitPng.isEmpty())
+            decodePngRgba(job.outfitPng, &rec.customAlbedoRgba, &rec.customAlbedoW, &rec.customAlbedoH);
+    }
+}
+
+void Actors::enqueueBuildJob(BuildJob job)
+{
+    QMutexLocker lk(&m_jobMutex);
+    if (!m_worker.joinable()) {
+        m_workerStop = false;
+        m_worker = std::thread([this] { workerLoop(); });
+    }
+    m_jobs.push_back(std::move(job));
+    m_jobCv.wakeOne();
+}
+
+void Actors::workerLoop()
+{
+    for (;;) {
+        BuildJob job;
+        {
+            QMutexLocker lk(&m_jobMutex);
+            while (!m_workerStop && m_jobs.empty())
+                m_jobCv.wait(&m_jobMutex);
+            if (m_workerStop) {
+                m_jobs.clear();
+                if (m_activeJobs == 0)
+                    m_jobDoneCv.wakeAll();
+                return;
+            }
+            job = std::move(m_jobs.front());
+            m_jobs.pop_front();
+            ++m_activeJobs;
+        }
+
+        ArchetypeRecord built;
+        built.isCustomRig = job.isCustomRig;
+        built.species = job.species;
+        built.outfit = job.outfit;
+        built.chroma = job.chroma;
+        runBuildJob(job, built);
+
+        {
+            QMutexLocker locked(&m_lock);
+            auto it = m_archetypes.find(job.handle);
+            if (it != m_archetypes.end() && it->readyState == 0u) {
+                if (job.isCustomRig) {
+                    it->customAlbedoRgba = std::move(built.customAlbedoRgba);
+                    it->customAlbedoW = built.customAlbedoW;
+                    it->customAlbedoH = built.customAlbedoH;
+                } else {
+                    it->vertices = std::move(built.vertices);
+                    it->indices = std::move(built.indices);
+                    it->midVertices = std::move(built.midVertices);
+                    it->midIndices = std::move(built.midIndices);
+                    it->farVertices = std::move(built.farVertices);
+                    it->farIndices = std::move(built.farIndices);
+                    it->croppedUvCell = built.croppedUvCell;
+                    it->hasStandRig = built.hasStandRig;
+                    it->morph = built.morph;
+                    std::memcpy(it->standBones, built.standBones, sizeof built.standBones);
+                    std::memcpy(it->standPivots, built.standPivots, sizeof built.standPivots);
+                    std::memcpy(it->neckPivot, built.neckPivot, sizeof built.neckPivot);
+                    std::memcpy(it->headPivot, built.headPivot, sizeof built.headPivot);
+                    std::memcpy(it->handRestPivot, built.handRestPivot, sizeof built.handRestPivot);
+                    it->customAlbedoRgba = std::move(built.customAlbedoRgba);
+                    it->customAlbedoW = built.customAlbedoW;
+                    it->customAlbedoH = built.customAlbedoH;
+                    it->customMaskRgba = std::move(built.customMaskRgba);
+                    it->customMaskW = built.customMaskW;
+                    it->customMaskH = built.customMaskH;
+                    it->helmetRgba = std::move(built.helmetRgba);
+                    it->helmetW = built.helmetW;
+                    it->helmetH = built.helmetH;
+                    it->bareSkinRgba = std::move(built.bareSkinRgba);
+                    it->bareSkinW = built.bareSkinW;
+                    it->bareSkinH = built.bareSkinH;
+                    it->wingRgba = std::move(built.wingRgba);
+                    it->wingW = built.wingW;
+                    it->wingH = built.wingH;
+                }
+                bakePoseTableLocked(it.value());
+                it->readyState = 1u;
+                const QVector<uint64_t> evicted = m_lru.put(uint64_t(job.handle), it->geoPoseBytes);
+                handleEvictionsLocked(evicted);
+                if (it->outfitLruKey != 0 && !m_cachedOutfits.contains(it->outfitLruKey))
+                    it->outfitLruKey = 0;
+                if (!m_lru.contains(uint64_t(job.handle)))
+                    it->readyState = 2u;
+            }
+        }
+
+        {
+            QMutexLocker lk(&m_jobMutex);
+            --m_activeJobs;
+            if (m_jobs.empty() && m_activeJobs == 0)
+                m_jobDoneCv.wakeAll();
+        }
+    }
 }
 
 OsmArchetype Actors::archetypeFromSpecies(const QString& modId, const OsmArchetypeDesc* desc)
@@ -2642,20 +3748,53 @@ OsmArchetype Actors::archetypeFromSpecies(const QString& modId, const OsmArchety
     const QString customRig = fixedText(desc->custom_rig_file, sizeof desc->custom_rig_file);
     const QString outfitPack = fixedText(desc->outfit_pack_id, sizeof desc->outfit_pack_id);
     const QString outfitTex = fixedText(desc->outfit_tex_file, sizeof desc->outfit_tex_file);
-    const SpeciesMapping sm = resolveSpecies(speciesKey, desc->dna_hash);
-    const OutfitSpec outfit = resolveOutfit(desc->outfit_kind, sm.skinFamily);
+    SpeciesMapping sm = resolveSpecies(speciesKey, desc->dna_hash);
     const float bodyScale = std::isfinite(desc->body_scale_hint) && desc->body_scale_hint > 0.f
                                 ? std::clamp(desc->body_scale_hint, 0.25f, 4.f)
                                 : 1.f;
 
     const mods::Packs* packs = nullptr;
+    std::function<bool(const QString&, Mesh3dsData*)> piecesLoader;
+    SpeciesDnaFn dnaLookup;
+    QString gameTexDir;
+    bool forceAsync = false;
     {
         QMutexLocker locked(&m_lock);
         packs = m_packs;
+        piecesLoader = m_testBodyPieces;
+        dnaLookup = m_speciesDnaLookup;
+        gameTexDir = m_testGameTexDir;
+        forceAsync = m_forceAsyncBuild;
     }
+
+    QByteArray dnaBytes;
+    bool hasDna = false;
+    uint64_t dnaHash64 = 0ull;
+    if (customRig.isEmpty() && dnaLookup && !sm.isDna4Fallback && dnaLookup(speciesKey, &dnaBytes) && !dnaBytes.isEmpty()) {
+        body::DhDna parsedDna;
+        if (body::DhDna::fromBytes(reinterpret_cast<const uint8_t*>(dnaBytes.constData()), size_t(dnaBytes.size()), &parsedDna)) {
+            hasDna = true;
+            sm.skinFamily = parsedDna.skinFamily();
+            dnaHash64 = 14695981039346656037ull;
+            for (unsigned char ch : qAsConst(dnaBytes))
+                dnaHash64 = (dnaHash64 ^ uint64_t(ch)) * 1099511628211ull;
+        } else {
+            dnaBytes.clear();
+        }
+    }
+    const OutfitSpec outfit = resolveOutfit(desc->outfit_kind, sm.skinFamily);
+
+    const bool hasRealBodies = bool(piecesLoader) || hasRealQtBodyResources();
+    if (!piecesLoader && hasRealQtBodyResources())
+        piecesLoader = loadQtBodyPiece;
+    if (gameTexDir.isEmpty())
+        gameTexDir = QCoreApplication::applicationDirPath() + QStringLiteral("/tex/");
+    else if (!gameTexDir.endsWith(QLatin1Char('/')) && !gameTexDir.endsWith(QLatin1Char('\\')))
+        gameTexDir.append(QLatin1Char('/'));
 
     ArchetypeRecord rec;
     rec.modId = modId;
+    rec.customPack = customPack;
     rec.outfitPack = outfitPack;
     rec.outfitTexOverride = outfitTex;
     rec.species = sm;
@@ -2664,9 +3803,18 @@ OsmArchetype Actors::archetypeFromSpecies(const QString& modId, const OsmArchety
     rec.accentPrimary = desc->accent_rgba_primary ? desc->accent_rgba_primary : 0xffffffffu;
     rec.accentSecondary = desc->accent_rgba_secondary ? desc->accent_rgba_secondary : 0xffffffffu;
     rec.bodyScale = bodyScale;
-    rec.familyVariantKey = (uint64_t(::qHash(sm.resolvedKey)) << 32) ^
-                           (uint64_t(outfit.outfitId) << 8) ^
-                           uint64_t(sm.skinFamily & 3);
+    rec.familyVariantKey = ((uint64_t(::qHash(sm.resolvedKey)) << 32) ^
+                            (uint64_t(outfit.outfitId) << 8) ^
+                            uint64_t(sm.skinFamily & 3)) ^ dnaHash64;
+
+    BuildJob job;
+    job.hasDna = hasDna;
+    job.dnaBytes = std::move(dnaBytes);
+    job.species = sm;
+    job.outfit = outfit;
+    job.chroma = desc->chroma;
+    job.gameTexDir = gameTexDir;
+    job.pieces = piecesLoader;
 
     if (!customRig.isEmpty()) {
         if (!packs)
@@ -2678,24 +3826,29 @@ OsmArchetype Actors::archetypeFromSpecies(const QString& modId, const OsmArchety
         if (!Parts::parseOsmm(rigBytes, &parsed))
             return 0;
         rec.isCustomRig = true;
+        job.isCustomRig = true;
         rec.clipNames = parsed.clipNames;
         rec.boneCount = parsed.version == 2u ? std::clamp<uint32_t>(parsed.jointCount, 1u, kMaxJoints) : 1u;
         rec.neckBone = rec.boneCount > 1u ? std::min<uint32_t>(1u, rec.boneCount - 1u) : 0u;
         rec.headBone = rec.boneCount > 2u ? std::min<uint32_t>(2u, rec.boneCount - 1u) : rec.neckBone;
         rec.handBone = rec.boneCount - 1u;
         if (parsed.version == 2u) {
+            rec.joints = parsed.joints;
             for (int j = 0; j < parsed.joints.size(); ++j) {
                 const QString jn = fixedText(parsed.joints[j].name, sizeof parsed.joints[j].name).toLower();
                 rec.jointNameToIndex.insert(jn, j);
+                float pivot[3];
+                if (!invBindOrigin(parsed.joints[j].invBind, pivot))
+                    std::memcpy(pivot, parsed.joints[j].restPos, sizeof pivot);
                 if (jn.contains(QStringLiteral("neck"))) {
                     rec.neckBone = uint32_t(j);
-                    std::memcpy(rec.neckPivot, parsed.joints[j].restPos, sizeof rec.neckPivot);
+                    std::memcpy(rec.neckPivot, pivot, sizeof rec.neckPivot);
                 } else if (jn.contains(QStringLiteral("head"))) {
                     rec.headBone = uint32_t(j);
-                    std::memcpy(rec.headPivot, parsed.joints[j].restPos, sizeof rec.headPivot);
+                    std::memcpy(rec.headPivot, pivot, sizeof rec.headPivot);
                 } else if (jn.contains(QStringLiteral("hand_r")) || jn.contains(QStringLiteral("righthand")) || jn.contains(QStringLiteral("wrist_r"))) {
                     rec.handBone = uint32_t(j);
-                    std::memcpy(rec.handRestPivot, parsed.joints[j].restPos, sizeof rec.handRestPivot);
+                    std::memcpy(rec.handRestPivot, pivot, sizeof rec.handRestPivot);
                 }
             }
         }
@@ -2725,79 +3878,50 @@ OsmArchetype Actors::archetypeFromSpecies(const QString& modId, const OsmArchety
         rec.indices = parsed.indices;
         rec.poseFramesPerClip = kDefaultPoseFrames;
 
-        const int dot = customRig.lastIndexOf(QLatin1Char('.'));
-        if (dot > 0) {
-            const QString pngName = customRig.left(dot) + QStringLiteral(".png");
-            const QByteArray pngBytes = packs->readFileForMod(modId, customPack, pngName, kMaxAssetBytes);
-            if (!pngBytes.isEmpty())
-                decodePngRgba(pngBytes, &rec.customAlbedoRgba, &rec.customAlbedoW, &rec.customAlbedoH);
+        if (!outfitTex.isEmpty()) {
+            const QString texPack = outfitPack.isEmpty() ? customPack : outfitPack;
+            job.rigPng = packs->readFileForMod(modId, texPack, outfitTex, kMaxAssetBytes);
+        } else {
+            const int dot = customRig.lastIndexOf(QLatin1Char('.'));
+            if (dot > 0) {
+                const QString pngName = customRig.left(dot) + QStringLiteral(".png");
+                job.rigPng = packs->readFileForMod(modId, customPack, pngName, kMaxAssetBytes);
+            }
         }
     } else {
-        QVector<float> pos, norm, uv, matSlot;
-        QVector<uint32_t> idx;
-        QVector<uint8_t> bIdx, bWt;
-        const bool loadedReal = loadDna3FromQtResources(sm, outfit, modId, outfitPack, outfitTex, packs,
-                                                        pos, norm, uv, idx, bIdx, bWt, matSlot,
-                                                        rec.customAlbedoRgba, rec.customAlbedoW, rec.customAlbedoH,
-                                                        rec.helmetRgba, rec.helmetW, rec.helmetH);
-        if (!loadedReal) {
-            buildProxyHumanoid(pos, norm, uv, idx, bIdx, bWt, matSlot);
-        } else {
-            buildDefaultHumanStandRig(rec.standBones, rec.standPivots);
-            rec.hasStandRig = true;
-            rec.neckPivot[0] = 0.f; rec.neckPivot[1] = 0.f; rec.neckPivot[2] = 4.70f;
-            rec.headPivot[0] = 0.f; rec.headPivot[1] = 0.f; rec.headPivot[2] = 5.30f;
-            // Invert standBones[kDefaultRightHandBone] on standPivots[kDefaultRightHandBone] to recover
-            // the rest-pose wrist point, then offset +0.25 ft along rest +y into the palm.
-            {
-                const float* rb = rec.standBones + size_t(kDefaultRightHandBone) * 12u;
-                const float* sp = rec.standPivots + size_t(kDefaultRightHandBone) * 3u;
-                const float a00 = rb[0], a01 = rb[1], a02 = rb[2];
-                const float a10 = rb[4], a11 = rb[5], a12 = rb[6];
-                const float a20 = rb[8], a21 = rb[9], a22 = rb[10];
-                const float det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
-                if (std::fabs(det) > 1e-6f && std::isfinite(det)) {
-                    const float invDet = 1.f / det;
-                    const float dx = sp[0] - rb[3];
-                    const float dy = sp[1] - rb[7];
-                    const float dz = sp[2] - rb[11];
-                    const float rx = ((a11 * a22 - a12 * a21) * dx + (a02 * a21 - a01 * a22) * dy + (a01 * a12 - a02 * a11) * dz) * invDet;
-                    const float ry = ((a12 * a20 - a10 * a22) * dx + (a00 * a22 - a02 * a20) * dy + (a02 * a10 - a00 * a12) * dz) * invDet;
-                    const float rz = ((a10 * a21 - a11 * a20) * dx + (a01 * a20 - a00 * a21) * dy + (a00 * a11 - a01 * a10) * dz) * invDet;
-                    if (std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz)) {
-                        rec.handRestPivot[0] = rx;
-                        rec.handRestPivot[1] = ry + 0.25f;
-                        rec.handRestPivot[2] = rz;
-                    }
-                }
-            }
-        }
-        const int vCount = pos.size() / 3;
-        rec.vertices.resize(vCount);
-        for (int v = 0; v < vCount; ++v) {
-            SkinnedVertex sv = {};
-            sv.pos[0] = pos[v * 3 + 0]; sv.pos[1] = pos[v * 3 + 1]; sv.pos[2] = pos[v * 3 + 2];
-            sv.norm[0] = norm[v * 3 + 0]; sv.norm[1] = norm[v * 3 + 1]; sv.norm[2] = norm[v * 3 + 2];
-            sv.uv[0] = uv[v * 2 + 0]; sv.uv[1] = uv[v * 2 + 1];
-            for (int k = 0; k < 4; ++k) {
-                sv.boneIdx[k] = float(bIdx[v * 4 + k]);
-                sv.boneWt[k] = float(bWt[v * 4 + k]);
-            }
-            sv.matSlot = matSlot[v];
-            rec.vertices[v] = sv;
-        }
-        rec.indices = idx;
         rec.boneCount = kCanonicalBoneCount;
         rec.neckBone = 8u;
         rec.headBone = 7u;
         rec.handBone = kDefaultRightHandBone;
         rec.poseFramesPerClip = kDefaultPoseFrames;
-        if (rec.customAlbedoRgba.isEmpty() && !outfitTex.isEmpty() && packs) {
-            const QByteArray pngBytes = packs->readFileForMod(modId, outfitPack, outfitTex, kMaxAssetBytes);
-            if (!pngBytes.isEmpty())
-                decodePngRgba(pngBytes, &rec.customAlbedoRgba, &rec.customAlbedoW, &rec.customAlbedoH);
+        if (packs) {
+            const QString albedoName = outfitTex.isEmpty() ? outfit.albedoFile : outfitTex;
+            if (!albedoName.isEmpty())
+                job.outfitPng = packs->readFileForMod(modId, outfitPack, albedoName, kMaxAssetBytes);
+            if (!outfit.maskFile.isEmpty())
+                job.maskPng = packs->readFileForMod(modId, outfitPack, outfit.maskFile, kMaxAssetBytes);
         }
     }
+
+    const bool runAsync = forceAsync || (!rec.isCustomRig && hasRealQtBodyResources() && !piecesLoader) ||
+                          (rec.isCustomRig && hasRealQtBodyResources() && !job.rigPng.isEmpty() && !piecesLoader);
+    (void)hasRealBodies;
+    if (runAsync) {
+        OsmArchetype handle = 0;
+        {
+            QMutexLocker locked(&m_lock);
+            maybeLoadRetargetLocked(modId, outfitPack, packs);
+            handle = m_nextArchetype++;
+            rec.handle = handle;
+            rec.readyState = 0u;
+            m_archetypes.insert(handle, std::move(rec));
+        }
+        job.handle = handle;
+        enqueueBuildJob(std::move(job));
+        return handle;
+    }
+
+    runBuildJob(job, rec);
 
     QMutexLocker locked(&m_lock);
     maybeLoadRetargetLocked(modId, outfitPack, packs);
@@ -2888,16 +4012,23 @@ OsmClip Actors::clipLoad(const QString& modId, const QString& packId, const QStr
     QMutexLocker locked(&m_lock);
     maybeLoadRetargetLocked(modId, packId, packs);
     const OsmClip handle = m_nextClip++;
+    const uint8_t loadedJointMode = parsed.jointMode;
     m_clips.insert(handle, ClipRecord{handle, modId, packId, file, canonicalClipIndexForFile(file), std::move(parsed)});
-    // Re-bake existing ready archetypes owned by this mod so late-loaded clips update GPU poseTex cleanly.
+    // Re-bake only ready archetypes owned by this mod that can actually use this clip (same pack for custom rigs).
     for (auto ait = m_archetypes.begin(); ait != m_archetypes.end(); ++ait) {
-        if (ait->modId == modId && ait->readyState == 1u) {
-            bakePoseTableLocked(ait.value());
-            const QVector<uint64_t> ev = m_lru.put(uint64_t(ait.key()), ait->geoPoseBytes);
-            handleEvictionsLocked(ev);
-            if (!m_lru.contains(uint64_t(ait.key())))
-                ait->readyState = 2u;
+        if (ait->modId != modId || ait->readyState != 1u)
+            continue;
+        if (ait->isCustomRig) {
+            if (ait->customPack != packId)
+                continue;
+        } else if (loadedJointMode != 0u) {
+            continue;
         }
+        bakePoseTableLocked(ait.value());
+        const QVector<uint64_t> ev = m_lru.put(uint64_t(ait.key()), ait->geoPoseBytes);
+        handleEvictionsLocked(ev);
+        if (!m_lru.contains(uint64_t(ait.key())))
+            ait->readyState = 2u;
     }
     return handle;
 }
@@ -2908,22 +4039,45 @@ uint32_t Actors::submit(const QString& modId, uint32_t frameKind, uint32_t frame
 {
     if (outAcceptedAnchors)
         outAcceptedAnchors->clear();
-    if (modId.isEmpty() || !list || count == 0u)
+    if (modId.isEmpty())
         return 0u;
     if (frameKind != OSM_FRAME_SHIP && frameKind != OSM_FRAME_BUILDING && frameKind != OSM_FRAME_WORLD)
         return 0u;
+
+    const uint64_t fk = packFrameKey(frameKind, frameHandle);
+    if (!list || count == 0u) {
+        QMutexLocker locked(&m_lock);
+        auto qit = m_queues.find(fk);
+        if (qit != m_queues.end()) {
+            QVector<QueuedActor>& dst = qit.value();
+            dst.erase(std::remove_if(dst.begin(), dst.end(), [&](const QueuedActor& qa) {
+                return qa.modId == modId;
+            }), dst.end());
+            if (dst.isEmpty()) {
+                m_queues.erase(qit);
+                m_drawnLast.remove(fk);
+            }
+        }
+        for (auto hit = m_handBones.begin(); hit != m_handBones.end();) {
+            if (hit.key().frameKind == frameKind && hit.key().frameHandle == frameHandle && hit->modId == modId)
+                hit = m_handBones.erase(hit);
+            else
+                ++hit;
+        }
+        return 0u;
+    }
+
     if (stride < sizeof(OsmActorInstance))
         return 0u;
     if (count > std::numeric_limits<uint32_t>::max() / stride)
         return 0u;
 
-    const uint32_t capped = std::min<uint32_t>(count, kMaxInstancesPerFrame);
     const uint8_t* raw = reinterpret_cast<const uint8_t*>(list);
 
     QMutexLocker locked(&m_lock);
     QVector<QueuedActor> accepted;
-    accepted.reserve(int(capped));
-    for (uint32_t i = 0u; i < capped; ++i) {
+    accepted.reserve(int(std::min<uint32_t>(count, kMaxInstancesPerFrame)));
+    for (uint32_t i = 0u; i < count; ++i) {
         OsmActorInstance inst = {};
         std::memcpy(&inst, raw + size_t(i) * size_t(stride), sizeof inst);
         if (!inst.archetype || !isFiniteAffine12(inst.xform))
@@ -2943,11 +4097,41 @@ uint32_t Actors::submit(const QString& modId, uint32_t frameKind, uint32_t frame
         accepted.append(QueuedActor{modId, inst});
     }
 
-    const uint64_t fk = packFrameKey(frameKind, frameHandle);
     QVector<QueuedActor>& dst = m_queues[fk];
     dst.erase(std::remove_if(dst.begin(), dst.end(), [&](const QueuedActor& qa) {
         return qa.modId == modId;
     }), dst.end());
+
+    const uint32_t roomLeft = uint32_t(dst.size()) < kMaxInstancesPerFrame
+                                  ? (kMaxInstancesPerFrame - uint32_t(dst.size()))
+                                  : 0u;
+    if (uint32_t(accepted.size()) > roomLeft && roomLeft > 0u) {
+        float refEye[3] = {0.f, 0.f, 0.f};
+        bool hasRefEye = false;
+        const auto feit = m_frameEyes.constFind(fk);
+        if (feit != m_frameEyes.constEnd()) {
+            std::copy_n(feit->begin(), 3, refEye);
+            hasRefEye = true;
+        } else if (frameKind == OSM_FRAME_SHIP && m_hasShipEye) {
+            std::memcpy(refEye, m_lastShipEye, sizeof refEye);
+            hasRefEye = true;
+        } else if (frameKind != OSM_FRAME_SHIP && m_hasWorldEye) {
+            std::memcpy(refEye, m_lastWorldEye, sizeof refEye);
+            hasRefEye = true;
+        }
+        if (hasRefEye) {
+            auto distSq = [&](const QueuedActor& qa) -> double {
+                const double dx = double(qa.inst.xform[3]) - double(refEye[0]);
+                const double dy = double(qa.inst.xform[7]) - double(refEye[1]);
+                const double dz = double(qa.inst.xform[11]) - double(refEye[2]);
+                return dx * dx + dy * dy + dz * dz;
+            };
+            std::nth_element(accepted.begin(), accepted.begin() + int(roomLeft), accepted.end(),
+                             [&](const QueuedActor& a, const QueuedActor& b) { return distSq(a) < distSq(b); });
+        }
+        accepted.resize(int(roomLeft));
+    }
+
     uint32_t appended = 0u;
     if (outAcceptedAnchors)
         outAcceptedAnchors->reserve(accepted.size());
@@ -2959,15 +4143,75 @@ uint32_t Actors::submit(const QString& modId, uint32_t frameKind, uint32_t frame
         if (outAcceptedAnchors && qa.inst.actor_id != 0u) {
             AcceptedAnchor anchor;
             anchor.actorId = qa.inst.actor_id;
-            anchor.pos[0] = qa.inst.xform[3];
-            anchor.pos[1] = qa.inst.xform[7];
-            anchor.pos[2] = qa.inst.xform[11];
+            float headTopLocal = 6.2f;
+            const auto ait = m_archetypes.constFind(qa.inst.archetype);
+            if (ait != m_archetypes.constEnd()) {
+                const float rawHead = (ait->headPivot[2] > 0.1f) ? (ait->headPivot[2] + 1.4f) : 6.2f;
+                headTopLocal = std::max(rawHead, 2.0f) * ait->bodyScale;
+            }
+            const float ax = qa.inst.xform[3] + qa.inst.xform[2] * headTopLocal;
+            const float ay = qa.inst.xform[7] + qa.inst.xform[6] * headTopLocal;
+            const float az = qa.inst.xform[11] + qa.inst.xform[10] * headTopLocal;
+            if (std::isfinite(ax) && std::isfinite(ay) && std::isfinite(az)) {
+                anchor.pos[0] = ax;
+                anchor.pos[1] = ay;
+                anchor.pos[2] = az;
+            } else {
+                anchor.pos[0] = qa.inst.xform[3];
+                anchor.pos[1] = qa.inst.xform[7];
+                anchor.pos[2] = qa.inst.xform[11];
+            }
             outAcceptedAnchors->append(anchor);
         }
     }
-    if (dst.isEmpty())
+    if (dst.isEmpty()) {
         m_queues.remove(fk);
+        m_drawnLast.remove(fk);
+    }
     return appended;
+}
+
+void Actors::setFrameAtom(uint32_t frameKind, uint32_t frameHandle, uint32_t atomId)
+{
+    QMutexLocker locked(&m_lock);
+    const uint64_t fk = packFrameKey(frameKind, frameHandle);
+    if (atomId)
+        m_frameAtoms.insert(fk, atomId);
+    else
+        m_frameAtoms.remove(fk);
+}
+
+void Actors::setWorldLight(float sunlight)
+{
+    QMutexLocker locked(&m_lock);
+    m_worldSunlight = std::isfinite(sunlight) ? std::clamp(sunlight, 0.f, 1.f) : 1.f;
+    m_hasWorldSunlight = true;
+}
+
+void Actors::setWorldAtmosphere(float sunlight, const float ambientRgb[3], const float fogRgb[3],
+                                float fogDensity, bool hasSceneAmbient)
+{
+    QMutexLocker locked(&m_lock);
+    m_worldSunlight = std::isfinite(sunlight) ? std::clamp(sunlight, 0.f, 1.f) : 1.f;
+    m_hasWorldSunlight = true;
+    m_hasWorldAtmosphere = hasSceneAmbient && ambientRgb != nullptr;
+    if (m_hasWorldAtmosphere) {
+        for (int c = 0; c < 3; ++c)
+            m_worldAmbientRgb[c] = std::isfinite(ambientRgb[c]) ? std::clamp(ambientRgb[c], 0.f, 1.f) : 0.f;
+    }
+    if (fogRgb) {
+        for (int c = 0; c < 3; ++c)
+            m_worldFogRgb[c] = std::isfinite(fogRgb[c]) ? std::clamp(fogRgb[c], 0.f, 1.f) : 0.f;
+    } else {
+        std::memset(m_worldFogRgb, 0, sizeof m_worldFogRgb);
+    }
+    m_worldFogDensity = (std::isfinite(fogDensity) && fogDensity > 0.f) ? fogDensity : 0.f;
+}
+
+uint32_t Actors::drawnLast(uint32_t frameKind, uint32_t frameHandle) const
+{
+    QMutexLocker locked(&m_lock);
+    return m_drawnLast.value(packFrameKey(frameKind, frameHandle), 0u);
 }
 
 void Actors::setFramePass(int pass, const double* projection)
@@ -3031,8 +4275,8 @@ void Actors::cacheHandBoneTransformLocked(uint32_t frameKind, uint32_t frameHand
     const uint32_t rowA = resolveClipRowLocked(arch, qa.inst.clip_a);
     const uint32_t rowB = resolveClipRowLocked(arch, qa.inst.clip_b);
     float matA[12], matB[12], boneMat[12];
-    samplePoseRowLocked(arch, rowA, qa.inst.phase_a, arch.handBone, matA);
-    samplePoseRowLocked(arch, rowB, qa.inst.phase_b, arch.handBone, matB);
+    samplePoseRowLocked(arch, rowA, phaseForRow(arch, rowA, qa.inst.phase_a), arch.handBone, matA);
+    samplePoseRowLocked(arch, rowB, phaseForRow(arch, rowB, qa.inst.phase_b), arch.handBone, matB);
     const float blend = std::isfinite(qa.inst.blend) ? std::clamp(qa.inst.blend, 0.f, 1.f) : 0.f;
     for (int k = 0; k < 12; ++k)
         boneMat[k] = matA[k] + (matB[k] - matA[k]) * blend;
@@ -3059,6 +4303,19 @@ void Actors::cacheHandBoneTransformLocked(uint32_t frameKind, uint32_t frameHand
     m_handBones.insert(ActorKey{frameKind, frameHandle, qa.inst.actor_id}, std::move(entry));
 }
 
+bool Actors::resolveAtomIdModelMatrixLocked(uint32_t atomId, const void* matrices, double outModel[16]) const
+{
+    if (!atomId || !m_matrixLookup || !matrices)
+        return false;
+    const double* model = m_matrixLookup(matrices, &atomId);
+    if (!model || (m_identityMatrix && model == m_identityMatrix()))
+        return false;
+    if (!isFinite16d(model))
+        return false;
+    std::memcpy(outModel, model, 16u * sizeof(double));
+    return true;
+}
+
 bool Actors::resolveAtomModelMatrixLocked(const void* atomPtr, double outModel[16]) const
 {
     if (!atomPtr || !m_matrixLookup || !m_frameMatrices || !m_atomIdOffset)
@@ -3076,7 +4333,12 @@ bool Actors::resolveAtomModelMatrixLocked(const void* atomPtr, double outModel[1
 void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isShip,
                               const double modelCol[16], const double projCol[16],
                               const float eyeLocal[3], const float ambientRgb[3],
-                              bool useSunShadow, bool useLightShadow)
+                              float sunDiffuseScale,
+                              const CollectedLight* lights, uint32_t lightCount,
+                              bool useSunShadow, bool useLightShadow,
+                              const SceneSun* suns, uint32_t sunCount,
+                              bool lightsEyeRelative, bool useSceneLights,
+                              const float* fogRgb, float fogDensity)
 {
     Q_UNUSED(useSunShadow);
     Q_UNUSED(useLightShadow);
@@ -3094,11 +4356,12 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
     QVector<PropDrawItem> propItems;
     const mods::Packs* packs = nullptr;
     const Parts* parts = nullptr;
+    const uint64_t fk = packFrameKey(frameKind, frameHandle);
     {
         QMutexLocker locked(&m_lock);
         packs = m_packs;
         parts = m_parts;
-        const auto qit = m_queues.constFind(packFrameKey(frameKind, frameHandle));
+        const auto qit = m_queues.constFind(fk);
         if (qit != m_queues.constEnd() && !qit->isEmpty()) {
             batch = qit.value();
             for (const QueuedActor& qa : qAsConst(batch)) {
@@ -3146,69 +4409,332 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
     }
     const ActorGlProcs& gl = st->gl;
     const KeptGl kept(gl);
-    drainPendingGl(st, freeArch, freeOutfits);
+    drainPendingGl(this, st, freeArch, freeOutfits);
 
-    if (batch.isEmpty() || archCopies.isEmpty())
+    if (batch.isEmpty() || archCopies.isEmpty()) {
+        QMutexLocker locked(&m_lock);
+        m_drawnLast.insert(fk, 0u);
         return;
+    }
 
+    // Subtract eye in double so planet-sized coordinates never shimmer in 32-bit GPU floats.
+    double eyeD[3];
+    eyeFromModelColD(modelCol, eyeD);
+    double modelShifted[16];
+    shiftModelToEye(modelCol, eyeD, modelShifted);
     float mv[16], mvp[16];
     for (int i = 0; i < 16; ++i)
-        mv[i] = float(modelCol[i]);
-    mulColMajor4(projCol, modelCol, mvp);
+        mv[i] = float(modelShifted[i]);
+    mulColMajor4(projCol, modelShifted, mvp);
 
-    QHash<OsmArchetype, QVector<float>> grouped;
+    GLint vp[4] = {0, 0, 1, 1};
+    gl.GetIntegerv(GL_VIEWPORT, vp);
+    const float vpH = float(std::max(1, vp[3]));
+    const float projY = float(std::fabs(projCol[5]));
+    const Frustum5 frustum = Frustum5::fromMvp(mvp);
+    const bool useOcclusion = (!isShip && frameKind == OSM_FRAME_WORLD &&
+                               st->occProgram != 0 && st->occVao != 0 &&
+                               gl.hasOcclusionQueries());
+
+    struct VisibleActor
+    {
+        const QueuedActor* qa = nullptr;
+        const ArchetypeRecord* rec = nullptr;
+        float rx = 0.f, ry = 0.f, rz = 0.f;
+        uint8_t meshLod = 0u;
+        LodBucket lodBucket = LodBucket::Near;
+        bool occlusionCandidate = false;
+        CellKey cell = {};
+    };
+    struct ActiveCellBounds
+    {
+        float lo[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+        float hi[3] = {-std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max()};
+        bool eyeInside = false;
+    };
+
+    QVector<VisibleActor> visibleActors;
+    visibleActors.reserve(batch.size());
+    std::unordered_map<CellKey, ActiveCellBounds, CellKeyHash> activeCells;
+
     for (const QueuedActor& qa : qAsConst(batch)) {
         const auto arIt = archCopies.constFind(qa.inst.archetype);
         if (arIt == archCopies.constEnd())
             continue;
-        const float dx = qa.inst.xform[3] - eyeLocal[0];
-        const float dy = qa.inst.xform[7] - eyeLocal[1];
-        const float dz = qa.inst.xform[11] - eyeLocal[2];
-        const LodBucket lod = classifyLod(std::sqrt(dx * dx + dy * dy + dz * dz), isShip);
-        float tint[4];
-        unpackRgbaVec4(qa.inst.tint_rgba ? qa.inst.tint_rgba : 0xffffffffu, tint);
-        const float headYaw = (lod == LodBucket::Near) ? qa.inst.head_yaw : 0.f;
-        const float headPitch = (lod == LodBucket::Near) ? qa.inst.head_pitch : 0.f;
-        const uint32_t rowA = resolveClipRowLocked(arIt.value(), qa.inst.clip_a);
-        const uint32_t rowB = resolveClipRowLocked(arIt.value(), qa.inst.clip_b);
-        QVector<float>& buf = grouped[qa.inst.archetype];
-        buf << qa.inst.xform[0] << qa.inst.xform[1] << qa.inst.xform[2] << qa.inst.xform[3]
-            << qa.inst.xform[4] << qa.inst.xform[5] << qa.inst.xform[6] << qa.inst.xform[7]
-            << qa.inst.xform[8] << qa.inst.xform[9] << qa.inst.xform[10] << qa.inst.xform[11]
-            << float(rowA) << float(rowB) << qa.inst.phase_a << qa.inst.phase_b
-            << qa.inst.blend << headYaw << headPitch << float(qa.inst.flags)
-            << tint[0] << tint[1] << tint[2] << tint[3]
-            << qa.inst.light[0] << qa.inst.light[1] << qa.inst.light[2] << qa.inst.light[3];
+        const ArchetypeRecord& rec = arIt.value();
+        const double rx = double(qa.inst.xform[3]) - eyeD[0];
+        const double ry = double(qa.inst.xform[7]) - eyeD[1];
+        const double rz = double(qa.inst.xform[11]) - eyeD[2];
+        const float dist = float(std::sqrt(rx * rx + ry * ry + rz * rz));
+        if (!isShip && !rec.isCustomRig && dist > kWorldDrawFt)
+            continue;
+
+        const float ux = qa.inst.xform[2];
+        const float uy = qa.inst.xform[6];
+        const float uz = qa.inst.xform[10];
+        const float rawUpLen = std::sqrt(ux * ux + uy * uy + uz * uz);
+        const float upScale = std::max(std::isfinite(rawUpLen) ? rawUpLen : 1.f, 0.25f);
+        float upDir[3] = {0.f, 0.f, 1.f};
+        if (rawUpLen > 1e-5f && std::isfinite(rawUpLen)) {
+            upDir[0] = ux / rawUpLen;
+            upDir[1] = uy / rawUpLen;
+            upDir[2] = uz / rawUpLen;
+        }
+        if (frustum.valid && !rec.isCustomRig) {
+            const float rawCol0Len = std::sqrt(qa.inst.xform[0] * qa.inst.xform[0] +
+                                               qa.inst.xform[4] * qa.inst.xform[4] +
+                                               qa.inst.xform[8] * qa.inst.xform[8]);
+            const float rawCol1Len = std::sqrt(qa.inst.xform[1] * qa.inst.xform[1] +
+                                               qa.inst.xform[5] * qa.inst.xform[5] +
+                                               qa.inst.xform[9] * qa.inst.xform[9]);
+            const float col0Len = std::isfinite(rawCol0Len) ? rawCol0Len : 1.f;
+            const float col1Len = std::isfinite(rawCol1Len) ? rawCol1Len : 1.f;
+            const float maxScale = std::max({col0Len, col1Len, upScale});
+            const float lift = 3.5f * rec.bodyScale * upScale;
+            const float sphereCenter[3] = {
+                float(rx) + upDir[0] * lift,
+                float(ry) + upDir[1] * lift,
+                float(rz) + upDir[2] * lift,
+            };
+            const float sphereRadius = std::max(5.5f, 4.5f * rec.bodyScale * maxScale);
+            if (!frustum.testSphere(sphereCenter, sphereRadius))
+                continue;
+        }
+
+        uint8_t meshLod = 0u;
+        const LodBucket lodBucket = classifyLod(dist, isShip);
+        if (projY > 1e-4f && vpH > 1.f && !rec.isCustomRig) {
+            const float pxH = (6.f * rec.bodyScale) * projY * 0.5f * vpH / std::max(dist, 0.5f);
+            if (!isShip && pxH < 2.f)
+                continue;
+            meshLod = selectMeshLod(pxH, isShip, !rec.midIndices.isEmpty(), !rec.farIndices.isEmpty());
+        } else if (!rec.isCustomRig) {
+            if (lodBucket == LodBucket::Mid && !rec.midIndices.isEmpty())
+                meshLod = 1u;
+            else if (lodBucket == LodBucket::Far && !rec.farIndices.isEmpty())
+                meshLod = 2u;
+        }
+
+        VisibleActor va;
+        va.qa = &qa;
+        va.rec = &rec;
+        va.rx = float(rx);
+        va.ry = float(ry);
+        va.rz = float(rz);
+        va.meshLod = meshLod;
+        va.lodBucket = lodBucket;
+        if (useOcclusion && !rec.isCustomRig && dist >= kOcclusionExemptFt) {
+            va.occlusionCandidate = true;
+            va.cell = CellKey{
+                int64_t(std::floor(double(qa.inst.xform[3]) / double(kOcclusionCellXY))),
+                int64_t(std::floor(double(qa.inst.xform[7]) / double(kOcclusionCellXY))),
+                int64_t(std::floor(double(qa.inst.xform[11]) / double(kOcclusionCellZ))),
+            };
+            ActiveCellBounds& bounds = activeCells[va.cell];
+            const float h = 9.f * rec.bodyScale * upScale;
+            const float foot[3] = {va.rx, va.ry, va.rz};
+            const float bot[3] = {va.rx - upDir[0], va.ry - upDir[1], va.rz - upDir[2]};
+            const float top[3] = {va.rx + upDir[0] * h, va.ry + upDir[1] * h, va.rz + upDir[2] * h};
+            for (int k = 0; k < 3; ++k) {
+                const float mn = std::min(foot[k], std::min(bot[k], top[k])) - 4.5f;
+                const float mx = std::max(foot[k], std::max(bot[k], top[k])) + 4.5f;
+                bounds.lo[k] = std::min(bounds.lo[k], mn);
+                bounds.hi[k] = std::max(bounds.hi[k], mx);
+            }
+        }
+        visibleActors.append(va);
     }
 
-    auto ensureUploaded = [&](OsmArchetype archHandle, const ArchetypeRecord& rec) {
+    if (useOcclusion) {
+        uint32_t frameNo = ++st->occFrameCounter;
+        if (frameNo == 0u)
+            frameNo = ++st->occFrameCounter;
+
+        // Harvest completed queries without blocking the GPU pipeline.
+        for (auto& kv : st->occCells) {
+            OcclusionCellState& cs = kv.second;
+            if (cs.queryPending && cs.queryId != 0u) {
+                GLuint available = 0u;
+                gl.GetQueryObjectuiv(cs.queryId, GL_QUERY_RESULT_AVAILABLE, &available);
+                if (available != 0u) {
+                    GLuint samples = 0u;
+                    gl.GetQueryObjectuiv(cs.queryId, GL_QUERY_RESULT, &samples);
+                    cs.occluded = (samples == 0u);
+                    cs.queryPending = false;
+                }
+            }
+        }
+
+        const float eyeOrigin[3] = {0.f, 0.f, 0.f};
+        for (auto& kv : activeCells) {
+            kv.second.eyeInside = isPointInAabb(eyeOrigin, kv.second.lo, kv.second.hi);
+            auto it = st->occCells.find(kv.first);
+            if (it != st->occCells.end()) {
+                it->second.lastSeenFrame = frameNo;
+                if (kv.second.eyeInside)
+                    it->second.occluded = false;
+            }
+        }
+
+        // Prune stale cells unseen for > kOcclusionStaleFrames.
+        for (auto it = st->occCells.begin(); it != st->occCells.end();) {
+            if (frameNo - it->second.lastSeenFrame > kOcclusionStaleFrames) {
+                if (it->second.queryId)
+                    gl.DeleteQueries(1, &it->second.queryId);
+                it = st->occCells.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // Register newly active cells within kMaxOcclusionCells cap (LRU-evicting oldest inactive cell).
+        for (const auto& kv : activeCells) {
+            if (st->occCells.find(kv.first) != st->occCells.end())
+                continue;
+            if (st->occCells.size() >= kMaxOcclusionCells) {
+                auto oldest = st->occCells.end();
+                for (auto it = st->occCells.begin(); it != st->occCells.end(); ++it) {
+                    if (it->second.lastSeenFrame == frameNo)
+                        continue;
+                    if (oldest == st->occCells.end() || it->second.lastSeenFrame < oldest->second.lastSeenFrame)
+                        oldest = it;
+                }
+                if (oldest == st->occCells.end())
+                    break;
+                if (oldest->second.queryId)
+                    gl.DeleteQueries(1, &oldest->second.queryId);
+                st->occCells.erase(oldest);
+            }
+            OcclusionCellState cs;
+            cs.lastSeenFrame = frameNo;
+            cs.occluded = false;
+            st->occCells.insert({kv.first, cs});
+        }
+
+        // Issue depth-only occlusion box queries against OpenShores's populated depth buffer BEFORE drawing actors.
+        bool occStateBound = false;
+        for (const auto& kv : activeCells) {
+            if (kv.second.eyeInside)
+                continue;
+            auto it = st->occCells.find(kv.first);
+            if (it == st->occCells.end())
+                continue;
+            OcclusionCellState& cs = it->second;
+            if (cs.queryPending)
+                continue;
+            if (!cs.occluded && cs.lastQueriedFrame != 0u && (frameNo - cs.lastQueriedFrame) < 2u)
+                continue;
+            if (cs.queryId == 0u)
+                gl.GenQueries(1, &cs.queryId);
+            if (cs.queryId == 0u)
+                continue;
+            if (!occStateBound) {
+                gl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                gl.DepthMask(GL_FALSE);
+                gl.Enable(GL_DEPTH_TEST);
+                gl.DepthFunc(GL_LEQUAL);
+                gl.Disable(GL_CULL_FACE);
+                gl.Disable(GL_POLYGON_OFFSET_FILL);
+                gl.Disable(GL_BLEND);
+                gl.UseProgram(st->occProgram);
+                gl.UniformMatrix4fv(st->ouMvp, 1, GL_FALSE, mvp);
+                gl.BindVertexArray(st->occVao);
+                occStateBound = true;
+            }
+            const float sx = std::max(kv.second.hi[0] - kv.second.lo[0], 0.1f);
+            const float sy = std::max(kv.second.hi[1] - kv.second.lo[1], 0.1f);
+            const float sz = std::max(kv.second.hi[2] - kv.second.lo[2], 0.1f);
+            gl.Uniform3f(st->ouBoxMin, kv.second.lo[0], kv.second.lo[1], kv.second.lo[2]);
+            gl.Uniform3f(st->ouBoxSize, sx, sy, sz);
+            gl.BeginQuery(st->occQueryTarget, cs.queryId);
+            gl.DrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, nullptr);
+            gl.EndQuery(st->occQueryTarget);
+            cs.queryPending = true;
+            cs.lastQueriedFrame = frameNo;
+        }
+    }
+
+    struct DrawGroupKey
+    {
+        OsmArchetype arch = 0;
+        uint8_t lod = 0;
+        bool twoSided = false;
+        bool operator==(const DrawGroupKey& o) const { return arch == o.arch && lod == o.lod && twoSided == o.twoSided; }
+    };
+    auto drawGroupHash = [](const DrawGroupKey& k) -> size_t {
+        return (size_t(k.arch) * 2654435761u) ^ (size_t(k.lod) << 1) ^ size_t(k.twoSided ? 1u : 0u);
+    };
+    std::unordered_map<DrawGroupKey, QVector<float>, decltype(drawGroupHash)> grouped(16, drawGroupHash);
+
+    for (const VisibleActor& va : qAsConst(visibleActors)) {
+        if (useOcclusion && va.occlusionCandidate) {
+            const auto cit = st->occCells.find(va.cell);
+            if (cit != st->occCells.end() && cit->second.occluded)
+                continue;
+        }
+        const QueuedActor& qa = *va.qa;
+        const ArchetypeRecord& rec = *va.rec;
+        float tint[4];
+        unpackRgbaVec4(qa.inst.tint_rgba ? qa.inst.tint_rgba : 0xffffffffu, tint);
+        const float headYaw = (va.lodBucket == LodBucket::Near) ? qa.inst.head_yaw : 0.f;
+        const float headPitch = (va.lodBucket == LodBucket::Near) ? qa.inst.head_pitch : 0.f;
+        const uint32_t rowA = resolveClipRowLocked(rec, qa.inst.clip_a);
+        const uint32_t rowB = resolveClipRowLocked(rec, qa.inst.clip_b);
+        const float phaseA = phaseForRow(rec, rowA, qa.inst.phase_a);
+        const float phaseB = phaseForRow(rec, rowB, qa.inst.phase_b);
+        const bool twoSided = (qa.inst.flags & OSM_ACTOR_TWO_SIDED) != 0u;
+        const bool glow = (qa.inst.flags & OSM_ACTOR_GLOW) != 0u;
+        const float lightA = glow ? -2.f : qa.inst.light[3];
+        QVector<float>& buf = grouped[DrawGroupKey{qa.inst.archetype, va.meshLod, twoSided}];
+        buf << qa.inst.xform[0] << qa.inst.xform[1] << qa.inst.xform[2] << va.rx
+            << qa.inst.xform[4] << qa.inst.xform[5] << qa.inst.xform[6] << va.ry
+            << qa.inst.xform[8] << qa.inst.xform[9] << qa.inst.xform[10] << va.rz
+            << float(rowA) << float(rowB) << phaseA << phaseB
+            << qa.inst.blend << headYaw << headPitch << float(qa.inst.flags)
+            << tint[0] << tint[1] << tint[2] << tint[3]
+            << qa.inst.light[0] << qa.inst.light[1] << qa.inst.light[2] << lightA;
+    }
+
+    auto uploadLodMesh = [&](ActorLodGlMesh& lod, const QVector<SkinnedVertex>& verts, const QVector<uint32_t>& idx) {
+        if (verts.isEmpty() || idx.isEmpty())
+            return;
+        lod.indexCount = GLsizei(idx.size());
+        gl.GenVertexArrays(1, &lod.vao);
+        gl.GenBuffers(1, &lod.vbo);
+        gl.GenBuffers(1, &lod.ebo);
+        gl.BindVertexArray(lod.vao);
+        gl.BindBuffer(GL_ARRAY_BUFFER, lod.vbo);
+        gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(size_t(verts.size()) * sizeof(SkinnedVertex)), verts.constData(), GL_STATIC_DRAW);
+        gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, lod.ebo);
+        gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(size_t(idx.size()) * sizeof(uint32_t)), idx.constData(), GL_STATIC_DRAW);
+        const GLsizei stride = GLsizei(sizeof(SkinnedVertex));
+        gl.EnableVertexAttribArray(0);
+        gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, pos)));
+        gl.EnableVertexAttribArray(1);
+        gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, norm)));
+        gl.EnableVertexAttribArray(2);
+        gl.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, uv)));
+        gl.EnableVertexAttribArray(3);
+        gl.VertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, boneIdx)));
+        gl.EnableVertexAttribArray(4);
+        gl.VertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, boneWt)));
+        gl.EnableVertexAttribArray(5);
+        gl.VertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, matSlot)));
+    };
+
+    int uploadsThisFrame = 0;
+    auto ensureUploaded = [&](OsmArchetype archHandle, const ArchetypeRecord& rec) -> bool {
         if (!st->archetypes.contains(archHandle)) {
+            if (uploadsThisFrame >= kMaxUploadsPerFrame)
+                return false;
+            ++uploadsThisFrame;
             ActorGlBuffer ab;
             ab.boneCount = rec.boneCount;
             ab.poseClipCount = rec.poseClipCount;
             ab.poseFramesPerClip = rec.poseFramesPerClip;
-            ab.indexCount = GLsizei(rec.indices.size());
-            gl.GenVertexArrays(1, &ab.vao);
-            gl.GenBuffers(1, &ab.vbo);
-            gl.GenBuffers(1, &ab.ebo);
-            gl.BindVertexArray(ab.vao);
-            gl.BindBuffer(GL_ARRAY_BUFFER, ab.vbo);
-            gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(size_t(rec.vertices.size()) * sizeof(SkinnedVertex)), rec.vertices.constData(), GL_STATIC_DRAW);
-            gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ab.ebo);
-            gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(size_t(rec.indices.size()) * sizeof(uint32_t)), rec.indices.constData(), GL_STATIC_DRAW);
-            const GLsizei stride = GLsizei(sizeof(SkinnedVertex));
-            gl.EnableVertexAttribArray(0);
-            gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, pos)));
-            gl.EnableVertexAttribArray(1);
-            gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, norm)));
-            gl.EnableVertexAttribArray(2);
-            gl.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, uv)));
-            gl.EnableVertexAttribArray(3);
-            gl.VertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, boneIdx)));
-            gl.EnableVertexAttribArray(4);
-            gl.VertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, boneWt)));
-            gl.EnableVertexAttribArray(5);
-            gl.VertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, matSlot)));
+            uploadLodMesh(ab.lods[0], rec.vertices, rec.indices);
+            uploadLodMesh(ab.lods[1], rec.midVertices, rec.midIndices);
+            uploadLodMesh(ab.lods[2], rec.farVertices, rec.farIndices);
             gl.GenTextures(1, &ab.poseTex);
             if (!rec.customAlbedoRgba.isEmpty() && rec.customAlbedoW && rec.customAlbedoH) {
                 gl.ActiveTexture(GL_TEXTURE0);
@@ -3221,6 +4747,17 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
                 gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 ab.hasCustomAlbedo = true;
             }
+            if (!rec.customMaskRgba.isEmpty() && rec.customMaskW && rec.customMaskH) {
+                gl.ActiveTexture(GL_TEXTURE1);
+                gl.GenTextures(1, &ab.customMaskTex);
+                gl.BindTexture(GL_TEXTURE_2D, ab.customMaskTex);
+                gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(rec.customMaskW), GLsizei(rec.customMaskH),
+                              0, GL_RGBA, GL_UNSIGNED_BYTE, rec.customMaskRgba.constData());
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                ab.hasCustomMask = true;
+            }
             if (!rec.helmetRgba.isEmpty() && rec.helmetW && rec.helmetH) {
                 gl.ActiveTexture(GL_TEXTURE4);
                 gl.GenTextures(1, &ab.helmetTex);
@@ -3230,7 +4767,35 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
                               0, GL_RGBA, GL_UNSIGNED_BYTE, rec.helmetRgba.constData());
                 gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
                 ab.hasHelmetTex = true;
+            }
+            if (!rec.bareSkinRgba.isEmpty() && rec.bareSkinW && rec.bareSkinH) {
+                gl.ActiveTexture(GL_TEXTURE5);
+                gl.GenTextures(1, &ab.bareSkinTex);
+                gl.BindTexture(GL_TEXTURE_2D, ab.bareSkinTex);
+                gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(rec.bareSkinW), GLsizei(rec.bareSkinH),
+                              0, GL_RGBA, GL_UNSIGNED_BYTE, rec.bareSkinRgba.constData());
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                ab.hasBareSkinTex = true;
+            }
+            if (!rec.wingRgba.isEmpty() && rec.wingW && rec.wingH) {
+                gl.ActiveTexture(GL_TEXTURE6);
+                gl.GenTextures(1, &ab.wingTex);
+                gl.BindTexture(GL_TEXTURE_2D, ab.wingTex);
+                gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(rec.wingW), GLsizei(rec.wingH),
+                              0, GL_RGBA, GL_UNSIGNED_BYTE, rec.wingRgba.constData());
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                ab.hasWingTex = true;
             }
             st->archetypes.insert(archHandle, ab);
         }
@@ -3244,7 +4809,22 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
                           0, GL_RGBA, GL_UNSIGNED_BYTE, rec.customAlbedoRgba.constData());
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             ab.hasCustomAlbedo = true;
+        }
+        if (!ab.hasCustomMask && !rec.customMaskRgba.isEmpty() && rec.customMaskW && rec.customMaskH) {
+            gl.ActiveTexture(GL_TEXTURE1);
+            gl.GenTextures(1, &ab.customMaskTex);
+            gl.BindTexture(GL_TEXTURE_2D, ab.customMaskTex);
+            gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(rec.customMaskW), GLsizei(rec.customMaskH),
+                          0, GL_RGBA, GL_UNSIGNED_BYTE, rec.customMaskRgba.constData());
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            ab.hasCustomMask = true;
         }
         if (!ab.hasHelmetTex && !rec.helmetRgba.isEmpty() && rec.helmetW && rec.helmetH) {
             gl.ActiveTexture(GL_TEXTURE4);
@@ -3255,7 +4835,35 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
                           0, GL_RGBA, GL_UNSIGNED_BYTE, rec.helmetRgba.constData());
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             ab.hasHelmetTex = true;
+        }
+        if (!ab.hasBareSkinTex && !rec.bareSkinRgba.isEmpty() && rec.bareSkinW && rec.bareSkinH) {
+            gl.ActiveTexture(GL_TEXTURE5);
+            gl.GenTextures(1, &ab.bareSkinTex);
+            gl.BindTexture(GL_TEXTURE_2D, ab.bareSkinTex);
+            gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(rec.bareSkinW), GLsizei(rec.bareSkinH),
+                          0, GL_RGBA, GL_UNSIGNED_BYTE, rec.bareSkinRgba.constData());
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            ab.hasBareSkinTex = true;
+        }
+        if (!ab.hasWingTex && !rec.wingRgba.isEmpty() && rec.wingW && rec.wingH) {
+            gl.ActiveTexture(GL_TEXTURE6);
+            gl.GenTextures(1, &ab.wingTex);
+            gl.BindTexture(GL_TEXTURE_2D, ab.wingTex);
+            gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(rec.wingW), GLsizei(rec.wingH),
+                          0, GL_RGBA, GL_UNSIGNED_BYTE, rec.wingRgba.constData());
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            ab.hasWingTex = true;
         }
         if (ab.poseVersion != rec.poseVersion) {
             ab.boneCount = rec.boneCount;
@@ -3270,10 +4878,63 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             ab.poseVersion = rec.poseVersion;
         }
+        return true;
     };
 
+    const uint32_t nLights = lights ? std::min<uint32_t>(lightCount, 16u) : 0u;
+    GLfloat lPos[16 * 3] = {}, lDir[16 * 3] = {}, lCol[16 * 3] = {}, lAtt[16 * 4] = {};
+    for (uint32_t i = 0; i < nLights; ++i) {
+        const CollectedLight& l = lights[i];
+        if (lightsEyeRelative) {
+            lPos[i * 3 + 0] = l.at[0];
+            lPos[i * 3 + 1] = l.at[1];
+            lPos[i * 3 + 2] = l.at[2];
+        } else {
+            lPos[i * 3 + 0] = GLfloat(double(l.at[0]) - eyeD[0]);
+            lPos[i * 3 + 1] = GLfloat(double(l.at[1]) - eyeD[1]);
+            lPos[i * 3 + 2] = GLfloat(double(l.at[2]) - eyeD[2]);
+        }
+        lDir[i * 3 + 0] = l.dir[0];
+        lDir[i * 3 + 1] = l.dir[1];
+        lDir[i * 3 + 2] = l.dir[2];
+        lCol[i * 3 + 0] = l.rgb[0];
+        lCol[i * 3 + 1] = l.rgb[1];
+        lCol[i * 3 + 2] = l.rgb[2];
+        lAtt[i * 4 + 0] = l.kL;
+        lAtt[i * 4 + 1] = l.kQ;
+        lAtt[i * 4 + 2] = l.cosInner;
+        lAtt[i * 4 + 3] = l.cosOuter;
+    }
+
+    const uint32_t nSuns = (useSceneLights && suns) ? std::min<uint32_t>(sunCount, 3u) : 0u;
+    GLfloat sDir[3 * 3] = {}, sCol[3 * 3] = {};
+    for (uint32_t i = 0; i < nSuns; ++i) {
+        sDir[i * 3 + 0] = suns[i].dirEye[0];
+        sDir[i * 3 + 1] = suns[i].dirEye[1];
+        sDir[i * 3 + 2] = suns[i].dirEye[2];
+        sCol[i * 3 + 0] = suns[i].color[0];
+        sCol[i * 3 + 1] = suns[i].color[1];
+        sCol[i * 3 + 2] = suns[i].color[2];
+    }
+
+    GLint expUbo = 0;
+    if (gl.GetIntegeri_v)
+        gl.GetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, 8u, &expUbo);
+    const int hasExpLight = (expUbo != 0) ? 1 : 0;
+    const float expInterior = (isShip || frameKind == OSM_FRAME_BUILDING) ? 1.f : 0.f;
+    const float useFogRgb[3] = {
+        fogRgb ? fogRgb[0] : ambientRgb[0],
+        fogRgb ? fogRgb[1] : ambientRgb[1],
+        fogRgb ? fogRgb[2] : ambientRgb[2],
+    };
+    const float useFogDensity = (fogDensity >= 0.f) ? fogDensity : (isShip ? 0.f : 0.0005f);
+
     gl.Enable(GL_DEPTH_TEST);
+    gl.DepthFunc(GL_LESS);
     gl.DepthMask(GL_TRUE);
+    gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl.Enable(GL_CULL_FACE);
+    gl.CullFace(GL_BACK);
     gl.Enable(GL_BLEND);
     gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     gl.UseProgram(st->program);
@@ -3284,20 +4945,39 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
     gl.Uniform1i(st->uPoseTex, 2);
     gl.Uniform1i(st->uInstances, 3);
     gl.Uniform1i(st->uHelmetTex, 4);
+    gl.Uniform1i(st->uBareSkinTex, 5);
+    gl.Uniform1i(st->uWingTex, 6);
     gl.Uniform3f(st->uAmbient, ambientRgb[0], ambientRgb[1], ambientRgb[2]);
-    gl.Uniform3f(st->uFogColor, ambientRgb[0], ambientRgb[1], ambientRgb[2]);
-    gl.Uniform1f(st->uFogDensity, isShip ? 0.f : 0.0008f);
-    gl.Uniform1f(st->uFarStart, isShip ? 220.f : 400.f);
-    gl.Uniform1f(st->uFarEnd, isShip ? 280.f : 520.f);
+    gl.Uniform1f(st->uSunScale, sunDiffuseScale);
+    gl.Uniform1i(st->uUseSceneLights, useSceneLights ? 1 : 0);
+    gl.Uniform1i(st->uHasExpLight, hasExpLight);
+    gl.Uniform1f(st->uExpInterior, expInterior);
+    gl.Uniform1i(st->uSunCount, GLint(nSuns));
+    if (nSuns > 0u) {
+        gl.Uniform3fv(st->uSunDir, GLsizei(nSuns), sDir);
+        gl.Uniform3fv(st->uSunColor, GLsizei(nSuns), sCol);
+    }
+    gl.Uniform3f(st->uFogColor, useFogRgb[0], useFogRgb[1], useFogRgb[2]);
+    gl.Uniform1f(st->uFogDensity, useFogDensity);
+    gl.Uniform1i(st->uLightCount, GLint(nLights));
+    if (nLights > 0u) {
+        gl.Uniform3fv(st->uLightPos, GLsizei(nLights), lPos);
+        gl.Uniform3fv(st->uLightDir, GLsizei(nLights), lDir);
+        gl.Uniform3fv(st->uLightColor, GLsizei(nLights), lCol);
+        gl.Uniform4fv(st->uLightAtten, GLsizei(nLights), lAtt);
+    }
 
-    for (auto git = grouped.cbegin(); git != grouped.cend(); ++git) {
-        const OsmArchetype archHandle = git.key();
-        const QVector<float>& instFloats = git.value();
+    uint32_t drawnCount = 0u;
+    for (const auto& entry : grouped) {
+        const DrawGroupKey& gk = entry.first;
+        const OsmArchetype archHandle = gk.arch;
+        const QVector<float>& instFloats = entry.second;
         const GLsizei instCount = GLsizei(instFloats.size() / int(kInstanceTexels * 4u));
         if (instCount <= 0)
             continue;
         const ArchetypeRecord& rec = archCopies[archHandle];
-        ensureUploaded(archHandle, rec);
+        if (!ensureUploaded(archHandle, rec))
+            continue;
 
         const ActorGlBuffer& abRef = st->archetypes[archHandle];
         OutfitGlTextures ot;
@@ -3346,8 +5026,14 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
         }
 
         const ActorGlBuffer& ab = st->archetypes[archHandle];
+        const ActorLodGlMesh& lodMesh = (gk.lod < 3u && ab.lods[gk.lod].vao && ab.lods[gk.lod].indexCount > 0)
+                                            ? ab.lods[gk.lod]
+                                            : ab.lods[0];
+        if (!lodMesh.vao || lodMesh.indexCount <= 0)
+            continue;
+
         const GLuint albedoTex = ab.hasCustomAlbedo ? ab.customAlbedoTex : (ot.albedo ? ot.albedo : st->whiteTex);
-        const GLuint maskTex = ot.mask ? ot.mask : st->zeroMaskTex;
+        const GLuint maskTex = ab.hasCustomMask ? ab.customMaskTex : (ot.mask ? ot.mask : st->zeroMaskTex);
 
         gl.BindBuffer(GL_TEXTURE_BUFFER, st->instBuffer);
         gl.BufferData(GL_TEXTURE_BUFFER, GLsizeiptr(size_t(instFloats.size()) * sizeof(float)), instFloats.constData(), GL_STREAM_DRAW);
@@ -3362,8 +5048,14 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
         gl.BindTexture(GL_TEXTURE_2D, ab.poseTex);
         gl.ActiveTexture(GL_TEXTURE4);
         gl.BindTexture(GL_TEXTURE_2D, ab.hasHelmetTex ? ab.helmetTex : st->whiteTex);
+        gl.ActiveTexture(GL_TEXTURE5);
+        gl.BindTexture(GL_TEXTURE_2D, ab.hasBareSkinTex ? ab.bareSkinTex : st->whiteTex);
+        gl.ActiveTexture(GL_TEXTURE6);
+        gl.BindTexture(GL_TEXTURE_2D, ab.hasWingTex ? ab.wingTex : st->whiteTex);
         gl.Uniform1i(st->uHasHelmetTex, ab.hasHelmetTex ? 1 : 0);
         gl.Uniform3f(st->uHelmetTint, 1.f, 1.f, 1.f);
+        gl.Uniform1i(st->uHasBareSkin, ab.hasBareSkinTex ? (rec.outfit.isArmoredSuit ? 2 : 1) : 0);
+        gl.Uniform1i(st->uHasWingTex, ab.hasWingTex ? 1 : 0);
 
         float accP[4], accS[4];
         unpackRgbaVec4(rec.accentPrimary, accP);
@@ -3375,13 +5067,34 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
         gl.Uniform1i(st->uHeadBone, GLint(rec.headBone));
         gl.Uniform3f(st->uNeckPivot, rec.neckPivot[0], rec.neckPivot[1], rec.neckPivot[2]);
         gl.Uniform3f(st->uHeadPivot, rec.headPivot[0], rec.headPivot[1], rec.headPivot[2]);
-        gl.Uniform1f(st->uOutfitUOffset, rec.isCustomRig ? 0.f : rec.outfit.uOffset);
+        gl.Uniform1f(st->uOutfitUOffset, (rec.isCustomRig || rec.croppedUvCell) ? 0.f : rec.outfit.uOffset);
         gl.Uniform1f(st->uBodyScale, rec.bodyScale);
         gl.Uniform4f(st->uAccentPrimary, accP[0], accP[1], accP[2], accP[3]);
         gl.Uniform4f(st->uAccentSecondary, accS[0], accS[1], accS[2], accS[3]);
+        if (rec.isCustomRig && isShip) {
+            gl.Uniform1f(st->uFarStart, 1e9f);
+            gl.Uniform1f(st->uFarEnd, 1e9f);
+        } else if (isShip) {
+            gl.Uniform1f(st->uFarStart, 220.f);
+            gl.Uniform1f(st->uFarEnd, 280.f);
+        } else {
+            gl.Uniform1f(st->uFarStart, 1350.f);
+            gl.Uniform1f(st->uFarEnd, kWorldDrawFt);
+        }
 
-        gl.BindVertexArray(ab.vao);
-        gl.DrawElementsInstanced(GL_TRIANGLES, ab.indexCount, GL_UNSIGNED_INT, nullptr, instCount);
+        if (gk.twoSided)
+            gl.Disable(GL_CULL_FACE);
+        else
+            gl.Enable(GL_CULL_FACE);
+        gl.FrontFace(rec.isCustomRig ? GL_CCW : GL_CW);
+        gl.BindVertexArray(lodMesh.vao);
+        gl.DrawElementsInstanced(GL_TRIANGLES, lodMesh.indexCount, GL_UNSIGNED_INT, nullptr, instCount);
+        drawnCount += uint32_t(instCount);
+    }
+
+    {
+        QMutexLocker locked(&m_lock);
+        m_drawnLast.insert(fk, drawnCount);
     }
 
     if (parts && !propItems.isEmpty()) {
@@ -3397,16 +5110,35 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
         std::unordered_map<PropKey, QVector<float>, decltype(propKeyHash)> propBatches(16, propKeyHash);
         for (const PropDrawItem& pi : qAsConst(propItems)) {
             QVector<float>& pb = propBatches[PropKey{pi.modId, pi.mesh}];
-            pb << pi.mat4[0] << pi.mat4[4] << pi.mat4[8] << pi.mat4[12]
-               << pi.mat4[1] << pi.mat4[5] << pi.mat4[9] << pi.mat4[13]
-               << pi.mat4[2] << pi.mat4[6] << pi.mat4[10] << pi.mat4[14]
+            pb << pi.mat4[0] << pi.mat4[4] << pi.mat4[8] << float(double(pi.mat4[12]) - eyeD[0])
+               << pi.mat4[1] << pi.mat4[5] << pi.mat4[9] << float(double(pi.mat4[13]) - eyeD[1])
+               << pi.mat4[2] << pi.mat4[6] << pi.mat4[10] << float(double(pi.mat4[14]) - eyeD[2])
                << pi.tint[0] << pi.tint[1] << pi.tint[2] << pi.tint[3]
                << pi.light[0] << pi.light[1] << pi.light[2] << pi.light[3];
         }
         gl.UseProgram(st->propProgram);
+        gl.FrontFace(GL_CCW);
+        gl.UniformMatrix4fv(st->puMv, 1, GL_FALSE, mv);
         gl.UniformMatrix4fv(st->puMvp, 1, GL_FALSE, mvp);
         gl.Uniform1i(st->puInstances, 3);
+        gl.Uniform1i(st->puTex, 0);
         gl.Uniform3f(st->puAmbient, ambientRgb[0], ambientRgb[1], ambientRgb[2]);
+        gl.Uniform1f(st->puSunScale, sunDiffuseScale);
+        gl.Uniform1i(st->puUseSceneLights, useSceneLights ? 1 : 0);
+        gl.Uniform1i(st->puHasExpLight, hasExpLight);
+        gl.Uniform1f(st->puExpInterior, expInterior);
+        gl.Uniform1i(st->puSunCount, GLint(nSuns));
+        if (nSuns > 0u) {
+            gl.Uniform3fv(st->puSunDir, GLsizei(nSuns), sDir);
+            gl.Uniform3fv(st->puSunColor, GLsizei(nSuns), sCol);
+        }
+        gl.Uniform1i(st->puLightCount, GLint(nLights));
+        if (nLights > 0u) {
+            gl.Uniform3fv(st->puLightPos, GLsizei(nLights), lPos);
+            gl.Uniform3fv(st->puLightDir, GLsizei(nLights), lDir);
+            gl.Uniform3fv(st->puLightColor, GLsizei(nLights), lCol);
+            gl.Uniform4fv(st->puLightAtten, GLsizei(nLights), lAtt);
+        }
         for (const auto& entry : propBatches) {
             const PropKey& pk = entry.first;
             // Enforce strict mod ownership without copying vertex/index vectors on cached frames.
@@ -3415,15 +5147,18 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
                 if (!parts->copyMeshGeometryForMod(pk.modId, pk.mesh, &g))
                     continue;
                 const int vCount = g.positions.size() / 3;
-                QVector<float> inter(vCount * 6);
+                QVector<float> inter(vCount * 8);
                 const bool hasNorm = g.normals.size() >= vCount * 3;
+                const bool hasUv = g.uvs.size() >= vCount * 2;
                 for (int v = 0; v < vCount; ++v) {
-                    inter[v * 6 + 0] = g.positions[v * 3 + 0];
-                    inter[v * 6 + 1] = g.positions[v * 3 + 1];
-                    inter[v * 6 + 2] = g.positions[v * 3 + 2];
-                    inter[v * 6 + 3] = hasNorm ? g.normals[v * 3 + 0] : 0.f;
-                    inter[v * 6 + 4] = hasNorm ? g.normals[v * 3 + 1] : 0.f;
-                    inter[v * 6 + 5] = hasNorm ? g.normals[v * 3 + 2] : 1.f;
+                    inter[v * 8 + 0] = g.positions[v * 3 + 0];
+                    inter[v * 8 + 1] = g.positions[v * 3 + 1];
+                    inter[v * 8 + 2] = g.positions[v * 3 + 2];
+                    inter[v * 8 + 3] = hasNorm ? g.normals[v * 3 + 0] : 0.f;
+                    inter[v * 8 + 4] = hasNorm ? g.normals[v * 3 + 1] : 0.f;
+                    inter[v * 8 + 5] = hasNorm ? g.normals[v * 3 + 2] : 1.f;
+                    inter[v * 8 + 6] = hasUv ? g.uvs[v * 2 + 0] : 0.f;
+                    inter[v * 8 + 7] = hasUv ? g.uvs[v * 2 + 1] : 0.f;
                 }
                 PropGlBuffer pb;
                 pb.indexCount = GLsizei(g.indices.size());
@@ -3436,10 +5171,29 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
                 gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(size_t(inter.size()) * sizeof(float)), inter.constData(), GL_STATIC_DRAW);
                 gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, pb.ebo);
                 gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(size_t(g.indices.size()) * sizeof(uint32_t)), g.indices.constData(), GL_STATIC_DRAW);
+                const GLsizei pStride = GLsizei(8 * sizeof(float));
                 gl.EnableVertexAttribArray(0);
-                gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, GLsizei(6 * sizeof(float)), nullptr);
+                gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, pStride, nullptr);
                 gl.EnableVertexAttribArray(1);
-                gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, GLsizei(6 * sizeof(float)), reinterpret_cast<const void*>(3 * sizeof(float)));
+                gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, pStride, reinterpret_cast<const void*>(3 * sizeof(float)));
+                gl.EnableVertexAttribArray(2);
+                gl.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, pStride, reinterpret_cast<const void*>(6 * sizeof(float)));
+
+                QByteArray texRgba;
+                uint32_t tw = 0u, th = 0u;
+                if (parts->copyMeshTextureForMod(pk.modId, pk.mesh, &texRgba, &tw, &th, &pb.emissive, &pb.doubleSided)) {
+                    const QByteArray flipped = bottomRowFirstRgba(texRgba, tw, th);
+                    if (!flipped.isEmpty()) {
+                        gl.ActiveTexture(GL_TEXTURE0);
+                        gl.GenTextures(1, &pb.tex);
+                        gl.BindTexture(GL_TEXTURE_2D, pb.tex);
+                        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(tw), GLsizei(th), 0, GL_RGBA, GL_UNSIGNED_BYTE, flipped.constData());
+                        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                        pb.hasTex = true;
+                    }
+                }
                 st->props.insert(pk.mesh, pb);
             } else if (!parts->meshOwnedByMod(pk.modId, pk.mesh)) {
                 continue;
@@ -3449,6 +5203,14 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
             const GLsizei pCount = GLsizei(pFloats.size() / int(kPropInstanceTexels * 4u));
             if (pCount <= 0)
                 continue;
+            if (pb.doubleSided)
+                gl.Disable(GL_CULL_FACE);
+            else
+                gl.Enable(GL_CULL_FACE);
+            gl.ActiveTexture(GL_TEXTURE0);
+            gl.BindTexture(GL_TEXTURE_2D, pb.hasTex ? pb.tex : st->whiteTex);
+            gl.Uniform1i(st->puHasTex, pb.hasTex ? 1 : 0);
+            gl.Uniform1f(st->puEmissive, pb.emissive);
             gl.BindBuffer(GL_TEXTURE_BUFFER, st->propInstBuffer);
             gl.BufferData(GL_TEXTURE_BUFFER, GLsizeiptr(size_t(pFloats.size()) * sizeof(float)), pFloats.constData(), GL_STREAM_DRAW);
             gl.ActiveTexture(GL_TEXTURE3);
@@ -3460,7 +5222,8 @@ void Actors::renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isS
     }
 }
 
-void Actors::renderShip(OsmShip ship, const void* shipPtr, const double* model, const double* projection)
+void Actors::renderShip(OsmShip ship, const void* shipPtr, const double* model, const double* projection,
+                        const CollectedLight* lights, uint32_t lightCount)
 {
     if (!ship || !model || !projection)
         return;
@@ -3512,99 +5275,311 @@ void Actors::renderShip(OsmShip ship, const void* shipPtr, const double* model, 
         QMutexLocker locked(&m_lock);
         std::memcpy(m_lastShipEye, eyeLocal, sizeof eyeLocal);
         m_hasShipEye = true;
+        m_frameEyes.insert(packFrameKey(OSM_FRAME_SHIP, uint32_t(ship)), {eyeLocal[0], eyeLocal[1], eyeLocal[2]});
     }
-    renderFrameBatch(OSM_FRAME_SHIP, uint32_t(ship), true, model, projection, eyeLocal, ambient, false, false);
+    renderFrameBatch(OSM_FRAME_SHIP, uint32_t(ship), true, model, projection, eyeLocal, ambient, 0.45f, lights, lightCount, false, false);
 }
 
 void Actors::renderWorld(const void* worldAtom, const double* projection)
 {
     if (!projection)
         return;
-    QVector<FrameBatchKey> keys;
-    double model[16] = {
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+    struct WorldBatchTarget
+    {
+        uint32_t frameKind = 0;
+        uint32_t frameHandle = 0;
+        double model[16] = {};
+        float eye[3] = {};
     };
+    QVector<WorldBatchTarget> targets;
     bool useSun = false;
     bool useLight = false;
-    float eyeLocal[3] = {0.f, 0.f, 0.f};
+    float sunlight = 1.f;
+    bool hasWorldSunlight = false;
+    bool hasWorldAtmosphere = false;
+    float sceneAmbientRgb[3] = {};
+    float sceneFogRgb[3] = {};
+    float sceneFogDensity = -1.f;
+    SceneLights sceneLights;
     {
         QMutexLocker locked(&m_lock);
         if (m_hasExplicitPass && m_renderPass != kRenderPassNear)
             return;
         useSun = m_hasSunShadows;
         useLight = m_hasLightShadows;
-        resolveAtomModelMatrixLocked(worldAtom, model);
-        eyeFromModelCol(model, eyeLocal);
-        std::memcpy(m_lastWorldEye, eyeLocal, sizeof eyeLocal);
+        sunlight = m_worldSunlight;
+        hasWorldSunlight = m_hasWorldSunlight;
+        hasWorldAtmosphere = m_hasWorldAtmosphere;
+        if (hasWorldAtmosphere) {
+            std::memcpy(sceneAmbientRgb, m_worldAmbientRgb, sizeof sceneAmbientRgb);
+            std::memcpy(sceneFogRgb, m_worldFogRgb, sizeof sceneFogRgb);
+            sceneFogDensity = m_worldFogDensity;
+        }
+        sceneLights = m_sceneLights;
+
+        double worldModel[16] = {
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        };
+        const bool hasWorldModel = resolveAtomModelMatrixLocked(worldAtom, worldModel);
+        float worldEye[3] = {0.f, 0.f, 0.f};
+        eyeFromModelCol(worldModel, worldEye);
+        std::memcpy(m_lastWorldEye, worldEye, sizeof worldEye);
         m_hasWorldEye = true;
+        m_frameEyes.insert(packFrameKey(OSM_FRAME_WORLD, 0u), {worldEye[0], worldEye[1], worldEye[2]});
+
         for (auto it = m_queues.cbegin(); it != m_queues.cend(); ++it) {
             const uint32_t fk = uint32_t(it.key() >> 32);
             const uint32_t fh = uint32_t(it.key() & 0xffffffffu);
-            if (fk == OSM_FRAME_WORLD || fk == OSM_FRAME_BUILDING)
-                keys.append(FrameBatchKey{fk, fh});
+            if (fk == OSM_FRAME_WORLD) {
+                if (!hasWorldModel && worldAtom && m_matrixLookup && m_frameMatrices)
+                    continue;
+                WorldBatchTarget t;
+                t.frameKind = fk;
+                t.frameHandle = fh;
+                std::memcpy(t.model, worldModel, sizeof worldModel);
+                std::memcpy(t.eye, worldEye, sizeof worldEye);
+                targets.append(t);
+            } else if (fk == OSM_FRAME_BUILDING) {
+                const uint32_t atomId = m_frameAtoms.value(it.key(), 0u);
+                double bdModel[16] = {};
+                if (!resolveAtomIdModelMatrixLocked(atomId, m_frameMatrices, bdModel))
+                    continue;
+                WorldBatchTarget t;
+                t.frameKind = fk;
+                t.frameHandle = fh;
+                std::memcpy(t.model, bdModel, sizeof bdModel);
+                eyeFromModelCol(bdModel, t.eye);
+                m_frameEyes.insert(it.key(), {t.eye[0], t.eye[1], t.eye[2]});
+                targets.append(t);
+            }
         }
     }
-    if (keys.isEmpty())
+    if (targets.isEmpty())
         return;
-    const float ambient[3] = {0.42f, 0.44f, 0.48f};
-    for (const FrameBatchKey& k : qAsConst(keys))
-        renderFrameBatch(k.frameKind, k.frameHandle, false, model, projection, eyeLocal, ambient, useSun, useLight);
+
+    const float worldAmbient[3] = {
+        0.08f + (0.42f - 0.08f) * sunlight,
+        0.10f + (0.44f - 0.10f) * sunlight,
+        0.14f + (0.48f - 0.14f) * sunlight,
+    };
+    const float worldSunDiff = 0.08f + 0.37f * sunlight;
+    const float buildingAmbient[3] = {0.34f, 0.35f, 0.38f};
+
+    auto mulRt = [](const double m[16], const float v[3], float out[3]) {
+        out[0] = float(m[0] * double(v[0]) + m[1] * double(v[1]) + m[2] * double(v[2]));
+        out[1] = float(m[4] * double(v[0]) + m[5] * double(v[1]) + m[6] * double(v[2]));
+        out[2] = float(m[8] * double(v[0]) + m[9] * double(v[1]) + m[10] * double(v[2]));
+    };
+    auto norm3 = [](float v[3], float fx, float fy, float fz) {
+        const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (l > 1e-6f && std::isfinite(l)) {
+            v[0] /= l; v[1] /= l; v[2] /= l;
+        } else {
+            v[0] = fx; v[1] = fy; v[2] = fz;
+        }
+    };
+
+    for (const WorldBatchTarget& t : qAsConst(targets)) {
+        const bool isBuilding = (t.frameKind == OSM_FRAME_BUILDING);
+        if (sceneLights.valid) {
+            SceneSun localSuns[3];
+            // Buildings disable outdoor suns indoors (OpenShoresMain dabd.cpp:13795-13846, 39962).
+            // Outdoors, DaSolarSystem::SetupLights does not horizon-occlude single suns, so modulate by
+            // WorldNav's SceneRenderParameters sunlight when available (planet night side / ring shadow squares).
+            const uint32_t sCount = isBuilding ? 0u : std::min<uint32_t>(sceneLights.sunCount, 3u);
+            const float sunOcclude = hasWorldSunlight ? std::clamp(sunlight, 0.f, 1.f) : 1.f;
+            for (uint32_t i = 0u; i < sCount; ++i) {
+                mulRt(t.model, sceneLights.suns[i].dirEye, localSuns[i].dirEye);
+                norm3(localSuns[i].dirEye, 0.f, 0.f, 1.f);
+                for (int c = 0; c < 3; ++c)
+                    localSuns[i].color[c] = std::isfinite(sceneLights.suns[i].color[c])
+                                                ? std::clamp(sceneLights.suns[i].color[c], 0.f, 4.f) * sunOcclude
+                                                : 0.f;
+            }
+            CollectedLight localLights[8];
+            const uint32_t lCount = std::min<uint32_t>(sceneLights.lightCount, 8u);
+            for (uint32_t i = 0u; i < lCount; ++i) {
+                const SceneLight& sl = sceneLights.lights[i];
+                // t.model maps P_local -> P_eye = R * (P_local - eye), so R^T * posEye == posLocal - eye exactly.
+                mulRt(t.model, sl.posEye, localLights[i].at);
+                mulRt(t.model, sl.dirEye, localLights[i].dir);
+                norm3(localLights[i].dir, 0.f, 1.f, 0.f);
+                for (int c = 0; c < 3; ++c)
+                    localLights[i].rgb[c] = std::isfinite(sl.color[c]) ? std::clamp(sl.color[c], 0.f, 4.f) : 0.f;
+                localLights[i].kL = std::isfinite(sl.kL) && sl.kL >= 0.f ? sl.kL : 0.f;
+                localLights[i].kQ = std::isfinite(sl.kQ) && sl.kQ >= 0.f ? sl.kQ : 0.f;
+                localLights[i].cosInner = std::isfinite(sl.cosInner) ? sl.cosInner : -2.f;
+                localLights[i].cosOuter = std::isfinite(sl.cosOuter) ? sl.cosOuter : -2.f;
+            }
+            // DaAtom::SetRenderLights receives deep-space StarLight() (0.03..0.25); prefer real
+            // DaWorld::SceneRenderParameters ambient (starLight + sunLight/2 + city sodium) when live,
+            // falling back to worldAmbient when only scalar sunlight is set.
+            const float rawAmb = std::isfinite(sceneLights.ambient) ? std::clamp(sceneLights.ambient, 0.02f, 1.f) : 0.1f;
+            const float scAmbient[3] = {
+                hasWorldAtmosphere ? std::max(rawAmb, sceneAmbientRgb[0])
+                                   : (hasWorldSunlight ? std::max(rawAmb, worldAmbient[0]) : rawAmb),
+                hasWorldAtmosphere ? std::max(rawAmb, sceneAmbientRgb[1])
+                                   : (hasWorldSunlight ? std::max(rawAmb, worldAmbient[1]) : rawAmb),
+                hasWorldAtmosphere ? std::max(rawAmb, sceneAmbientRgb[2])
+                                   : (hasWorldSunlight ? std::max(rawAmb, worldAmbient[2]) : rawAmb),
+            };
+            renderFrameBatch(t.frameKind, t.frameHandle, false, t.model, projection, t.eye,
+                             isBuilding ? buildingAmbient : scAmbient,
+                             0.f,
+                             localLights, lCount, useSun, useLight,
+                             localSuns, sCount, true, true,
+                             hasWorldAtmosphere ? sceneFogRgb : nullptr,
+                             hasWorldAtmosphere ? sceneFogDensity : -1.f);
+        } else {
+            const float fallbackAmb[3] = {
+                hasWorldAtmosphere ? sceneAmbientRgb[0] : worldAmbient[0],
+                hasWorldAtmosphere ? sceneAmbientRgb[1] : worldAmbient[1],
+                hasWorldAtmosphere ? sceneAmbientRgb[2] : worldAmbient[2],
+            };
+            renderFrameBatch(t.frameKind, t.frameHandle, false, t.model, projection, t.eye,
+                             isBuilding ? buildingAmbient : fallbackAmb,
+                             isBuilding ? 0.35f : worldSunDiff,
+                             nullptr, 0u, useSun, useLight,
+                             nullptr, 0u, false, false,
+                             hasWorldAtmosphere ? sceneFogRgb : nullptr,
+                             hasWorldAtmosphere ? sceneFogDensity : -1.f);
+        }
+    }
 }
 
-void Actors::renderShadowDepth(const void* worldAtom, const void* passData)
+void Actors::renderShadowDepth(const void* worldAtom, const void* passData, const void* matrices)
 {
-    Q_UNUSED(worldAtom);
-    // Deduplicate across both DaWorldGlobe and DaWorldRingSection by cascade/passData alone.
-    const uint64_t cascadeKey = uint64_t(reinterpret_cast<uintptr_t>(passData));
-    QHash<OsmArchetype, QVector<float>> grouped;
-    QHash<OsmArchetype, ArchetypeRecord> archCopies;
-    double proj[16] = {
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+    if (!passData)
+        return;
+    // OpenShoresMain graphics/ausunshadow.h:252-260: m_Fit (ptr), m_Cascade (int), m_Family (int), m_Variant (int).
+    // Only draw during SSF_Plants (3) non-Low passes; Terrain (1) is cached and must never include actors.
+    struct ShadowPassHead
+    {
+        const double* fitEyeToClip;
+        int cascade;
+        int family;
+        int variant;
     };
+    ShadowPassHead pass = {};
+    std::memcpy(&pass, passData, sizeof pass);
+    if (!pass.fitEyeToClip || pass.family != 3 || pass.variant == 4)
+        return;
+    double eyeToClip[16];
+    std::memcpy(eyeToClip, pass.fitEyeToClip, sizeof eyeToClip);
+    if (!isFinite16d(eyeToClip))
+        return;
+
+    const uint64_t cascadeKey = uint64_t(reinterpret_cast<uintptr_t>(passData));
+    struct ShadowBatch
+    {
+        OsmArchetype arch = 0;
+        uint8_t lod = 0;
+        bool twoSided = false;
+        float mvp[16] = {};
+        QVector<float> instFloats;
+    };
+    QVector<ShadowBatch> batches;
+    QHash<OsmArchetype, ArchetypeRecord> archCopies;
     {
         QMutexLocker locked(&m_lock);
-        if (m_hasPassProjection)
-            std::memcpy(proj, m_passProjection, sizeof proj);
+        const void* mats = matrices ? matrices : m_frameMatrices;
+        if (!mats || !m_matrixLookup)
+            return;
+        double worldModel[16] = {};
+        bool hasWorldModel = false;
+        if (worldAtom && m_atomIdOffset) {
+            uint32_t worldAtomId = 0u;
+            std::memcpy(&worldAtomId, static_cast<const char*>(worldAtom) + m_atomIdOffset, 4u);
+            hasWorldModel = resolveAtomIdModelMatrixLocked(worldAtomId, mats, worldModel);
+        }
         const QSet<uint64_t>& alreadyClaimed = m_shadowCascadeKeys[cascadeKey];
         for (auto qit = m_queues.cbegin(); qit != m_queues.cend(); ++qit) {
             const uint32_t fk = uint32_t(qit.key() >> 32);
-            const bool isShip = (fk == OSM_FRAME_SHIP);
-            const float* eye = isShip ? (m_hasShipEye ? m_lastShipEye : nullptr)
-                                      : (m_hasWorldEye ? m_lastWorldEye : nullptr);
+            if (fk != OSM_FRAME_WORLD && fk != OSM_FRAME_BUILDING)
+                continue;
+            double frameModel[16] = {};
+            if (fk == OSM_FRAME_WORLD) {
+                if (!hasWorldModel)
+                    continue;
+                std::memcpy(frameModel, worldModel, sizeof frameModel);
+            } else {
+                const uint32_t atomId = m_frameAtoms.value(qit.key(), 0u);
+                if (!resolveAtomIdModelMatrixLocked(atomId, mats, frameModel))
+                    continue;
+            }
+            double eyeD[3];
+            eyeFromModelColD(frameModel, eyeD);
+            double modelShifted[16];
+            shiftModelToEye(frameModel, eyeD, modelShifted);
+            float mvp[16];
+            mulColMajor4(eyeToClip, modelShifted, mvp);
+
+            struct SKey
+            {
+                OsmArchetype a;
+                uint8_t lod;
+                bool ts;
+                bool operator==(const SKey& o) const { return a == o.a && lod == o.lod && ts == o.ts; }
+            };
+            auto sHash = [](const SKey& k) -> size_t {
+                return (size_t(k.a) * 2654435761u) ^ (size_t(k.lod) << 1) ^ size_t(k.ts ? 1u : 0u);
+            };
+            std::unordered_map<SKey, QVector<float>, decltype(sHash)> frameGrouped(8, sHash);
+
             for (const QueuedActor& qa : qit.value()) {
                 if ((qa.inst.flags & OSM_ACTOR_CAST_SHADOW) == 0u)
                     continue;
-                const float ex = eye ? eye[0] : 0.f;
-                const float ey = eye ? eye[1] : 0.f;
-                const float ez = eye ? eye[2] : 0.f;
-                const float dx = qa.inst.xform[3] - ex;
-                const float dy = qa.inst.xform[7] - ey;
-                const float dz = qa.inst.xform[11] - ez;
-                if (classifyLod(std::sqrt(dx * dx + dy * dy + dz * dz), isShip) != LodBucket::Near)
+                const double rx = double(qa.inst.xform[3]) - eyeD[0];
+                const double ry = double(qa.inst.xform[7]) - eyeD[1];
+                const double rz = double(qa.inst.xform[11]) - eyeD[2];
+                const float dist = float(std::sqrt(rx * rx + ry * ry + rz * rz));
+                if (classifyLod(dist, false) != LodBucket::Near)
                     continue;
                 const auto ait = m_archetypes.constFind(qa.inst.archetype);
                 if (ait == m_archetypes.constEnd() || ait->readyState != 1u)
                     continue;
-                if (alreadyClaimed.contains(ait->familyVariantKey) && !grouped.contains(qa.inst.archetype))
+                const bool twoSided = (qa.inst.flags & OSM_ACTOR_TWO_SIDED) != 0u;
+                uint8_t shadowLod = 0u;
+                if (!ait->isCustomRig) {
+                    if (dist < 45.f) {
+                        if (!ait->midIndices.isEmpty())
+                            shadowLod = 1u;
+                    } else {
+                        if (!ait->farIndices.isEmpty())
+                            shadowLod = 2u;
+                        else if (!ait->midIndices.isEmpty())
+                            shadowLod = 1u;
+                    }
+                }
+                const SKey sk{qa.inst.archetype, shadowLod, twoSided};
+                if (alreadyClaimed.contains(ait->familyVariantKey) && frameGrouped.find(sk) == frameGrouped.end())
                     continue;
                 const uint32_t rowA = resolveClipRowLocked(ait.value(), qa.inst.clip_a);
                 const uint32_t rowB = resolveClipRowLocked(ait.value(), qa.inst.clip_b);
-                QVector<float>& buf = grouped[qa.inst.archetype];
-                buf << qa.inst.xform[0] << qa.inst.xform[1] << qa.inst.xform[2] << qa.inst.xform[3]
-                    << qa.inst.xform[4] << qa.inst.xform[5] << qa.inst.xform[6] << qa.inst.xform[7]
-                    << qa.inst.xform[8] << qa.inst.xform[9] << qa.inst.xform[10] << qa.inst.xform[11]
-                    << float(rowA) << float(rowB) << qa.inst.phase_a << qa.inst.phase_b
+                const float phaseA = phaseForRow(ait.value(), rowA, qa.inst.phase_a);
+                const float phaseB = phaseForRow(ait.value(), rowB, qa.inst.phase_b);
+                QVector<float>& buf = frameGrouped[sk];
+                buf << qa.inst.xform[0] << qa.inst.xform[1] << qa.inst.xform[2] << float(rx)
+                    << qa.inst.xform[4] << qa.inst.xform[5] << qa.inst.xform[6] << float(ry)
+                    << qa.inst.xform[8] << qa.inst.xform[9] << qa.inst.xform[10] << float(rz)
+                    << float(rowA) << float(rowB) << phaseA << phaseB
                     << qa.inst.blend << 0.f << 0.f << float(qa.inst.flags)
                     << 1.f << 1.f << 1.f << 1.f
                     << 0.f << 0.f << 0.f << 0.f;
                 if (!archCopies.contains(qa.inst.archetype))
                     archCopies.insert(qa.inst.archetype, ait.value());
+            }
+            for (auto& kv : frameGrouped) {
+                ShadowBatch sb;
+                sb.arch = kv.first.a;
+                sb.lod = kv.first.lod;
+                sb.twoSided = kv.first.ts;
+                std::memcpy(sb.mvp, mvp, sizeof mvp);
+                sb.instFloats = std::move(kv.second);
+                batches.append(std::move(sb));
             }
         }
     }
@@ -3625,72 +5600,36 @@ void Actors::renderShadowDepth(const void* worldAtom, const void* passData)
     }
     const ActorGlProcs& gl = st->gl;
     const KeptGl kept(gl);
-    drainPendingGl(st, freeArch, freeOutfits);
+    drainPendingGl(this, st, freeArch, freeOutfits);
 
-    if (grouped.isEmpty())
+    if (batches.isEmpty())
         return;
 
-    float mvp[16];
-    for (int i = 0; i < 16; ++i)
-        mvp[i] = float(proj[i]);
-
     gl.Enable(GL_DEPTH_TEST);
+    gl.DepthFunc(GL_LESS);
     gl.DepthMask(GL_TRUE);
     gl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    gl.CullFace(GL_BACK);
     gl.UseProgram(st->shadowProgram);
-    gl.UniformMatrix4fv(st->suMvp, 1, GL_FALSE, mvp);
     gl.Uniform1i(st->suPoseTex, 2);
     gl.Uniform1i(st->suInstances, 3);
 
-    for (auto git = grouped.cbegin(); git != grouped.cend(); ++git) {
-        const OsmArchetype archHandle = git.key();
+    QSet<uint64_t> claimedThisCall;
+    for (const ShadowBatch& sb : qAsConst(batches)) {
+        const OsmArchetype archHandle = sb.arch;
         const ArchetypeRecord& rec = archCopies[archHandle];
-        const QVector<float>& instFloats = git.value();
-        const GLsizei instCount = GLsizei(instFloats.size() / int(kInstanceTexels * 4u));
+        const GLsizei instCount = GLsizei(sb.instFloats.size() / int(kInstanceTexels * 4u));
         if (instCount <= 0)
             continue;
-        if (!st->archetypes.contains(archHandle)) {
-            ActorGlBuffer ab;
-            ab.boneCount = rec.boneCount;
-            ab.poseClipCount = rec.poseClipCount;
-            ab.poseFramesPerClip = rec.poseFramesPerClip;
-            ab.indexCount = GLsizei(rec.indices.size());
-            gl.GenVertexArrays(1, &ab.vao);
-            gl.GenBuffers(1, &ab.vbo);
-            gl.GenBuffers(1, &ab.ebo);
-            gl.BindVertexArray(ab.vao);
-            gl.BindBuffer(GL_ARRAY_BUFFER, ab.vbo);
-            gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(size_t(rec.vertices.size()) * sizeof(SkinnedVertex)), rec.vertices.constData(), GL_STATIC_DRAW);
-            gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ab.ebo);
-            gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(size_t(rec.indices.size()) * sizeof(uint32_t)), rec.indices.constData(), GL_STATIC_DRAW);
-            const GLsizei stride = GLsizei(sizeof(SkinnedVertex));
-            gl.EnableVertexAttribArray(0);
-            gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, pos)));
-            gl.EnableVertexAttribArray(1);
-            gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, norm)));
-            gl.EnableVertexAttribArray(2);
-            gl.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, uv)));
-            gl.EnableVertexAttribArray(3);
-            gl.VertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, boneIdx)));
-            gl.EnableVertexAttribArray(4);
-            gl.VertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, boneWt)));
-            gl.EnableVertexAttribArray(5);
-            gl.VertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(SkinnedVertex, matSlot)));
-            gl.GenTextures(1, &ab.poseTex);
-            st->archetypes.insert(archHandle, ab);
-        }
-        ActorGlBuffer& ab = st->archetypes[archHandle];
-        if (!ab.hasCustomAlbedo && !rec.customAlbedoRgba.isEmpty() && rec.customAlbedoW && rec.customAlbedoH) {
-            gl.ActiveTexture(GL_TEXTURE0);
-            gl.GenTextures(1, &ab.customAlbedoTex);
-            gl.BindTexture(GL_TEXTURE_2D, ab.customAlbedoTex);
-            gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(rec.customAlbedoW), GLsizei(rec.customAlbedoH),
-                          0, GL_RGBA, GL_UNSIGNED_BYTE, rec.customAlbedoRgba.constData());
-            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            ab.hasCustomAlbedo = true;
-        }
+        auto abit = st->archetypes.find(archHandle);
+        if (abit == st->archetypes.end())
+            continue;
+        ActorGlBuffer& ab = abit.value();
+        const ActorLodGlMesh& lodMesh = (sb.lod < 3u && ab.lods[sb.lod].vao && ab.lods[sb.lod].indexCount > 0)
+                                            ? ab.lods[sb.lod]
+                                            : ab.lods[0];
+        if (!lodMesh.vao || lodMesh.indexCount <= 0)
+            continue;
         if (ab.poseVersion != rec.poseVersion) {
             ab.boneCount = rec.boneCount;
             ab.poseClipCount = rec.poseClipCount;
@@ -3704,12 +5643,20 @@ void Actors::renderShadowDepth(const void* worldAtom, const void* passData)
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             ab.poseVersion = rec.poseVersion;
         }
-        // Claim familyVariantKey only after confirming archetype is uploaded and will actually draw.
-        if (!shadowKeyClaim(cascadeKey, rec.familyVariantKey))
-            continue;
+        if (!claimedThisCall.contains(rec.familyVariantKey)) {
+            if (!shadowKeyClaim(cascadeKey, rec.familyVariantKey))
+                continue;
+            claimedThisCall.insert(rec.familyVariantKey);
+        }
 
+        if (sb.twoSided)
+            gl.Disable(GL_CULL_FACE);
+        else
+            gl.Enable(GL_CULL_FACE);
+        gl.FrontFace(rec.isCustomRig ? GL_CCW : GL_CW);
+        gl.UniformMatrix4fv(st->suMvp, 1, GL_FALSE, sb.mvp);
         gl.BindBuffer(GL_TEXTURE_BUFFER, st->instBuffer);
-        gl.BufferData(GL_TEXTURE_BUFFER, GLsizeiptr(size_t(instFloats.size()) * sizeof(float)), instFloats.constData(), GL_STREAM_DRAW);
+        gl.BufferData(GL_TEXTURE_BUFFER, GLsizeiptr(size_t(sb.instFloats.size()) * sizeof(float)), sb.instFloats.constData(), GL_STREAM_DRAW);
         gl.ActiveTexture(GL_TEXTURE3);
         gl.BindTexture(GL_TEXTURE_BUFFER, st->instTex);
         gl.TexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, st->instBuffer);
@@ -3721,8 +5668,8 @@ void Actors::renderShadowDepth(const void* worldAtom, const void* passData)
         gl.Uniform1i(st->suNeckBone, GLint(rec.neckBone));
         gl.Uniform1i(st->suHeadBone, GLint(rec.headBone));
         gl.Uniform1f(st->suBodyScale, rec.bodyScale);
-        gl.BindVertexArray(ab.vao);
-        gl.DrawElementsInstanced(GL_TRIANGLES, ab.indexCount, GL_UNSIGNED_INT, nullptr, instCount);
+        gl.BindVertexArray(lodMesh.vao);
+        gl.DrawElementsInstanced(GL_TRIANGLES, lodMesh.indexCount, GL_UNSIGNED_INT, nullptr, instCount);
     }
 }
 
@@ -3845,6 +5792,58 @@ bool Actors::resolveAtomModelMatrixForTest(const void* atomPtr, double outModel[
     return resolveAtomModelMatrixLocked(atomPtr, outModel);
 }
 
+bool Actors::resolveBuildingModelMatrixForTest(uint32_t frameHandle, double outModel[16]) const
+{
+    if (!outModel)
+        return false;
+    QMutexLocker locked(&m_lock);
+    const uint32_t atomId = m_frameAtoms.value(packFrameKey(OSM_FRAME_BUILDING, frameHandle), 0u);
+    return resolveAtomIdModelMatrixLocked(atomId, m_frameMatrices, outModel);
+}
+
+void Actors::setBodyPiecesForTest(std::function<bool(const QString&, Mesh3dsData*)> loader)
+{
+    QMutexLocker locked(&m_lock);
+    m_testBodyPieces = std::move(loader);
+}
+
+void Actors::setGameTexDirForTest(const QString& dir)
+{
+    QMutexLocker locked(&m_lock);
+    m_testGameTexDir = dir;
+}
+
+void Actors::setAsyncBuildForTest(bool enabled)
+{
+    QMutexLocker locked(&m_lock);
+    m_forceAsyncBuild = enabled;
+}
+
+void Actors::waitForBuildsForTest()
+{
+    QMutexLocker lk(&m_jobMutex);
+    while (!m_jobs.empty() || m_activeJobs != 0)
+        m_jobDoneCv.wait(&m_jobMutex);
+}
+
+bool Actors::archetypeMeshCountsForTest(const QString& modId, OsmArchetype arch, uint32_t* nearTris,
+                                        uint32_t* midTris, uint32_t* farTris,
+                                        uint32_t* albedoW, uint32_t* albedoH) const
+{
+    if (modId.isEmpty() || !arch)
+        return false;
+    QMutexLocker locked(&m_lock);
+    const auto it = m_archetypes.constFind(arch);
+    if (it == m_archetypes.constEnd() || it->modId != modId)
+        return false;
+    if (nearTris) *nearTris = uint32_t(it->indices.size() / 3);
+    if (midTris) *midTris = uint32_t(it->midIndices.size() / 3);
+    if (farTris) *farTris = uint32_t(it->farIndices.size() / 3);
+    if (albedoW) *albedoW = it->customAlbedoW;
+    if (albedoH) *albedoH = it->customAlbedoH;
+    return true;
+}
+
 bool Actors::archetypePoseSnapshot(const QString& modId, OsmArchetype arch, QVector<float>* outPose,
                                    uint32_t* outBoneCount, uint32_t* outClipCount,
                                    uint32_t* outFramesPerClip, uint32_t* outPoseVersion) const
@@ -3889,6 +5888,13 @@ void Actors::resetShadowCascade(uint64_t cascadeKey)
 {
     QMutexLocker locked(&m_lock);
     m_shadowCascadeKeys.remove(cascadeKey);
+}
+
+uint32_t Actors::occlusionQueryTargetForGlVersion(int major, int minor)
+{
+    if (major > 3 || (major == 3 && minor >= 3))
+        return uint32_t(GL_ANY_SAMPLES_PASSED);
+    return uint32_t(GL_SAMPLES_PASSED);
 }
 
 } // namespace draw

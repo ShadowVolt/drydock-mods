@@ -19,5 +19,7 @@ bool findSymbolInfo(const QString& exePath, const char* mangledName, SymbolInfo*
 uintptr_t findSymbol(const QString& exePath, const char* mangledName);
 uintptr_t mainExeBase();
 bool readBuildId(const QString& exePath, QString* buildIdHex);
+void clearCache();
+uint64_t cacheLoadCountForTest();
 
 } // namespace elf

@@ -8,6 +8,7 @@
 #include "faces.h"
 #include "names.h"
 #include "tags.h"
+#include "world_nav.h"
 
 #include <QMutexLocker>
 #include <QSet>
@@ -63,28 +64,35 @@ void Buildings::bind(const Binding& game)
     m_designIdLegacy = reinterpret_cast<uint32_t (*)(const void*)>(game.fn(kBdDesignIdLegacy));
     m_empireId = reinterpret_cast<uint32_t (*)(const void*)>(game.fn(names::kEmpireId));
     m_partPack = reinterpret_cast<QByteArray (*)(const void*)>(game.fn(game::kPartPack));
+    m_atomIdOffset = game.at().atomId;
     m_partGroupOffset = game.at().partGroup;
     m_meshTypeSlot = game.slotOf(names::kMeshTable, names::kMeshType);
     m_meshExtentsSlot = game.slotOf(names::kMeshTable, names::kMeshExtents);
+}
+
+quint64 Buildings::keyOf(const void* bd) const
+{
+    const uint32_t atomId = m_atomIdOffset ? ship::readAt<uint32_t>(bd, m_atomIdOffset) : 0u;
+    return atomId ? (quint64(1) << 63) | atomId : quint64(reinterpret_cast<quintptr>(bd));
 }
 
 OsmBuilding Buildings::handleFor(const void* bd)
 {
     if (!bd)
         return 0;
-    const quintptr key = reinterpret_cast<quintptr>(bd);
+    const quint64 key = keyOf(bd);
 
     QMutexLocker locker(&m_lock);
-    const auto it = m_byPtr.constFind(key);
-    if (it != m_byPtr.constEnd())
+    const auto it = m_byKey.constFind(key);
+    if (it != m_byKey.constEnd())
         return it.value();
 
     OsmBuilding id = m_nextHandle++;
     if (id == 0)
         id = m_nextHandle++;
     Entry entry;
-    entry.ptr = bd;
-    m_byPtr.insert(key, id);
+    entry.key = key;
+    m_byKey.insert(key, id);
     m_entries.insert(id, entry);
     return id;
 }
@@ -94,7 +102,7 @@ OsmBuilding Buildings::findHandle(const void* bd) const
     if (!bd)
         return 0;
     QMutexLocker locker(&m_lock);
-    return m_byPtr.value(reinterpret_cast<quintptr>(bd), 0);
+    return m_byKey.value(keyOf(bd), 0);
 }
 
 bool Buildings::hasCachedParts(OsmBuilding id) const
@@ -289,19 +297,11 @@ bool Buildings::readBuildingParts(const void* bd, const Binding& game, uint32_t*
             ship::appendWalkEdgesForPart(it.key(), parsed, hasExtents, bboxMin, bboxMax, &nextEdgeId, &edges);
         }
 
-        if (ship::isWalkSpotPartType(partType) && uint32_t(spots.size()) < kMaxWalkItems) {
-            OsmWalkSpot sp = {};
-            sp.spot_id = uint32_t(spots.size() + 1);
-            sp.spot_kind = uint32_t(partType);
-            sp.part_id = it.key();
-            sp.gravity_up[2] = 1.f;
-            if (hasExtents) {
-                sp.pos[0] = float((low.x + high.x) * 0.5);
-                sp.pos[1] = float((low.y + high.y) * 0.5);
-                sp.pos[2] = float((low.z + high.z) * 0.5);
-            }
-            sp.facing[1] = 1.f;
-            spots.append(sp);
+        if (spotKindForPart(partType) != OSM_SPOT_GENERIC && uint32_t(spots.size()) < kMaxWalkItems) {
+            const std::array<float, 3> pos = hasExtents
+                ? std::array<float, 3>{float((low.x + high.x) * 0.5), float((low.y + high.y) * 0.5), float((low.z + high.z) * 0.5)}
+                : std::array<float, 3>{0.f, 0.f, 0.f};
+            spots.append(makeSpotForPart(uint32_t(spots.size() + 1), uint32_t(partType), 0u, pos, {0.f, 1.f, 0.f}, it.key()));
         }
     }
     // Resolve smallest containing room_id for every spot and edge endpoint once all rooms are known.
@@ -513,8 +513,8 @@ void Buildings::forget(OsmBuilding id)
     const auto it = m_entries.find(id);
     if (it == m_entries.end())
         return;
-    if (it.value().ptr)
-        m_byPtr.remove(reinterpret_cast<quintptr>(it.value().ptr));
+    if (it.value().key)
+        m_byKey.remove(it.value().key);
     m_entries.erase(it);
 }
 

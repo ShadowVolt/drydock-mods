@@ -9,11 +9,15 @@
 #include "game/server_actors.h"
 #include "game/ship.h"
 #include "game/world_nav.h"
+#include "mods/host.h"
 
 #include <QByteArray>
 #include <QDataStream>
+#include <QDateTime>
 #include <QImage>
 #include <QIODevice>
+#include <QPointF>
+#include <QReadWriteLock>
 #include <QSet>
 #include <QString>
 #include <QVector>
@@ -23,6 +27,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
+#include <vector>
 
 namespace {
 
@@ -474,7 +481,8 @@ TEST(t4_world_nav_anticheat_oldplan_city_buildings_roads_fences_and_surface)
     CHECK(nav.shipWalkEdges(42, eOut, sizeof(OsmWalkEdge), 4) == 1);
     CHECK(nearF(eOut[0].gravity_up[0], 1.f) && eOut[0].stop_index == 2);
     CHECK(nav.shipWalkSpots(42, sOut, sizeof(OsmWalkSpot), 8) == 5);
-    CHECK(sOut[0].spot_kind == 83 && sOut[1].spot_kind == 85 && sOut[2].spot_kind == 42 && sOut[3].spot_kind == 84 && sOut[4].spot_kind == 86);
+    CHECK(sOut[0].spot_kind == OSM_SPOT_CITIZEN_POST && sOut[1].spot_kind == OSM_SPOT_PARKING_SPOT && sOut[2].spot_kind == OSM_SPOT_TROOP_POST &&
+          sOut[3].spot_kind == OSM_SPOT_LIVESTOCK_POST && sOut[4].spot_kind == OSM_SPOT_STATION_DESIGNER);
     CHECK(nav.shipRoster(42, roOut, sizeof(OsmRosterEntry), 4) == 1);
 
     // Compact AuScOldPlan synthetic rooms (0xF000 + i) & walkable cell graph.
@@ -554,12 +562,23 @@ TEST(t4_world_nav_anticheat_oldplan_city_buildings_roads_fences_and_surface)
     }
     CHECK(nearF(biOut[0].site_min[0], -10.f) && nearF(biOut[0].hull_max[1], 20.f));
 
-    // Loaded building transforms ClosestEntrance to planet-local feet.
+    // Loaded building transforms ClosestEntrance to planet-local feet (up to OSM_BUILDING_MAX_ENTRANCES = 16).
     bd.designLoaded = true;
+    for (int gi = 1; gi < 8; ++gi)
+        bd.localEntrances.append({float(gi) * 10.f, 20.f, 0.f});
     nav.setBuildingsForTest({bd});
     CHECK(nav.cityBuildings(biOut, sizeof(OsmBuildingInfo), 2) == 1);
-    CHECK(biOut[0].design_loaded == 1 && biOut[0].entrance_count == 1);
+    CHECK(biOut[0].design_loaded == 1 && biOut[0].entrance_count == 8);
     CHECK(nearF(biOut[0].entrances[0][0], 100.f) && nearF(biOut[0].entrances[0][1], 180.f) && nearF(biOut[0].entrances[0][2], 300.f));
+    CHECK(nearF(biOut[0].entrances[7][0], 170.f) && nearF(biOut[0].entrances[7][1], 220.f) && nearF(biOut[0].entrances[7][2], 300.f));
+    // Backward-compat stride (196 bytes = 4 entrances, 1.1.0-1.1.2) clamps entrance_count to 4.
+    {
+        alignas(OsmBuildingInfo) unsigned char legacyBuf[196] = {};
+        CHECK(nav.cityBuildings(reinterpret_cast<OsmBuildingInfo*>(legacyBuf), 196u, 1u) == 1u);
+        uint32_t legacyCount = 0;
+        std::memcpy(&legacyCount, legacyBuf + offsetof(OsmBuildingInfo, entrance_count), sizeof(legacyCount));
+        CHECK(legacyCount == 4u);
+    }
 
     // World roads: legacy 11-13 AND AuRoadNet 20-25 in planet-local feet with Z altitude preserved.
     OsmRoadSegment r1 = {};
@@ -1019,4 +1038,1146 @@ TEST(frustum_gate_forget_ship_and_world_reset)
     char nameBuf[64] = {};
     CHECK(nav.empirePersonName(1u, 123u, 0u, nameBuf, sizeof(nameBuf)) == 10u);
     CHECK(std::strcmp(nameBuf, "Tarin Voss") == 0);
+}
+
+// A game of our own for the live queries: a world, its buildings and a person on it, laid out as the client's objects are.
+namespace fake {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kAu = 2818897.64;           // util/audef.h:1359
+constexpr double kSection = 2 * kPi / 64;
+constexpr double kWidthFt = 200000.0;
+quintptr tables[5] = {};                     // ring, globe, gas giant, building, ship
+struct Point { double x, y, z; };
+
+struct Atom
+{
+    alignas(16) char bytes[0x1100] = {};
+    QVector<int> rwLocks;
+    int airHashAt = 0;
+    template <class T> T& at(int offset) { return *reinterpret_cast<T*>(bytes + offset); }
+    ~Atom()
+    {
+        if (airHashAt)
+            reinterpret_cast<QHash<QString, quint8>*>(bytes + airHashAt)->~QHash();
+        for (int off : qAsConst(rwLocks))
+            reinterpret_cast<QReadWriteLock*>(bytes + off)->~QReadWriteLock();
+    }
+};
+
+const Offsets& places()
+{
+    int n = 0;
+    const Build* all = builds(&n);
+    for (int i = 0; i < n; ++i)
+        if (all[i].timestamp == 0x6B2B0B16u)
+            return all[i].at;
+    return all[0].at;
+}
+
+struct Town
+{
+    std::vector<std::unique_ptr<Atom>> atoms;
+    QHash<uint32_t, const void*> ids;
+    QHash<const void*, const void*> parents;
+    QList<void*> children;
+    double terrain = 50.0;
+    double deck = 0.0; // building-local height the floor test finds
+    int floorAsks = 0;
+    double roadRef = -1.0;
+    bool breathable = true;
+    const void* blockedFor = nullptr;
+    bool pathHit = false;
+};
+Town* town = nullptr;
+
+Atom* make(int table, uint32_t id, const void* parent, const double m[16])
+{
+    const Offsets& o = places();
+    town->atoms.push_back(std::make_unique<Atom>());
+    Atom* a = town->atoms.back().get();
+    a->at<quintptr>(0) = quintptr(&tables[table]);
+    a->at<uint32_t>(o.atomId) = id;
+    const auto addLock = [a](int off) {
+        new (a->bytes + off) QReadWriteLock;
+        a->rwLocks.append(off);
+    };
+    addLock(o.atomPosLock);
+    std::memcpy(a->bytes + o.atomPosMatrix, m, 16 * sizeof(double));
+    if (table <= 2)
+        addLock(o.worldGeologyLock);
+    if (table == 3)
+        for (int lock : {o.bdLock, o.bdConstructionLock, o.bdDesignLock})
+            addLock(lock);
+    if (table == 4) {
+        addLock(o.vesselRosterLock);
+        addLock(o.scAirLock);
+        new (a->bytes + o.scAirPressures) QHash<QString, quint8>;
+        a->airHashAt = o.scAirPressures;
+    }
+    town->ids.insert(id, a);
+    town->parents.insert(a, parent);
+    return a;
+}
+
+void ringLoc(void* out, const void*, const void* llAt)
+{
+    const auto* ll = static_cast<const game::WorldNav::AuGlobeLL*>(llAt);
+    const double a = ll->lon / kPi * kSection / 2;
+    *static_cast<Point*>(out) = {kAu * std::sin(a), ll->lat / (kPi / 2) * kWidthFt / 2, kAu - kAu * std::cos(a)};
+}
+bool ringLl(const void*, game::WorldNav::AuGlobeLL* ll, const void* at)
+{
+    const Point& p = *static_cast<const Point*>(at);
+    ll->lat = p.y / (kWidthFt / 2) * kPi / 2;
+    ll->lon = std::atan2(p.x, kAu - p.z) / (kSection / 2) * kPi;
+    return std::fabs(ll->lat) <= kPi / 2 && std::fabs(ll->lon) <= kPi;
+}
+void globeLoc(void* out, const void*, const void* llAt)
+{
+    const auto* ll = static_cast<const game::WorldNav::AuGlobeLL*>(llAt);
+    *static_cast<Point*>(out) = {20997.0 * std::cos(ll->lat) * std::cos(ll->lon), 20997.0 * std::cos(ll->lat) * std::sin(ll->lon), 20997.0 * std::sin(ll->lat)};
+}
+
+game::WorldNav::Game game()
+{
+    game::WorldNav::Game g;
+    g.bound = true;
+    g.at = places();
+    g.ringVtbl = quintptr(&tables[0]);
+    g.globeVtbl = quintptr(&tables[1]);
+    g.gasVtbl = quintptr(&tables[2]);
+    g.bdVtbl = quintptr(&tables[3]);
+    g.scVtbl = quintptr(&tables[4]);
+    g.atomParent = [](const void* a) { return town->parents.value(a); };
+    g.findIdRecursive = [](const void*, const void* id) { return town->ids.value(*static_cast<const uint32_t*>(id)); };
+    g.findEnvironment = [](const void*) -> const void* { return town; };
+    g.listSubatoms = [](const void*, void* list) { *static_cast<QList<void*>*>(list) = town->children; };
+    g.ringLocOfLL = ringLoc;
+    g.sphereLocOfLL = globeLoc;
+    g.ringLLOfLoc = ringLl;
+    g.sphereLLOfLoc = [](const void*, game::WorldNav::AuGlobeLL* ll, const void* at) {
+        const Point& p = *static_cast<const Point*>(at);
+        *ll = {std::atan2(p.z, std::hypot(p.x, p.y)), std::atan2(p.y, p.x)};
+        return true;
+    };
+    g.ringBreathable = [](const void*) { return true; };
+    g.globeBreathable = [](const void*) { return town->breathable; };
+    g.setRoadRef = [](bool on, double msl) { town->roadRef = on ? msl : -1.0; };
+    g.roadRef = [](double* msl) { *msl = town->roadRef; return town->roadRef >= 0.0; };
+    g.worldTerrainAltMslPave = [](const void*, const game::WorldNav::AuGlobeLL*, bool*, int*, bool*, bool*, int* pave, uint32_t*, double*, uint32_t*, double*) {
+        *pave = 28; // WORLDTEX_Count
+        return town->roadRef >= 0.0 ? town->terrain : town->terrain + 40.0; // without the altitude: the bridge overhead
+    };
+    g.bdLockDesign = [](const void*) -> const void* { return town; };
+    g.bdUnlockDesign = [](const void*) {};
+    g.bdFloorHt = [](const void*, const void* from, const void*, double* height, bool*, bool*, void* normal, bool, const void* who) {
+        ++town->floorAsks;
+        CHECK(who != nullptr);
+        const double z = static_cast<const Point*>(from)->z;
+        static_cast<Point*>(normal)->z = 1.0;
+        *height = z - town->deck;
+        return z > town->deck;
+    };
+    return g;
+}
+
+// A building `x` feet along the ring and `y` across it, upright, `alt` above sea level.
+Atom* building(const void* world, uint32_t id, double x, double y, double alt, uint32_t industry, uint32_t residents, double top)
+{
+    const Offsets& o = places();
+    const double a = x / kAu, r = kAu - alt;
+    const double m[16] = {std::cos(a), 0, std::sin(a), 0, 0, 1, 0, 0, -std::sin(a), 0, std::cos(a), 0, r * std::sin(a), y, kAu - r * std::cos(a), 1};
+    Atom* b = make(3, id, world, m);
+    b->at<uint32_t>(o.bdIndustryType) = industry;
+    b->at<uint32_t>(o.bdCapitolId) = 9000;
+    b->at<quint16>(o.bdResidents) = quint16(residents);
+    const int report = 0xa18; // AuBdReport of a building, where DaBd::FloorHt finds the top of the hull at 0xa78
+    b->at<Point>(report + 0x50) = {30, 30, top};
+    b->at<Point>(report + 0x68) = {-30, -30, 0};
+    b->at<Point>(report + 0x80) = {40, 40, top};
+    b->at<Point>(report + 0x98) = {-40, -40, 0};
+    town->children.append(b);
+    return b;
+}
+
+} // namespace fake
+
+TEST(h2_world_shapes_up_altitude_and_yaw)
+{
+    const double R = 20997.0;
+    for (uint32_t kind : {1u, 2u, 3u}) {
+        const game::WorldShape w{kind, kind == 2u ? fake::kAu : R};
+        const double globe[][3] = {{R + 100, 0, 0}, {0, 0, R + 100}, {0, 0, -R - 100}, {(R + 100) * 0.6, 0, -(R + 100) * 0.8}, {-(R + 100) * 0.48, (R + 100) * 0.64, (R + 100) * 0.6}};
+        const double a = 0.01, r = fake::kAu - 100;
+        const double ring[][3] = {{0, 500, 100}, {r * std::sin(a), -9000, fake::kAu - r * std::cos(a)}, {-r * std::sin(a), 0, fake::kAu - r * std::cos(a)}};
+        for (int i = 0; i < (kind == 2u ? 3 : 5); ++i) {
+            const double* p = kind == 2u ? ring[i] : globe[i];
+            double n[3], e[3], u[3];
+            w.compass(p, n, e, u);
+            CHECK(std::fabs(w.altitudeMsl(p) - 100.0) < 1e-6);
+            const auto dot = [](const double x[3], const double y[3]) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
+            CHECK(std::fabs(dot(u, u) - 1) < 1e-9 && std::fabs(dot(n, n) - 1) < 1e-9 && std::fabs(dot(e, e) - 1) < 1e-9);
+            CHECK(std::fabs(dot(u, n)) < 1e-9 && std::fabs(dot(u, e)) < 1e-9 && std::fabs(dot(n, e)) < 1e-9);
+            CHECK(std::fabs(n[1] * u[2] - n[2] * u[1] - e[0]) < 1e-9); // east = north x up
+            const double higher[3] = {p[0] + u[0] * 7, p[1] + u[1] * 7, p[2] + u[2] * 7};
+            CHECK(std::fabs(w.altitudeMsl(higher) - 107.0) < 1e-6);
+            for (double yaw : {0.0, 0.7, -2.5}) {
+                double f[3];
+                for (int k = 0; k < 3; ++k)
+                    f[k] = -std::sin(yaw) * e[k] + std::cos(yaw) * n[k];
+                CHECK(nearF(game::ServerActors::yawAbout(w, p, f), float(yaw), 1e-4f));
+            }
+            const game::SurfaceCandidate c = game::WorldNav::surfaceAt(w, p, 20.0, OSM_SURFACE_TERRAIN);
+            const double on[3] = {double(c.xyz[0]), double(c.xyz[1]), double(c.xyz[2])};
+            CHECK(nearF(c.altMsl, 20.f) && std::fabs(w.altitudeMsl(on) - 20.0) < 0.3);
+        }
+    }
+    float lifted[3];
+    const double sea[3] = {0, 50, 0};
+    game::WorldNav::raisedTo({2u, fake::kAu}, sea, 120.0, lifted); // a road end on a ring
+    CHECK(nearF(lifted[0], 0.f) && nearF(lifted[1], 50.f) && nearF(lifted[2], 120.f));
+}
+
+TEST(h2_ring_city_larger_than_the_cap_from_the_scene_to_the_surface)
+{
+    fake::Town t;
+    fake::town = &t;
+    const Offsets& o = fake::places();
+    const double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    fake::Atom* world = fake::make(0, 77, nullptr, id);
+    for (int i = 0; i < 300; ++i) // street lights right beside the player
+        fake::building(world, 20000u + uint32_t(i), double(i % 20), double(i / 20), 50, 13, 0, 12);
+    for (int i = 639; i >= 0; --i) // the farthest first, as the game's list may have them
+        fake::building(world, 1000u + uint32_t(i), 100.0 + 90.0 * i, 0, 50, 1, 50, 40);
+    fake::building(world, 9000, 30000, 300, 50, 123, 0, 40)->at<qint8>(o.bdMorale) = -7;
+    fake::Atom* deck = fake::building(world, 500, 0, 400, 50, 36, 0, 330);
+    t.deck = 300;
+    const double stand[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 51, 1};
+    fake::Atom* person = fake::make(4, 3, world, stand);
+
+    game::WorldNav nav;
+    game::Buildings bds;
+    nav.setBuildings(&bds);
+    nav.setGameForTest(fake::game());
+    nav.setFrameContext(&t, person);
+    for (int frame = 0; frame < 4000; ++frame)
+        nav.refreshWorldLive(world, person, frame * 0.016);
+    nav.onWorldFrame(world, id);
+
+    OsmCityInfo ci = {};
+    ci.size = sizeof ci;
+    CHECK(nav.cityInfo(&ci) == 1);
+    CHECK(ci.capitol_id == 9000 && ci.residents == 32000);
+    CHECK(ci.has_air == 1); // every building says 0
+    CHECK(nav.summary() == QStringLiteral("ring section, 940 buildings, city found, 32000 residents"));
+    QVector<OsmBuildingInfo> out(256);
+    CHECK(nav.cityBuildings(out.data(), sizeof(OsmBuildingInfo), 256) == 256);
+    int lights = 0, close = 0, decks = 0;
+    for (const OsmBuildingInfo& b : qAsConst(out)) {
+        lights += b.industry_type == 13;
+        close += b.industry_type == 1 && b.transform[3] < 100.f + 90.f * 255.f;
+        if (b.industry_type == 36) {
+            ++decks;
+            CHECK(b.platform_id == 500 && b.handle == bds.findHandle(deck) && b.handle != 0);
+        }
+        CHECK(nearF(b.hull_min[0], -30.f) && nearF(b.hull_max[1], 30.f) && nearF(b.site_max[0], 40.f));
+    }
+    CHECK(lights == 0 && decks == 1 && close >= 254);
+
+    OsmWorldFrame wf = {};
+    wf.size = sizeof wf;
+    CHECK(nav.worldFrame(&wf) == 1 && wf.world_kind == 2 && wf.world_id == 77 && std::fabs(wf.radius_ft - fake::kAu) < 2.0);
+
+    // The ground, asked from 20 ft above it: the place on it, not the place asked from; and not the bridge 40 ft up.
+    OsmSurfaceSample ss = {};
+    ss.size = sizeof ss;
+    const float above[3] = {5000.f, 3000.f, 70.f};
+    CHECK(nav.worldSurfaceSample(above, 51.f, 0, &ss) == 1);
+    CHECK(nearF(ss.alt_msl, 50.f) && ss.surface_kind == OSM_SURFACE_TERRAIN && ss.platform_id == 0);
+    const double on[3] = {double(ss.surface_xyz[0]), double(ss.surface_xyz[1]), double(ss.surface_xyz[2])};
+    CHECK(std::fabs(game::WorldShape{2u, fake::kAu}.altitudeMsl(on) - 50.0) < 0.3);
+    CHECK(t.floorAsks == 0); // no building's faces are searched for a place beside them all
+
+    // The deck of a platform, from its own altitude and with its id.
+    const float onDeck[3] = {0.f, 400.f, 350.f};
+    CHECK(nav.worldSurfaceSample(onDeck, 350.f, 500, &ss) == 1);
+    CHECK(nearF(ss.alt_msl, 350.f, 0.05f) && ss.surface_kind == OSM_SURFACE_PLATFORM && ss.platform_id == 500);
+
+    // A building deleted since the last list is left alone.
+    t.ids.remove(500);
+    t.floorAsks = 0;
+    CHECK(nav.worldSurfaceSample(onDeck, 350.f, 0, &ss) == 1 && t.floorAsks == 0 && nearF(ss.alt_msl, 50.f));
+
+    // Outside the drawing of a scene nothing of the game is asked; without a world nothing is left of it.
+    nav.setFrameContext(nullptr, nullptr);
+    CHECK(nav.worldSurfaceSample(onDeck, 350.f, 0, &ss) == 0);
+    nav.refreshWorldLive(nullptr, person, 100.0);
+    CHECK(nav.cityInfo(&ci) == 0 && nav.cityBuildings(nullptr, 0, 0) == 0 && nav.summary().isEmpty());
+    fake::town = nullptr;
+}
+
+TEST(h2_outdoor_air_is_the_worlds)
+{
+    for (bool breathable : {true, false}) {
+        fake::Town t;
+        fake::town = &t;
+        t.breathable = breathable;
+        const double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        const double stand[16] = {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 21000, 0, 0, 1};
+        for (int kind : {1, 2}) { // a globe, a gas giant
+            t.children.clear();
+            fake::Atom* world = fake::make(kind, 77u + uint32_t(kind), nullptr, id);
+            fake::Atom* bd = fake::building(world, 9000, 0, 0, 0, 123, 5, 40);
+            std::memcpy(bd->bytes + fake::places().atomPosMatrix, stand, sizeof stand);
+            bd->at<quint8>(fake::places().bdHasAir) = breathable ? 0 : 1; // the city's store of air
+            fake::Atom* person = fake::make(4, 3, world, stand);
+            game::WorldNav nav;
+            nav.setGameForTest(fake::game());
+            nav.setFrameContext(&t, person);
+            nav.refreshWorldLive(world, person, 1.0);
+            OsmCityInfo ci = {};
+            ci.size = sizeof ci;
+            CHECK(nav.cityInfo(&ci) == 1);
+            CHECK(ci.has_air == (kind == 1 && breathable ? 1u : 0u));
+        }
+        fake::town = nullptr;
+    }
+}
+
+TEST(h2_city_is_the_one_around_the_player)
+{
+    const auto b = [](uint32_t id, uint32_t capitol, uint32_t industry, double dist, uint32_t people, bool military = false) {
+        game::CityMember m;
+        m.atomId = id;
+        m.capitolId = capitol;
+        m.industry = industry;
+        m.distFt = dist;
+        m.population = people;
+        m.military = military;
+        return m;
+    };
+    // Another city's capitol earlier in the list, a guard tower at hand.
+    const game::CityPick here = game::WorldNav::pickCity({b(1, 1, 123, 90000, 700), b(5, 0, 128, 10, 0, true), b(2, 2, 123, 4000, 1), b(3, 2, 1, 60, 30)});
+    CHECK(here.capitolId == 2 && here.anchor == 2 && here.residents == 31);
+    const game::CityPick base = game::WorldNav::pickCity({b(3, 2, 1, 4000, 30), b(5, 0, 128, 10, 2, true), b(6, 0, 28, 900, 8, true)});
+    CHECK(base.capitolId == 0 && base.anchor == 2 && base.residents == 10 && base.military);
+    CHECK(game::WorldNav::pickCity({b(3, 2, 1, 6000, 30)}).anchor == -1);
+}
+
+TEST(h2_ship_floor_walker_rooms_and_spots)
+{
+    fake::Town t;
+    fake::town = &t;
+    const double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    fake::Atom* ship = fake::make(4, 40, nullptr, id);
+    game::WorldNav::Game g = fake::game();
+    static QHash<quint16, const void*> parts;
+    g.scLockDesign = [](const void*) -> const void* { return fake::town; };
+    g.scUnlockDesign = [](const void*) {};
+    g.scDesignParts = [](const void*) -> const void* { return &parts; };
+    g.scPartsRoomVoidContainingLoc = [](const void*, const void*) { return quint16(0); };
+    g.scFloorHt = [](const void*, const void* at, const void*, double* height, bool*, bool*, void* n, bool, const void*) {
+        *height = static_cast<const fake::Point*>(at)->z - 2.0;
+        static_cast<fake::Point*>(n)->z = 1.0;
+        return true;
+    };
+    g.scIsPathBlocked = [](const void*, const void*, const void*, void*, void*, const void* who) {
+        fake::town->blockedFor = who;
+        return fake::town->pathHit;
+    };
+    game::WorldNav nav;
+    nav.setGameForTest(g);
+    nav.setFrameContext(&t, ship);
+    nav.refreshShipLive(7, ship, true, 0, 1.0);
+    OsmFloorSample fs = {};
+    fs.size = sizeof fs;
+    const float at[3] = {1.f, 1.f, 5.f}, up[3] = {0.f, 0.f, 1.f};
+    CHECK(nav.shipFloorSample(7, at, up, &fs) == 1);
+    CHECK(nearF(fs.floor_z, 2.f) && t.blockedFor == ship);
+    t.pathHit = true;
+    CHECK(nav.shipFloorSample(7, at, up, &fs) == 0);
+    nav.refreshShipLive(7, ship, false, 0, 2.0); // gone ashore: nothing of a foreign ship is told any more
+    CHECK(nav.shipFloorSample(7, at, up, &fs) == 0);
+
+    for (int berth : {46, 47, 48, 49, 50}) {
+        const OsmWalkSpot s = game::makeSpotForPart(1, uint32_t(berth), 0, {0, 0, 0}, {0, 1, 0});
+        CHECK(s.spot_kind == OSM_SPOT_BERTH && s.berth_type == uint32_t(berth));
+    }
+    for (int station : {20, 39, 57})
+        CHECK(game::spotKindForPart(station) == OSM_SPOT_STATION);
+    CHECK(game::spotKindForPart(1) == OSM_SPOT_GENERIC && game::spotKindForPart(92) == OSM_SPOT_ITEM && game::spotKindForPart(76) == OSM_SPOT_VEHICLE_BAY);
+    fake::town = nullptr;
+}
+
+TEST(h2_building_handles_go_by_atom_and_road_kinds_by_structure)
+{
+    uint32_t flags = 0u;
+    CHECK(game::WorldNav::classifyRoadFeature(23, false, false, &flags) && flags == 1u); // concrete bridge
+    CHECK(game::WorldNav::classifyRoadFeature(24, false, false, &flags) && flags == 2u); // asphalt tunnel
+    CHECK(!game::WorldNav::isPavement(28) && game::WorldNav::isPavement(0));
+}
+
+TEST(h2_off_thread_and_stale_atom_guard)
+{
+    fake::Town t;
+    fake::town = &t;
+    const double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    fake::Atom* ship = fake::make(4, 41, nullptr, id);
+    fake::Atom* world = fake::make(0, 78, nullptr, id);
+    const double stand[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 51, 1};
+    fake::Atom* person = fake::make(4, 4, world, stand);
+    fake::building(world, 501, 0, 400, 50, 36, 0, 330);
+
+    static int scFloorCalls = 0;
+    static int terrainCalls = 0;
+    scFloorCalls = 0;
+    terrainCalls = 0;
+    static QHash<quint16, const void*> parts;
+
+    game::WorldNav::Game g = fake::game();
+    g.scLockDesign = [](const void*) -> const void* { return fake::town; };
+    g.scUnlockDesign = [](const void*) {};
+    g.scDesignParts = [](const void*) -> const void* { return &parts; };
+    g.scFloorHt = [](const void*, const void* at, const void*, double* height, bool*, bool*, void* n, bool, const void*) {
+        ++scFloorCalls;
+        *height = static_cast<const fake::Point*>(at)->z - 2.0;
+        static_cast<fake::Point*>(n)->z = 1.0;
+        return true;
+    };
+    g.worldTerrainAltMslPave = [](const void*, const game::WorldNav::AuGlobeLL*, bool*, int*, bool*, bool*, int* pave, uint32_t*, double*, uint32_t*, double*) {
+        ++terrainCalls;
+        *pave = 28;
+        return 50.0;
+    };
+
+    game::WorldNav nav;
+    nav.setGameForTest(g);
+    nav.setFrameContext(&t, ship);
+    nav.refreshShipLive(8, ship, true, 0, 1.0);
+    nav.setFrameContext(&t, person);
+    nav.refreshWorldLive(world, person, 1.0);
+
+    OsmFloorSample fs = {};
+    fs.size = sizeof fs;
+    OsmSurfaceSample ss = {};
+    ss.size = sizeof ss;
+    const float atShip[3] = {1.f, 1.f, 5.f}, up[3] = {0.f, 0.f, 1.f};
+    const float atWorld[3] = {0.f, 400.f, 60.f};
+
+    // Off-frame / off-thread (setFrameContext(nullptr, nullptr)): neither live ship nor world queries may dereference game atoms.
+    nav.setFrameContext(nullptr, nullptr);
+    CHECK(nav.shipFloorSample(8, atShip, up, &fs) == 0);
+    CHECK(nav.worldSurfaceSample(atWorld, 51.f, 0, &ss) == 0);
+    CHECK(scFloorCalls == 0 && terrainCalls == 0 && t.floorAsks == 0);
+
+    // Even inside a frame, a ship atom removed from FindIdRecursive is never dereferenced.
+    nav.setFrameContext(&t, ship);
+    t.ids.remove(41);
+    CHECK(nav.shipFloorSample(8, atShip, up, &fs) == 0);
+    CHECK(scFloorCalls == 0);
+
+    fake::town = nullptr;
+}
+
+TEST(h2_world_sunlight_sun_state_fog_and_coordinated_time)
+{
+    const double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    // 1. Globe sun elevation & phase at equator (player at +X, up = +X, east = +Y).
+    const game::WorldShape globe{1u, 20997.0, 0};
+    const double eq[3] = {20997.0, 0.0, 0.0};
+    double starMat[16] = {};
+    float elev = 0.f, phase = 0.f;
+    // Noon: sun at +X (overhead).
+    makeTranslateMatrix(starMat, 1e8, 0.0, 0.0);
+    game::WorldNav::computeSunState(globe, eq, id, starMat, 0.0, &elev, &phase);
+    CHECK(nearF(elev, float(fake::kPi * 0.5), 1e-3f) && nearF(phase, 0.5f, 1e-3f));
+    // Sunrise: sun at +Y (east).
+    makeTranslateMatrix(starMat, 0.0, 1e8, 0.0);
+    game::WorldNav::computeSunState(globe, eq, id, starMat, 0.0, &elev, &phase);
+    CHECK(nearF(elev, 0.f, 1e-3f) && nearF(phase, 0.25f, 1e-3f));
+    // Sunset: sun at -Y (west).
+    makeTranslateMatrix(starMat, 0.0, -1e8, 0.0);
+    game::WorldNav::computeSunState(globe, eq, id, starMat, 0.0, &elev, &phase);
+    CHECK(nearF(elev, 0.f, 1e-3f) && nearF(phase, 0.75f, 1e-3f));
+    // Midnight: sun at -X (nadir).
+    makeTranslateMatrix(starMat, -1e8, 0.0, 0.0);
+    game::WorldNav::computeSunState(globe, eq, id, starMat, 0.0, &elev, &phase);
+    CHECK(nearF(elev, float(-fake::kPi * 0.5), 1e-3f) && phase <= 0.002f && phase > 0.f);
+
+    // 2. Ring section shadow-panel cycle: 64 sections, section at angle 0 (star at (0, 0, kAu) in ring-local coords).
+    const game::WorldShape ring{2u, fake::kAu, 64};
+    const double ringOrigin[3] = {0.0, 0.0, 0.0};
+    // Ring section origin is at (kAu, 0, 0) in star space, star at (0, 0, 0).
+    // World-to-sys matrix: col0 = (0, 1, 0), col1 = (0, 0, 1), col2 = (-1, 0, 0), t = (kAu, 0, 0).
+    // Then sunLocal = R^T * (-kAu, 0, 0) = (0, 0, kAu), orgx = kAu, orgy = 0 -> angleToSection = 0.
+    const double ringWorldEnv[16] = {0, 1, 0, 0,  0, 0, 1, 0,  -1, 0, 0, 0,  fake::kAu, 0, 0, 1};
+    const double secAng = (2.0 * fake::kPi) / 64.0;
+    // shadowAngle = ringRot + 0 + secAng/4; theta = -shadowAngle * 64.
+    // Noon (theta = -3*pi/2 ≡ +pi/2): ringRot = +secAng/2 -> shadowAngle = 3*secAng/4 -> theta = -3*pi/2 -> sin = +1, phase = 0.5.
+    game::WorldNav::computeSunState(ring, ringOrigin, ringWorldEnv, id, secAng * 0.5, &elev, &phase);
+    CHECK(elev > 1.5f && nearF(phase, 0.5f, 1e-3f));
+    // Midnight (theta = -pi/2): ringRot = 0 -> shadowAngle = secAng/4 -> theta = -pi/2 -> sin = -1, phase = ~0.001.
+    game::WorldNav::computeSunState(ring, ringOrigin, ringWorldEnv, id, 0.0, &elev, &phase);
+    CHECK(elev < -1.5f && phase <= 0.002f && phase > 0.f);
+
+    // 3. Live refreshWorldLive exposes worldSunlight(), fog/ambient in OsmWorldFrame, and uses CoordinatedTime skew for wxHazardAt.
+    fake::Town t;
+    fake::town = &t;
+    fake::Atom* world = fake::make(0, 79, nullptr, id);
+    fake::building(world, 9001, 0, 0, 50, 123, 10, 40);
+    const double stand[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 51, 1};
+    fake::Atom* person = fake::make(4, 5, world, stand);
+
+    alignas(16) static char fakeAuGlobal[0x300] = {};
+    const qint64 skewMs = 123456789LL;
+    std::memcpy(fakeAuGlobal + fake::places().auGlobalServerSkew, &skewMs, sizeof skewMs);
+    static const void* auGlobalPtrVal = fakeAuGlobal;
+    static qint64 seenHazardMs = 0;
+    static float testSun = 0.35f;
+    static double testRingRot = 0.0;
+    seenHazardMs = 0;
+    testSun = 0.35f;
+    testRingRot = secAng * 0.5;
+
+    game::WorldNav::Game g = fake::game();
+    g.auGlobalPtr = &auGlobalPtrVal;
+    g.ringQuerySunlight = [](const void*, const void*) { return testSun; };
+    g.findStar = [](const void*) -> const void* { return &auGlobalPtrVal; };
+    g.envTransform = [](void* sret, const void* atom) {
+        std::memset(sret, 0, 264);
+        if (atom == &auGlobalPtrVal) {
+            const double ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            std::memcpy(sret, ident, sizeof ident);
+        } else {
+            const double rw[16] = {0, 1, 0, 0,  0, 0, 1, 0,  -1, 0, 0, 0,  fake::kAu, 0, 0, 1};
+            std::memcpy(sret, rw, sizeof rw);
+        }
+    };
+    g.ringCalcAngleOfRotation = [](const void*) { return testRingRot; };
+    g.worldSceneRenderParams = [](const void*, const void*, float* ar, float* ag, float* ab, float* fd, float* fr, float* fg, float* fb, bool, bool* sb) {
+        *ar = 0.2f; *ag = 0.25f; *ab = 0.3f;
+        *fd = 0.004f; *fr = 0.5f; *fg = 0.6f; *fb = 0.7f;
+        *sb = false;
+    };
+    g.wxHazardAt = [](const void*, qint64 nowMs, float* intensity, bool* active) {
+        seenHazardMs = nowMs;
+        *intensity = 0.8f;
+        *active = true;
+        return 3;
+    };
+
+    game::WorldNav nav;
+    nav.setGameForTest(g);
+    nav.setFrameContext(&t, person);
+    CHECK(nearF(nav.worldSunlight(), 1.f)); // default before entering world
+    const qint64 beforeMs = QDateTime::currentMSecsSinceEpoch();
+    nav.refreshWorldLive(world, person, 1.0);
+    nav.onWorldFrame(world, id);
+    const qint64 afterMs = QDateTime::currentMSecsSinceEpoch();
+
+    CHECK(nearF(nav.worldSunlight(), 0.35f));
+    CHECK(seenHazardMs >= beforeMs + skewMs - 500 && seenHazardMs <= afterMs + skewMs + 500);
+
+    OsmWorldFrame wf = {};
+    wf.size = sizeof wf;
+    CHECK(nav.worldFrame(&wf) == 1);
+    CHECK(wf.utc_s > 0.f && wf.utc_s < 86400.f);
+    CHECK(nearF(wf.sun_phase, 0.5f, 1e-3f));
+    CHECK(nearF(wf.ambient_rgb[0], 0.2f) && nearF(wf.ambient_rgb[1], 0.25f) && nearF(wf.ambient_rgb[2], 0.3f));
+    CHECK(nearF(wf.fog_density, 0.004f) && nearF(wf.fog_rgb[0], 0.5f) && nearF(wf.fog_rgb[1], 0.6f) && nearF(wf.fog_rgb[2], 0.7f));
+
+    OsmCityInfo ci = {};
+    ci.size = sizeof ci;
+    CHECK(nav.cityInfo(&ci) == 1);
+    CHECK(nearF(ci.sun_level, 0.35f) && ci.sun_elev_rad > 1.5f && ci.hazard_kind == 3u);
+
+    // Leaving world resets sunlight to 1.0.
+    nav.refreshWorldLive(nullptr, person, 2.0);
+    CHECK(nearF(nav.worldSunlight(), 1.f));
+    fake::town = nullptr;
+}
+
+TEST(lane_a_scene_lights_extraction_sorting_and_clamping)
+{
+    struct TestSceneSun
+    {
+        float dirEye[3] = {0.f, 0.f, 1.f};
+        float color[3] = {1.f, 1.f, 1.f};
+    };
+    struct TestSceneLight
+    {
+        float posEye[3] = {0.f, 0.f, 0.f};
+        float color[3] = {1.f, 1.f, 1.f};
+        float kL = 0.01f;
+        float kQ = 0.001f;
+        float dirEye[3] = {0.f, 1.f, 0.f};
+        float cosInner = -2.f;
+        float cosOuter = -2.f;
+    };
+    struct TestSceneLights
+    {
+        bool valid = false;
+        float ambient = 0.1f;
+        uint32_t sunCount = 0;
+        TestSceneSun suns[3];
+        uint32_t lightCount = 0;
+        TestSceneLight lights[8];
+    };
+
+    // Null lists with NaN ambient clamp cleanly and mark valid.
+    TestSceneLights out;
+    game::extractSceneLights(nullptr, nullptr, std::numeric_limits<float>::quiet_NaN(), &out);
+    CHECK(out.valid && nearF(out.ambient, 0.1f) && out.sunCount == 0u && out.lightCount == 0u);
+
+    // Build fake Qt 5 QList<AuGLSunRaw> and QList<AuGLLightRaw>.
+    auto makeListData = [](const std::vector<void*>& ptrs) {
+        std::vector<char> buf(offsetof(game::RawQListDataHeader, array) + ptrs.size() * sizeof(void*), 0);
+        auto* h = reinterpret_cast<game::RawQListDataHeader*>(buf.data());
+        h->ref = 1;
+        h->alloc = int(ptrs.size());
+        h->begin = 0;
+        h->end = int(ptrs.size());
+        if (!ptrs.empty())
+            std::memcpy(h->array, ptrs.data(), ptrs.size() * sizeof(void*));
+        return buf;
+    };
+
+    game::AuGLSunRaw sunDisabled = {};
+    sunDisabled.enabled = 0;
+    sunDisabled.attenuation = 1e-22f;
+    sunDisabled.r = 1.f;
+    sunDisabled.locX = 1e11f;
+
+    // Real astronomical star: dist = 5e11 ft, atten = 8e-24 -> denom = 8e-24 * 2.5e23 = 2.0 -> irr = 0.5.
+    game::AuGLSunRaw sunAstro = {};
+    sunAstro.enabled = 1;
+    sunAstro.attenuation = 8e-24f;
+    sunAstro.r = 1.0f; sunAstro.g = 0.8f; sunAstro.b = 0.6f;
+    sunAstro.locX = 3e11f; sunAstro.locY = 4e11f; sunAstro.locZ = 0.f;
+
+    // Bright star exceeding 1.2 irradiance -> capped at 1.2 (DaStar::SunMaxLight()) preserving chromaticity.
+    game::AuGLSunRaw sunBright = {};
+    sunBright.enabled = 1;
+    sunBright.attenuation = 0.25f;
+    sunBright.r = 1.0f; sunBright.g = 0.5f; sunBright.b = 0.25f;
+    sunBright.locZ = 1.0f; // denom = 0.25 -> raw irr = 4.0 -> capped 1.2
+
+    // Zero-attenuation sun skipped.
+    game::AuGLSunRaw sunZeroAtten = sunBright;
+    sunZeroAtten.attenuation = 0.f;
+
+    auto sunData = makeListData({&sunDisabled, &sunAstro, &sunZeroAtten, &sunBright});
+    const void* sunListPtr = sunData.data();
+
+    std::vector<game::AuGLLightRaw> rawLights(14);
+    for (size_t i = 0; i < 12; ++i) {
+        auto& l = rawLights[i];
+        l.enabled = 1;
+        l.kL = 0.05f;
+        l.kQ = 0.002f;
+        l.r = 0.9f; l.g = 0.7f; l.b = 0.4f;
+        l.pos[0] = double(120 - int(i) * 10); // distances 120, 110, ..., 10
+        l.dir[0] = 3.0; l.dir[1] = 4.0; l.dir[2] = 0.0;
+        l.cosInner = 0.8f;
+        l.cosOuter = 0.5f;
+    }
+    rawLights[12].enabled = 1; // zero color -> rejected
+    rawLights[12].kL = 0.1f;
+    rawLights[12].pos[0] = 1.0;
+    rawLights[13].enabled = 1; // zero attenuation -> rejected
+    rawLights[13].r = 1.0f;
+    rawLights[13].pos[0] = 0.5;
+
+    std::vector<void*> lightPtrs;
+    for (auto& l : rawLights)
+        lightPtrs.push_back(&l);
+    auto lightData = makeListData(lightPtrs);
+    const void* lightListPtr = lightData.data();
+
+    game::extractSceneLights(&sunListPtr, &lightListPtr, 1.8f, &out);
+    CHECK(out.valid && nearF(out.ambient, 1.0f));
+    CHECK(out.sunCount == 2u);
+    CHECK(nearF(out.suns[0].dirEye[0], 0.6f) && nearF(out.suns[0].dirEye[1], 0.8f) && nearF(out.suns[0].dirEye[2], 0.f));
+    CHECK(nearF(out.suns[0].color[0], 0.5f) && nearF(out.suns[0].color[1], 0.4f) && nearF(out.suns[0].color[2], 0.3f));
+    CHECK(nearF(out.suns[1].dirEye[2], 1.f));
+    CHECK(nearF(out.suns[1].color[0], 1.2f) && nearF(out.suns[1].color[1], 0.6f) && nearF(out.suns[1].color[2], 0.3f));
+
+    CHECK(out.lightCount == 8u);
+    // Closest 8 lights should be posX = 10, 20, ..., 80 with normalized spot direction (0.6, 0.8, 0.0).
+    for (uint32_t i = 0; i < out.lightCount; ++i) {
+        CHECK(nearF(out.lights[i].posEye[0], float((i + 1u) * 10u)));
+        CHECK(nearF(out.lights[i].dirEye[0], 0.6f) && nearF(out.lights[i].dirEye[1], 0.8f));
+        CHECK(nearF(out.lights[i].cosInner, 0.8f) && nearF(out.lights[i].cosOuter, 0.5f));
+    }
+}
+
+TEST(lane_a_multispecies_city_and_dhdna_cache)
+{
+    // 1. DhDNA_ key decoding (28 bytes = 4-byte BE length 0x18 + 24 raw bytes).
+    QByteArray rawDna(24, '\0');
+    for (int i = 0; i < 24; ++i)
+        rawDna[i] = char(i + 1);
+    QByteArray validKey;
+    validKey.append("\x00\x00\x00\x18", 4);
+    validKey.append(rawDna);
+    CHECK(game::WorldNav::extractDhDnaFromSpeciesKey(validKey) == rawDna);
+
+    QByteArray badPrefix = validKey;
+    badPrefix[3] = char(0x20);
+    CHECK(game::WorldNav::extractDhDnaFromSpeciesKey(badPrefix).isEmpty());
+    CHECK(game::WorldNav::extractDhDnaFromSpeciesKey(rawDna).isEmpty());
+
+    // 2. Resident species weighting & 63-byte truncation safety.
+    CHECK(game::WorldNav::formatResidentSpeciesWeights({}).isEmpty());
+    CHECK(game::WorldNav::formatResidentSpeciesWeights({{QStringLiteral("Human"), 500u}}) == QStringLiteral("Human"));
+    CHECK(game::WorldNav::formatResidentSpeciesWeights({
+              {QStringLiteral("Beta"), 300u},
+              {QStringLiteral("Alpha"), 700u},
+          }) == QStringLiteral("Alpha=70;Beta=30"));
+    CHECK(game::WorldNav::formatResidentSpeciesWeights({
+              {QStringLiteral("Alpha"), 1u},
+              {QStringLiteral("Beta"), 1u},
+              {QStringLiteral("Gamma"), 1u},
+          }) == QStringLiteral("Alpha=34;Beta=33;Gamma=33"));
+    // Duplicate entries merged cleanly.
+    CHECK(game::WorldNav::formatResidentSpeciesWeights({
+              {QStringLiteral("Alpha"), 40u},
+              {QStringLiteral("Beta"), 40u},
+              {QStringLiteral("Alpha"), 20u},
+          }) == QStringLiteral("Alpha=60;Beta=40"));
+    // Long names exceeding 63 bytes with =NN fall back to unweighted "Name1;Name2" without splitting mid-word.
+    const QString longA(30, QLatin1Char('A'));
+    const QString longB(30, QLatin1Char('B'));
+    const QString fallback = game::WorldNav::formatResidentSpeciesWeights({{longA, 70u}, {longB, 30u}});
+    CHECK(fallback == longA + QLatin1Char(';') + longB);
+    CHECK(fallback.toUtf8().size() <= 63);
+
+    // 3. Live multi-species city scan & DhDNA cache lookup (cleared on leaving world).
+    struct FakeAuSpecies
+    {
+        quintptr vptr = 0;
+        QByteArray key;
+    };
+    static_assert(sizeof(FakeAuSpecies) == 16, "AuSpecies size mismatch");
+    static_assert(offsetof(FakeAuSpecies, key) == 8, "AuSpecies::m_Key offset mismatch");
+
+    fake::Town t;
+    fake::town = &t;
+    const double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    fake::Atom* world = fake::make(0, 88, nullptr, id);
+    fake::Atom* bCap = fake::building(world, 9000, 0, 0, 50, 123, 0, 40);
+    fake::Atom* bA = fake::building(world, 9001, 40, 0, 50, 1, 700, 40);
+    fake::Atom* bB = fake::building(world, 9002, 80, 0, 50, 1, 200, 40);
+    fake::Atom* bC = fake::building(world, 9003, 120, 0, 50, 1, 100, 40);
+    const double stand[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 51, 1};
+    fake::Atom* person = fake::make(4, 9, world, stand);
+
+    static QByteArray dnaA(24, '\x11');
+    static QByteArray dnaB(24, '\x22');
+    static QByteArray keyA, keyB, keyBad;
+    keyA = QByteArray("\x00\x00\x00\x18", 4) + dnaA;
+    keyB = QByteArray("\x00\x00\x00\x18", 4) + dnaB;
+    keyBad = QByteArray("bad");
+    static const void* sCap = bCap;
+    static const void* sA = bA;
+    static const void* sB = bB;
+    static const void* sC = bC;
+    (void)sCap;
+
+    game::WorldNav::Game g = fake::game();
+    g.bdResidentSpecies = [](void* sret, const void* bd) {
+        auto* sp = new (sret) FakeAuSpecies();
+        if (bd == sA)
+            sp->key = keyA;
+        else if (bd == sB)
+            sp->key = keyB;
+        else if (bd == sC)
+            sp->key = keyBad;
+        else
+            sp->key = keyA;
+    };
+    g.speciesName = [](QString* sret, const void* spPtr) {
+        const auto* sp = static_cast<const FakeAuSpecies*>(spPtr);
+        QString n = QStringLiteral("Terran");
+        if (sp->key == keyB)
+            n = QStringLiteral("Kestrel");
+        else if (sp->key == keyBad)
+            n = QStringLiteral("UnknownBio");
+        new (sret) QString(n);
+    };
+    g.speciesDestroy = [](void* spPtr) {
+        static_cast<FakeAuSpecies*>(spPtr)->~FakeAuSpecies();
+    };
+
+    game::WorldNav nav;
+    nav.setGameForTest(g);
+    nav.setFrameContext(&t, person);
+    nav.refreshWorldLive(world, person, 1.0);
+
+    OsmCityInfo ci = {};
+    ci.size = sizeof(ci);
+    CHECK(nav.cityInfo(&ci) == 1);
+    CHECK(std::strcmp(ci.resident_species, "Terran=70;Kestrel=20;UnknownBio=10") == 0);
+
+    QByteArray outDna;
+    CHECK(nav.lookupSpeciesDna(QStringLiteral("terran"), &outDna) && outDna == dnaA);
+    CHECK(nav.lookupSpeciesDna(QStringLiteral("KESTREL"), &outDna) && outDna == dnaB);
+    CHECK(!nav.lookupSpeciesDna(QStringLiteral("UnknownBio"), &outDna));
+    CHECK(!nav.lookupSpeciesDna(QStringLiteral("Missing"), &outDna));
+
+    // Leaving world clears cached DhDNA entries.
+    nav.refreshWorldLive(nullptr, person, 2.0);
+    CHECK(!nav.lookupSpeciesDna(QStringLiteral("terran"), &outDna));
+    fake::town = nullptr;
+}
+
+TEST(live_fix1_city_population_fallback_and_summary_species)
+{
+    struct FakeAuSpecies
+    {
+        quintptr vptr = 0;
+        QByteArray key;
+    };
+
+    fake::Town t;
+    fake::town = &t;
+    const Offsets& o = fake::places();
+    const double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    fake::Atom* world = fake::make(0, 89, nullptr, id);
+    fake::Atom* bCap = fake::building(world, 9000, 0, 0, 50, 123, 0, 40);
+    // Transient-only population building: residents == 0, bdPopulation() == 300.
+    fake::Atom* bPopOnly = fake::building(world, 9001, 40, 0, 50, 1, 0, 40);
+    // Regular residential building: residents == 700, bdPopulation() == 700.
+    fake::Atom* bRes = fake::building(world, 9002, 80, 0, 50, 1, 700, 40);
+    const double stand[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 51, 1};
+    fake::Atom* person = fake::make(4, 10, world, stand);
+
+    static QByteArray keyFly, keyChud;
+    keyFly = QByteArray("\x00\x00\x00\x18", 4) + QByteArray(24, '\x31');
+    keyChud = QByteArray("\x00\x00\x00\x18", 4) + QByteArray(24, '\x32');
+    static const void* sCap = bCap;
+    static const void* sPopOnly = bPopOnly;
+    static const void* sRes = bRes;
+    static bool zeroAllPop = false;
+    zeroAllPop = false;
+
+    game::WorldNav::Game g = fake::game();
+    g.bdPopulation = [](const void* bd) -> uint32_t {
+        if (zeroAllPop)
+            return 0u;
+        if (bd == sPopOnly)
+            return 300u;
+        if (bd == sRes)
+            return 700u;
+        return 0u;
+    };
+    g.bdResidentSpecies = [](void* sret, const void* bd) {
+        auto* sp = new (sret) FakeAuSpecies();
+        sp->key = (bd == sPopOnly) ? keyChud : keyFly;
+    };
+    g.speciesName = [](QString* sret, const void* spPtr) {
+        const auto* sp = static_cast<const FakeAuSpecies*>(spPtr);
+        new (sret) QString(sp->key == keyChud ? QStringLiteral("Chudlet") : QStringLiteral("Flycanthrope"));
+    };
+    g.speciesDestroy = [](void* spPtr) {
+        static_cast<FakeAuSpecies*>(spPtr)->~FakeAuSpecies();
+    };
+
+    // 1. Building with residents == 0 but bdPopulation() == 300 contributes weight 300 -> 70/30 mix and appears in summary().
+    {
+        game::WorldNav nav;
+        nav.setGameForTest(g);
+        nav.setFrameContext(&t, person);
+        nav.refreshWorldLive(world, person, 1.0);
+        OsmCityInfo ci = {};
+        ci.size = sizeof(ci);
+        CHECK(nav.cityInfo(&ci) == 1);
+        CHECK(std::strcmp(ci.resident_species, "Flycanthrope=70;Chudlet=30") == 0);
+        CHECK(nav.summary().endsWith(QStringLiteral("(Flycanthrope=70;Chudlet=30)")));
+    }
+
+    // 2. When all buildings have residents == 0 and population == 0, fallback samples all non-under-construction
+    //    city buildings (weight 1 each) and skips under-construction buildings and street furniture.
+    bRes->at<quint16>(o.bdResidents) = 0;
+    zeroAllPop = true;
+    // Add an under-construction building and a street light that must NOT skew the fallback mix.
+    fake::Atom* bUnder = fake::building(world, 9003, 120, 0, 50, 1, 0, 40);
+    bUnder->at<const void*>(o.bdConstructPtr) = sCap;
+    fake::building(world, 9004, 140, 0, 50, 13, 0, 12); // street light
+    {
+        game::WorldNav nav;
+        nav.setGameForTest(g);
+        nav.setFrameContext(&t, person);
+        nav.refreshWorldLive(world, person, 1.0);
+        OsmCityInfo ci = {};
+        ci.size = sizeof(ci);
+        CHECK(nav.cityInfo(&ci) == 1);
+        // 3 active non-furniture buildings: bCap (Fly), bRes (Fly), bPopOnly (Chud) -> 67/33.
+        CHECK(std::strcmp(ci.resident_species, "Flycanthrope=67;Chudlet=33") == 0);
+        CHECK(nav.summary().endsWith(QStringLiteral("(Flycanthrope=67;Chudlet=33)")));
+    }
+
+    // 3. Unnamed species: AuSpecies::Name() returns "", while AuSpecies::NameOrDesc() returns description
+    //    (e.g. "Aerial Omnivorous Reptilian") and caches its exact 24-byte DhDNA.
+    bRes->at<quint16>(o.bdResidents) = 12506;
+    bPopOnly->at<quint16>(o.bdResidents) = 20200;
+    zeroAllPop = false;
+    g.bdPopulation = [](const void* bd) -> uint32_t {
+        if (bd == sPopOnly)
+            return 20200u;
+        if (bd == sRes)
+            return 12506u;
+        return 0u;
+    };
+    g.speciesName = [](QString* sret, const void* sp) {
+        const auto* fs = static_cast<const FakeAuSpecies*>(sp);
+        new (sret) QString(fs->key == keyFly ? QStringLiteral("Flycanthrope") : QString());
+    };
+    g.speciesNameOrDesc = [](QString* sret, const void* sp) {
+        const auto* fs = static_cast<const FakeAuSpecies*>(sp);
+        new (sret) QString(fs->key == keyFly ? QStringLiteral("Flycanthrope")
+                                             : QStringLiteral("Aerial Omnivorous Reptilian"));
+    };
+    {
+        game::WorldNav nav;
+        nav.setGameForTest(g);
+        nav.setFrameContext(&t, person);
+        nav.refreshWorldLive(world, person, 2.0);
+        OsmCityInfo ci = {};
+        ci.size = sizeof(ci);
+        CHECK(nav.cityInfo(&ci) == 1);
+        CHECK(std::strcmp(ci.resident_species, "Aerial Omnivorous Reptilian=62;Flycanthrope=38") == 0);
+        QByteArray dnaOut;
+        CHECK(nav.lookupSpeciesDna(QStringLiteral("Aerial Omnivorous Reptilian"), &dnaOut));
+        CHECK(dnaOut.size() == 24 && dnaOut[0] == '\x32');
+    }
+
+    fake::town = nullptr;
+}
+
+TEST(live_fix2_ship_crew_species_dhdna_and_host_dominant_species)
+{
+    // 1. Pure helper applyCrewSpeciesToRoster populates species_key and computes weighted dominantSpecies.
+    {
+        QVector<OsmRosterEntry> roster(2);
+        roster[0] = {};
+        roster[0].berth_id = 1u;
+        roster[0].occ_id = 501u;
+        roster[1] = {};
+        roster[1].berth_id = 2u;
+        roster[1].occ_id = 502u;
+        const QString dom = game::WorldNav::applyCrewSpeciesToRoster(&roster, {
+            {501u, QStringLiteral("Flycanthrope")},
+            {502u, QStringLiteral("Chudlet")},
+            {503u, QStringLiteral("Flycanthrope")},
+        });
+        CHECK(std::strcmp(roster[0].species_key, "Flycanthrope") == 0);
+        CHECK(std::strcmp(roster[1].species_key, "Chudlet") == 0);
+        CHECK(dom == QStringLiteral("Flycanthrope=67;Chudlet=33"));
+    }
+
+    // 2. Full refreshShipLive path: DaNpc subatoms -> roster species_key, shipDominantSpecies, 24-byte DhDNA cache,
+    //    Host::shipState fallback, and space refreshWorldLive(nullptr) preservation.
+    struct FakeAuSpecies
+    {
+        quintptr vptr = 0;
+        QByteArray key;
+    };
+    struct FakeRosterEntry
+    {
+        quintptr vptr = 0;
+        uint32_t berthId = 0;
+        uint32_t occId = 0;
+        QString occName;
+        int type = 0;
+        uint32_t pad = 0;
+    };
+    struct FakeListData
+    {
+        int ref = 1;
+        int alloc = 4;
+        int begin = 0;
+        int end = 2;
+        void* array[2] = {};
+    };
+
+    fake::Town t;
+    fake::town = &t;
+    const Offsets& o = fake::places();
+    const double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    fake::Atom* ship = fake::make(4, 700, nullptr, id);
+
+    FakeRosterEntry re0{0, 10u, 801u, QStringLiteral("Pilot A"), 2, 0};
+    FakeRosterEntry re1{0, 11u, 802u, QStringLiteral("Eng B"), 3, 0};
+    FakeListData ld;
+    ld.array[0] = &re0;
+    ld.array[1] = &re1;
+    ship->at<FakeListData*>(o.vesselRoster + 0x08) = &ld;
+
+    static quintptr npcTable = 0;
+    fake::Atom npc1, npc2, npc3, nonNpc;
+    npc1.at<quintptr>(0) = quintptr(&npcTable);
+    npc1.at<uint32_t>(o.atomId) = 801u;
+    npc2.at<quintptr>(0) = quintptr(&npcTable);
+    npc2.at<uint32_t>(o.atomId) = 802u;
+    npc3.at<quintptr>(0) = quintptr(&npcTable);
+    npc3.at<uint32_t>(o.atomId) = 803u;
+    nonNpc.at<quintptr>(0) = quintptr(&fake::tables[3]); // building vtable, ignored
+    t.children = {&npc1, &npc2, &npc3, &nonNpc};
+
+    static QByteArray dnaFly(24, '\x41');
+    static QByteArray dnaChud(24, '\x42');
+    static QByteArray keyFly, keyChud;
+    keyFly = QByteArray("\x00\x00\x00\x18", 4) + dnaFly;
+    keyChud = QByteArray("\x00\x00\x00\x18", 4) + dnaChud;
+    static const void* sNpc2 = &npc2;
+    static QHash<quint16, const void*> parts;
+    static int designLockCount = 0;
+    static int fullRebuildCount = 0;
+    designLockCount = 0;
+    fullRebuildCount = 0;
+
+    game::WorldNav::Game g = fake::game();
+    g.npcVtbl = quintptr(&npcTable);
+    g.scLockDesign = [](const void*) -> const void* { ++designLockCount; return fake::town; };
+    g.scUnlockDesign = [](const void*) {};
+    g.scDesignId = [](const void*) -> uint32_t { return 0u; }; // also tests Fix 4 designId == 0 cache hit!
+    g.scDesignParts = [](const void*) -> const void* { return &parts; };
+    g.scPartsOldPlan = [](const void*) -> const void* { ++fullRebuildCount; return nullptr; };
+    g.creatureSpecies = [](void* sret, const void* creature) {
+        auto* sp = new (sret) FakeAuSpecies();
+        sp->key = (creature == sNpc2) ? keyChud : keyFly;
+    };
+    g.speciesName = [](QString* sret, const void* spPtr) {
+        const auto* sp = static_cast<const FakeAuSpecies*>(spPtr);
+        new (sret) QString(sp->key == keyChud ? QStringLiteral("Chudlet") : QStringLiteral("Flycanthrope"));
+    };
+    g.speciesDestroy = [](void* spPtr) {
+        static_cast<FakeAuSpecies*>(spPtr)->~FakeAuSpecies();
+    };
+
+    game::WorldNav nav;
+    nav.setGameForTest(g);
+    nav.setFrameContext(&t, ship);
+    nav.refreshShipLive(55u, ship, true, 10u, 1.0);
+
+    OsmRosterEntry roOut[4] = {};
+    CHECK(nav.shipRoster(55u, roOut, sizeof(OsmRosterEntry), 4) == 2u);
+    CHECK(std::strcmp(roOut[0].species_key, "Flycanthrope") == 0);
+    CHECK(std::strcmp(roOut[1].species_key, "Chudlet") == 0);
+    CHECK(nav.shipDominantSpecies(55u) == QStringLiteral("Flycanthrope=67;Chudlet=33"));
+
+    QByteArray outDna;
+    CHECK(nav.lookupSpeciesDna(QStringLiteral("Flycanthrope"), &outDna) && outDna == dnaFly);
+    CHECK(nav.lookupSpeciesDna(QStringLiteral("chudlet"), &outDna) && outDna == dnaChud);
+
+    // Space frame refreshWorldLive(nullptr) MUST NOT wipe ship crew DhDNA cache!
+    nav.refreshWorldLive(nullptr, ship, 1.1);
+    CHECK(nav.lookupSpeciesDna(QStringLiteral("Flycanthrope"), &outDna) && outDna == dnaFly);
+
+    // Cache hit at t = 1.5 and t = 2.0 (designId == 0, within 2.0s of lastRosterSec) skips full rebuild and preserves species.
+    CHECK(fullRebuildCount == 1);
+    nav.refreshShipLive(55u, ship, true, 10u, 1.5);
+    CHECK(fullRebuildCount == 1);
+    CHECK(nav.shipDominantSpecies(55u) == QStringLiteral("Flycanthrope=67;Chudlet=33"));
+    nav.refreshShipLive(55u, ship, true, 10u, 2.0);
+    CHECK(fullRebuildCount == 1);
+    CHECK(nav.shipDominantSpecies(55u) == QStringLiteral("Flycanthrope=67;Chudlet=33"));
+
+    // Host::Calls::shipState populates dominant_species & OSM_HAS_CREW_META from WorldNav when Ships left it empty.
+    Binding noGame;
+    ship::Ships ships(noGame);
+    ship::ShipCopy sc;
+    sc.aboard = true;
+    sc.state.size = sizeof(OsmShipState);
+    sc.state.has = OSM_HAS_NAME;
+    std::strcpy(sc.state.name, "SS CrewTest");
+    ships.setSnapshotForTest(55u, sc);
+
+    mods::Manifest mf;
+    mf.id = QStringLiteral("crew-species-mod");
+    mf.uses = mods::UseShip;
+    mods::Host::Needs needs;
+    needs.ships = &ships;
+    needs.worldNav = &nav;
+    mods::Host host(mf, std::move(needs));
+    OsmShipState st = {};
+    st.size = sizeof(st);
+    CHECK(host.table()->ship_state(host.table()->self, 55u, &st) == 1);
+    CHECK(std::strcmp(st.dominant_species, "Flycanthrope=67;Chudlet=33") == 0);
+    CHECK((st.has & OSM_HAS_CREW_META) != 0u);
+
+    // clearShipAboard clears aboard state without touching game locks, gating off foreign ship species/roster.
+    const int locksBefore = designLockCount;
+    nav.clearShipAboard(55u);
+    CHECK(designLockCount == locksBefore);
+    CHECK(nav.shipDominantSpecies(55u).isEmpty());
+    CHECK(nav.shipRoster(55u, roOut, sizeof(OsmRosterEntry), 4) == 0u);
+
+    fake::town = nullptr;
+}
+
+TEST(live_fix3_elevated_and_buried_hull_entrances)
+{
+    fake::Town t;
+    fake::town = &t;
+    const double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    fake::Atom* world = fake::make(0, 91, nullptr, id);
+    fake::Atom* bd = fake::building(world, 9100, 0, 0, 50, 123, 25, 420);
+    // Simulate AEC building with deep underground gameplay-volume hullMin.z = -120 ft.
+    bd->at<fake::Point>(0xa18 + 0x68) = {-30, -30, -120};
+    const double stand[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 51, 1};
+    fake::Atom* person = fake::make(4, 11, world, stand);
+
+    static int probeIndex = 0;
+    static bool sawGroundLevelTrue = false;
+    static bool sawNonZeroProbeZ = false;
+    probeIndex = 0;
+    sawGroundLevelTrue = false;
+    sawNonZeroProbeZ = false;
+
+    game::WorldNav::Game g = fake::game();
+    g.bdDesignClosestEntrance = [](const void* design, void* entrance, quint16*, quint16*, const void* loc,
+                                   bool useGroundLevel, bool, const void*, const void*) -> const void* {
+        if (useGroundLevel)
+            sawGroundLevelTrue = true;
+        if (static_cast<const fake::Point*>(loc)->z != 0.0)
+            sawNonZeroProbeZ = true;
+        static const fake::Point kCandidates[] = {
+            {0.0, -30.0, -8.0},   // too deep -> rejected
+            {5.0, -30.0, -5.5},   // sunken entry -> accepted
+            {10.0, -30.0, 0.0},   // ground door -> accepted
+            {15.0, -30.0, 14.0},  // elevated stairs/ramp -> accepted
+            {20.0, -30.0, 24.0},  // upper balcony limit -> accepted
+            {25.0, -30.0, 25.0},  // above limit -> rejected
+            {30.0, -30.0, 400.0}, // rooftop hatch -> rejected
+        };
+        const int idx = probeIndex++;
+        if (idx >= int(sizeof(kCandidates) / sizeof(kCandidates[0])))
+            return nullptr;
+        *static_cast<fake::Point*>(entrance) = kCandidates[idx];
+        return design;
+    };
+
+    game::WorldNav nav;
+    nav.setGameForTest(g);
+    nav.setFrameContext(&t, person);
+    nav.refreshWorldLive(world, person, 1.0);
+
+    CHECK(!sawGroundLevelTrue);
+    CHECK(!sawNonZeroProbeZ);
+
+    OsmBuildingInfo out[2] = {};
+    CHECK(nav.cityBuildings(out, sizeof(OsmBuildingInfo), 2) == 1u);
+    CHECK(out[0].design_loaded == 1u);
+    CHECK(out[0].entrance_count == 4u);
+    // Building sits at z = 50 ft MSL, so planet-local entrance Z = 50 + local Z.
+    if (out[0].entrance_count == 4u) {
+        CHECK(nearF(out[0].entrances[0][2], 44.5f));
+        CHECK(nearF(out[0].entrances[1][2], 50.0f));
+        CHECK(nearF(out[0].entrances[2][2], 64.0f));
+        CHECK(nearF(out[0].entrances[3][2], 74.0f));
+    }
+    fake::town = nullptr;
 }

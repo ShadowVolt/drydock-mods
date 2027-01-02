@@ -1,0 +1,27 @@
+{
+  "rigs": [
+    {
+      "id": "scanner_arm",
+      "name": "Scanner Arm",
+      "clips": [
+        {
+          "name": "scan",
+          "trigger": "pwr",
+          "loop": true
+        },
+        {
+          "name": "stow",
+          "trigger": "gear",
+          "loop": false
+        }
+      ],
+      "nodes": [
+        {
+          "name": "arm",
+          "mesh": "scanner_arm.osmm",
+          "texture": "scanner_arm.png"
+        }
+      ]
+    }
+  ]
+}

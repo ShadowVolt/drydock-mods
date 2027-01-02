@@ -45,6 +45,7 @@ namespace {
     F(void, DrawElements, (GLenum, GLsizei, GLenum, const void*)) \
     F(void, Enable, (GLenum)) \
     F(void, EnableVertexAttribArray, (GLuint)) \
+    F(void, FrontFace, (GLenum)) \
     F(void, GenBuffers, (GLsizei, GLuint*)) \
     F(void, GenTextures, (GLsizei, GLuint*)) \
     F(void, GenVertexArrays, (GLsizei, GLuint*)) \
@@ -88,6 +89,17 @@ struct PmGlProcs
         return true;
     }
 };
+
+// The rows of an RGBA picture turned over: the top one comes first in `rgba`, and v = 0 is the bottom, as the game uploads its own
+// (OpenShoresMain@063e763 src/lib/graphics/augleffects.cpp, AuGLTexture::CreateFromBitmap).
+QByteArray bottomRowFirst(const QByteArray& rgba, uint32_t width, uint32_t height)
+{
+    const int row = int(width) * 4;
+    QByteArray out(rgba.size(), Qt::Uninitialized);
+    for (int y = 0; y < int(height); ++y)
+        std::memcpy(out.data() + y * row, rgba.constData() + (int(height) - 1 - y) * row, size_t(row));
+    return out;
+}
 
 struct MeshVertex
 {
@@ -899,6 +911,28 @@ bool Parts::copyMeshGeometryForMod(const QString& modId, OsmMesh mesh, PartGeomD
     return true;
 }
 
+bool Parts::copyMeshTextureForMod(const QString& modId, OsmMesh mesh, QByteArray* outRgba, uint32_t* outW, uint32_t* outH,
+                                  float* outEmissive, bool* outDoubleSided) const
+{
+    if (modId.isEmpty() || !mesh)
+        return false;
+    QMutexLocker locked(&m_lock);
+    const auto it = m_meshes.constFind(mesh);
+    if (it == m_meshes.constEnd() || it->modId != modId)
+        return false;
+    if (outEmissive)
+        *outEmissive = it->emissive;
+    if (outDoubleSided)
+        *outDoubleSided = it->doubleSided;
+    if (outRgba)
+        *outRgba = it->textureRgba;
+    if (outW)
+        *outW = it->textureW;
+    if (outH)
+        *outH = it->textureH;
+    return !it->textureRgba.isEmpty() && it->textureW > 0u && it->textureH > 0u;
+}
+
 bool Parts::meshOwnedByMod(const QString& modId, OsmMesh mesh) const
 {
     if (modId.isEmpty() || !mesh)
@@ -923,6 +957,36 @@ void Parts::meshFree(const QString& modId, OsmMesh mesh)
         m_meshes.erase(it);
     }
     dropMeshGlBuffer(this, mesh);
+}
+
+void Parts::beginDraw(const QString& modId, OsmShip ship)
+{
+    if (modId.isEmpty() || !ship)
+        return;
+    QMutexLocker locked(&m_lock);
+    auto qit = m_drawQueues.find(ship);
+    if (qit != m_drawQueues.end()) {
+        QVector<QueuedMeshDraw>& list = qit.value();
+        list.erase(std::remove_if(list.begin(), list.end(), [&](const QueuedMeshDraw& d) { return d.modId == modId; }), list.end());
+        if (list.isEmpty())
+            m_drawQueues.erase(qit);
+    }
+    auto trIt = m_modTransformedParts.find(modId);
+    if (trIt != m_modTransformedParts.end()) {
+        auto sit = trIt->find(ship);
+        if (sit != trIt->end()) {
+            auto ptShip = m_partTransforms.find(ship);
+            if (ptShip != m_partTransforms.end()) {
+                for (uint16_t partId : qAsConst(sit.value()))
+                    ptShip->remove(partId);
+                if (ptShip->isEmpty())
+                    m_partTransforms.erase(ptShip);
+            }
+            trIt->erase(sit);
+            if (trIt->isEmpty())
+                m_modTransformedParts.erase(trIt);
+        }
+    }
 }
 
 void Parts::drawMesh(const QString& modId, OsmShip ship, OsmMesh mesh, const float mat4[16], uint32_t tintRgba, float emissive)
@@ -998,7 +1062,13 @@ QVector<QueuedMeshDraw> Parts::takeDrawQueue(OsmShip ship)
 void Parts::renderQueued(OsmShip ship, const double pmv[16], const float ambientRgb[3], const CollectedLight* lights, uint32_t lightCount,
                          const uint32_t* surfaceTex, uint32_t surfaceTexCount)
 {
-    QVector<QueuedMeshDraw> queue = takeDrawQueue(ship);
+    QVector<QueuedMeshDraw> queue;
+    {
+        QMutexLocker locked(&m_lock);
+        const auto it = m_drawQueues.constFind(ship);
+        if (it != m_drawQueues.constEnd())
+            queue = it.value();
+    }
     if (queue.isEmpty() || !pmv)
         return;
     QOpenGLContext* ctx = QOpenGLContext::currentContext();
@@ -1010,7 +1080,7 @@ void Parts::renderQueued(OsmShip ship, const double pmv[16], const float ambient
     const PmGlProcs& gl = st->gl;
 
     // Save GL state.
-    GLint prevProg = 0, prevVao = 0, prevVbo = 0, prevEbo = 0, prevUnit = 0, prevTex = 0;
+    GLint prevProg = 0, prevVao = 0, prevVbo = 0, prevEbo = 0, prevUnit = 0, prevTex = 0, prevFront = GL_CCW;
     GLboolean prevDepthMask = GL_TRUE;
     gl.GetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
     gl.GetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
@@ -1022,6 +1092,7 @@ void Parts::renderQueued(OsmShip ship, const double pmv[16], const float ambient
     gl.GetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
     const GLboolean prevDepthTest = gl.IsEnabled(GL_DEPTH_TEST);
     const GLboolean prevCull = gl.IsEnabled(GL_CULL_FACE);
+    gl.GetIntegerv(GL_FRONT_FACE, &prevFront);
 
     GLfloat pmvCol[16];
     for (int r = 0; r < 4; ++r)
@@ -1040,6 +1111,8 @@ void Parts::renderQueued(OsmShip ship, const double pmv[16], const float ambient
 
     gl.Enable(GL_DEPTH_TEST);
     gl.DepthMask(GL_TRUE);
+    // Meshes here go counterclockwise seen from outside. The game draws its own scene with GL_CW.
+    gl.FrontFace(GL_CCW);
     gl.UseProgram(st->program);
     gl.UniformMatrix4fv(st->uPmv, 1, GL_FALSE, pmvCol);
     gl.Uniform3f(st->uAmbient, ambientRgb ? ambientRgb[0] : 0.35f, ambientRgb ? ambientRgb[1] : 0.35f, ambientRgb ? ambientRgb[2] : 0.35f);
@@ -1150,7 +1223,7 @@ void Parts::renderQueued(OsmShip ship, const double pmv[16], const float ambient
                 gl.GenTextures(1, &mb.tex);
                 gl.BindTexture(GL_TEXTURE_2D, mb.tex);
                 gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(recCopy.textureW), GLsizei(recCopy.textureH), 0, GL_RGBA, GL_UNSIGNED_BYTE, recCopy.textureRgba.constData());
+                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(recCopy.textureW), GLsizei(recCopy.textureH), 0, GL_RGBA, GL_UNSIGNED_BYTE, bottomRowFirst(recCopy.textureRgba, recCopy.textureW, recCopy.textureH).constData());
                 gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 mb.hasTex = true;
@@ -1195,6 +1268,7 @@ void Parts::renderQueued(OsmShip ship, const double pmv[16], const float ambient
     gl.UseProgram(GLuint(prevProg));
     gl.DepthMask(prevDepthMask);
     if (prevCull) gl.Enable(GL_CULL_FACE); else gl.Disable(GL_CULL_FACE);
+    gl.FrontFace(GLenum(prevFront));
     if (!prevDepthTest) gl.Disable(GL_DEPTH_TEST);
 }
 

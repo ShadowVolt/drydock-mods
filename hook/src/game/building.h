@@ -43,7 +43,8 @@ public:
     // Null-tolerant when any symbol is absent in the bound client build.
     void bind(const Binding& game);
 
-    // Returns a stable nonzero handle for a building pointer (0 for null).
+    // Returns a stable nonzero handle for a building (0 for null). It goes by the building's atom id: the client replaces the object of a
+    // building it gets news of, and another building may come to lie where one was.
     // Handle space is independent of OsmShip handles.
     OsmBuilding handleFor(const void* bd);
     // Read-only lookup: returns existing handle or 0 without inserting.
@@ -90,7 +91,7 @@ public:
 private:
     struct Entry
     {
-        const void* ptr = nullptr;
+        quint64 key = 0;
         bool inside = false;
         float origin[3] = {};
         uint32_t empireId = 0;
@@ -119,13 +120,16 @@ private:
     uint32_t (*m_designIdLegacy)(const void*) = nullptr;
     uint32_t (*m_empireId)(const void*) = nullptr;
     QByteArray (*m_partPack)(const void*) = nullptr;
+    int m_atomIdOffset = 0;
     int m_partGroupOffset = 0;
     int m_meshTypeSlot = -1;
     int m_meshExtentsSlot = -1;
 
+    quint64 keyOf(const void* bd) const;
+
     mutable QMutex m_lock;
     OsmBuilding m_nextHandle = 1;
-    QHash<quintptr, OsmBuilding> m_byPtr;
+    QHash<quint64, OsmBuilding> m_byKey;
     QHash<OsmBuilding, Entry> m_entries;
 };
 

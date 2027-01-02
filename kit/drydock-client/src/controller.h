@@ -17,6 +17,9 @@
 #include "request.h"
 #include "stacksampler.h"
 #include "trashall.h"
+#ifdef __linux__
+#include "wayland_mouse.h"
+#endif
 
 #include <QApplication>
 #include <QDateTime>
@@ -95,6 +98,17 @@ public:
         QTimer::singleShot(0, this, [this] { init(); });
     }
 
+    ~HookController() override
+    {
+#ifdef __linux__
+        uninstallWaylandMouseLook();
+        if (m_waylandController) {
+            m_waylandController->shutdown();
+            m_waylandController.reset();
+        }
+#endif
+    }
+
 private:
     QString holderPid() const
     {
@@ -148,7 +162,8 @@ private:
                                                   {m_sampler.name, m_sampler.toJson()},
                                                   {m_hullVolume.name, m_hullVolume.toJson()},
                                                   {m_palette.name, m_palette.toJson()},
-                                                  {m_cloakPanel.name, m_cloakPanel.toJson()}};
+                                                  {m_cloakPanel.name, m_cloakPanel.toJson()},
+                                                  {m_waylandMouse.name, m_waylandMouse.toJson()}};
         // paletteFullSizeLive: set in options.json, active (its rule is in the gates), and what it has done.
         o[QStringLiteral("paletteFullSizeLive")] =
             QJsonObject{{QStringLiteral("set"), m_options.paletteFullSizeLive},
@@ -359,6 +374,7 @@ private:
             readOptBool("memory-log-hitch", &m_options.memoryLogHitch);
             readOptBool("autosave-focus-loss", &m_options.autosaveOnFocusLoss);
             readOptBool("long-frame-sampler", &m_options.longFrameSampler);
+            readOptBool("wayland-mouse-look", &m_options.waylandMouseLook);
         }
 #endif
         m_flora.name = QStringLiteral("floraGuard");
@@ -387,12 +403,14 @@ private:
         m_trashAll.name = QStringLiteral("trashAll");
         m_autosave.name = QStringLiteral("autosaveOnFocusLoss");
         m_sampler.name = QStringLiteral("longFrameSampler");
+        m_waylandMouse.name = QStringLiteral("waylandMouseLook");
         m_flora.enabled = m_options.floraGuard;
         m_keepOnline.enabled = m_options.keepDesignerOnline;
         m_cloakPanel.enabled = m_options.cloakPanelFix;
         m_trashAll.enabled = m_options.trashAll;
         m_autosave.enabled = m_options.autosaveOnFocusLoss;
         m_sampler.enabled = m_options.longFrameSampler;
+        m_waylandMouse.enabled = m_options.waylandMouseLook;
         const QString off = QStringLiteral("switched off in options.json");
 
         // The flora guard: the null-VAO teardown crash (guards.h).
@@ -769,6 +787,37 @@ private:
         // The long-frame sampler: an option, off unless switched on, and only on a build the hook knows.
         setupSampler();
         logGuard(m_sampler);
+
+        // Native Wayland mouse-look (guards.h, wayland_mouse.h).
+        if (!m_waylandMouse.enabled) {
+            m_waylandMouse.why = off;
+        } else {
+#ifndef __linux__
+            m_waylandMouse.why = QStringLiteral("Linux Wayland only");
+#else
+            const KnownBuild* b = m_game.build();
+            if (!b || b->waylandMouse.rawIsActiveRva == 0) {
+                m_waylandMouse.why = QStringLiteral("no Wayland mouse-look layout for this build");
+            } else if (!QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive)) {
+                m_waylandMouse.why = QStringLiteral("platform is '%1', not Wayland").arg(QGuiApplication::platformName());
+            } else {
+                m_waylandController = std::make_unique<wayland_mouse::Controller>(
+                    [this](const QString& line) { log(line); });
+                if (!m_waylandController->init()) {
+                    m_waylandMouse.why = QStringLiteral("Wayland pointer-lock protocols unavailable (see log)");
+                    m_waylandController.reset();
+                } else {
+                    installWaylandMouseLook(m_game.moduleBase(), b->waylandMouse, m_waylandController.get(),
+                                            &m_waylandMouse);
+                    if (!m_waylandMouse.installed) {
+                        m_waylandController->shutdown();
+                        m_waylandController.reset();
+                    }
+                }
+            }
+#endif
+        }
+        logGuard(m_waylandMouse);
     }
 
     // stacksampler.h. The render thread is this one: init() runs on the GUI thread.
@@ -1151,7 +1200,10 @@ private:
     }
 
     HookOptions m_options;
-    GuardState m_flora, m_buildingScan, m_memoryLog, m_cloudNoise, m_shafts, m_streaks, m_halo, m_wisps, m_nebula, m_keepOnline, m_cloakPanel, m_trashAll, m_autosave, m_sampler, m_hullVolume, m_palette;
+    GuardState m_flora, m_buildingScan, m_memoryLog, m_cloudNoise, m_shafts, m_streaks, m_halo, m_wisps, m_nebula, m_keepOnline, m_cloakPanel, m_trashAll, m_autosave, m_sampler, m_hullVolume, m_palette, m_waylandMouse;
+#ifdef __linux__
+    std::unique_ptr<wayland_mouse::Controller> m_waylandController;
+#endif
     PaletteRepairLayout m_paletteLayout{};
     long m_cloudNoiseBuiltReported = 0;
     long m_hullPassedReported = 0;

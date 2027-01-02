@@ -146,7 +146,9 @@ enum {
   OSM_ACTOR_NO_COLLIDE = 8,
   OSM_ACTOR_LOD_NEAR = 16,
   OSM_ACTOR_LOD_MID = 32,
-  OSM_ACTOR_LOD_FAR = 64
+  OSM_ACTOR_LOD_FAR = 64,
+  OSM_ACTOR_TWO_SIDED = 128, /* custom rigs: seen from behind too, for all actors of an archetype alike */
+  OSM_ACTOR_GLOW = 256       /* custom rigs: light[0..2] is added to the light around the actor */
 };
 
 /* API 1.3 server actor flags (OsmServerActor.flags). */
@@ -453,7 +455,7 @@ typedef struct OsmMeshDesc {
   uint32_t vertex_count;
   const uint32_t* indices;     /* 3 indices per triangle */
   uint32_t index_count;
-  const uint8_t* texture_rgba; /* RGBA8 pixels, or NULL */
+  const uint8_t* texture_rgba; /* RGBA8 pixels, top row first (v = 0 is the bottom row), or NULL */
   uint32_t texture_w;
   uint32_t texture_h;
   float emissive;              /* 0..4 */
@@ -648,6 +650,8 @@ typedef struct OsmCityInfo {
   uint32_t flags;
 } OsmCityInfo;
 
+enum { OSM_BUILDING_MAX_ENTRANCES = 16 };
+
 typedef struct OsmBuildingInfo {
   OsmBuilding handle;
   uint32_t industry_type;
@@ -667,7 +671,7 @@ typedef struct OsmBuildingInfo {
   float hull_min[3];               /* building-local feet */
   float hull_max[3];               /* building-local feet */
   uint32_t entrance_count;
-  float entrances[4][3];           /* planet-local feet */
+  float entrances[OSM_BUILDING_MAX_ENTRANCES][3]; /* planet-local feet */
 } OsmBuildingInfo;
 
 typedef struct OsmRoadSegment {
@@ -887,7 +891,11 @@ OSM_CALL(osm_rooms) uint32_t osm_rooms(OsmShip ship, OsmRoom* out, uint32_t stri
 OSM_CALL(osm_repair_needs) uint32_t osm_repair_needs(OsmShip ship, OsmNeed* out, uint32_t stride, uint32_t most);
 OSM_CALL(osm_shots) uint32_t osm_shots(OsmShip ship, OsmShot* out, uint32_t stride, uint32_t most);
 OSM_CALL(osm_weapons) uint32_t osm_weapons(OsmShip ship, OsmWeapon* out, uint32_t stride, uint32_t most);
+#if !defined(__wasm__)
 OSM_CALL(osm_where) int osm_where(OsmWhere* out);
+#else
+static inline int osm_where(OsmWhere* out);
+#endif
 OSM_CALL(osm_map_version) uint32_t osm_map_version(void);
 OSM_CALL(osm_map_stars) uint32_t osm_map_stars(OsmMapStar* out, uint32_t stride, uint32_t most);
 OSM_CALL(osm_map_lanes) uint32_t osm_map_lanes(OsmMapLane* out, uint32_t stride, uint32_t most);
@@ -1007,6 +1015,13 @@ __attribute__((import_module("osm"), import_name("osm_ship_state"))) extern int 
 static inline int osm_ship_state(OsmShip ship, OsmShipState* out) {
   out->size = (uint32_t)sizeof *out;
   return osm_host_ship_state(ship, out);
+}
+
+__attribute__((import_module("osm"), import_name("osm_where"))) extern int osm_host_where(OsmWhere* out);
+static inline int osm_where(OsmWhere* out) {
+  if (!out) return 0;
+  out->size = (uint32_t)sizeof *out;
+  return osm_host_where(out);
 }
 
 __attribute__((import_module("osm"), import_name("osm_ship_floor_sample"))) extern uint32_t osm_host_ship_floor_sample(OsmShip ship, const float at[3], const float up[3], OsmFloorSample* out);

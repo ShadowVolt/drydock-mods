@@ -4,11 +4,13 @@
 #pragma once
 
 #include "osm.h"
+#include "work_budget.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace npc {
@@ -202,8 +204,10 @@ struct ShipWaypoint {
 };
 
 struct ShipRoomGrid {
+    enum class GridStage : uint8_t { Unstarted = 0, Seeding = 1, Flooding = 2, Ready = 3 };
     bool built = false;
     bool has_floor_data = false;
+    GridStage stage = GridStage::Unstarted;
     float right[3] = { 1.0f, 0.0f, 0.0f };
     float forward[3] = { 0.0f, 1.0f, 0.0f };
     float up[3] = { 0.0f, 0.0f, 1.0f };
@@ -213,6 +217,18 @@ struct ShipRoomGrid {
     float max_step_dh = 3.0f;
     int32_t width = 0;
     int32_t height = 0;
+    // Incremental build scratch (emptied when stage == Ready).
+    float h_min = 0.0f;
+    float h_max = 0.0f;
+    uint8_t seed_phase = 0;
+    uint32_t seed_cursor = 0;
+    bool fallback_has_best = false;
+    int32_t fallback_bx = 0;
+    int32_t fallback_by = 0;
+    float fallback_bh = 0.0f;
+    std::vector<std::pair<int32_t, int32_t>> bfs_queue;
+    size_t bfs_head = 0;
+    uint8_t bfs_dir = 0;
     // 0 = blocked/void/wall/barrier, 1 = open interior floor, 2 = wall-adjacent floor.
     std::vector<uint8_t> walkable;
     // 0 = blocked/void/wall/barrier, 1 = 8-adj to blocked/OOB, 2 = 8-adj to 1, 3 = deep interior (>= 2 cells from walls).
@@ -259,6 +275,9 @@ struct ShipNavData {
     std::shared_ptr<std::vector<ShipRoomGrid>> room_grids;
     std::vector<RoomSuitability> room_suitability;
     bool has_bar_room = false;
+    bool budgeted_grids = false;
+    bool has_crew_count_tag = false;
+    uint32_t crew_count_tag = 0;
     uint32_t berth_count = 0;
     uint32_t citizen_post_count = 0;
     uint32_t troop_post_count = 0;
@@ -277,7 +296,8 @@ public:
     // Optional bounds_hint = {min_x, min_y, min_z, max_x, max_y, max_z} expands OldPlan probing.
     const ShipNavData* getOrBuild(OsmShip ship, uint64_t design_id,
                                   bool force_rebuild = false,
-                                  const float bounds_hint[6] = nullptr);
+                                  const float bounds_hint[6] = nullptr,
+                                  double now_s = -1.0);
 
     // Pure builder used by both ships and loaded building interiors.
     static ShipNavData buildFromRaw(
@@ -294,6 +314,7 @@ public:
     bool updateEdgeState(uint64_t design_id, uint32_t edge_id, bool open, bool locked);
     void invalidate(uint64_t design_id);
     void clear();
+    void setBudgetedGrids(bool enabled) { m_budgetedGrids = enabled; }
 
     static RoomClass classifyRoom(const char* name, uint32_t room_type,
                                   bool has_bar_spot = false, bool has_parking_spot = false);
@@ -307,6 +328,9 @@ public:
                                 float probe_up_ft = 2.0f, float max_delta_ft = 4.5f,
                                 uint32_t* out_room_id = nullptr);
     static const ShipRoomGrid* ensureRoomGrid(const ShipNavData& nav, uint32_t room_idx);
+    static const ShipRoomGrid* stepRoomGrid(const ShipNavData& nav, uint32_t room_idx, WorkBudget* budget);
+    static bool advanceRoomGrids(const ShipNavData& nav, const float* focus_pos, WorkBudget& budget);
+    static bool isRoomGridReady(const ShipNavData& nav, uint32_t room_id);
     static bool roomHasFloorGrid(const ShipNavData& nav, uint32_t room_id);
     static bool isPointWalkableInRoom(const ShipNavData& nav, uint32_t room_id,
                                       const float pos[3], float max_dh_ft = 3.0f);
@@ -372,7 +396,17 @@ private:
     static void applyTaggedMarkers(ShipNavData& data, const std::vector<OsmTaggedPart>& tagged);
     static void rebuildAdjacency(ShipNavData& data);
 
+    struct CacheMeta {
+        double last_probe_s = -1.0e30;
+        uint32_t raw_rooms = 0;
+        uint32_t raw_edges = 0;
+        uint32_t raw_spots = 0;
+        uint32_t raw_tagged = 0;
+    };
+
+    bool m_budgetedGrids = false;
     std::unordered_map<uint64_t, ShipNavData> m_cache;
+    std::unordered_map<uint64_t, CacheMeta> m_cacheMeta;
     ShipNavData m_transient; // used only when design_id == 0
 };
 

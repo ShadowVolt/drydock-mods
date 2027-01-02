@@ -54,7 +54,7 @@ export function signMod(folder, privateKey) {
   const wrong = wrongIn(manifest);
   if (!wrong.length) {
     if (manifest.id !== basename(resolve(folder))) wrong.push(`the folder isn't named ${manifest.id}, as the mod is`);
-    for (const name of [manifest.native, manifest.native_linux ?? null, manifest.preview]) {
+    for (const name of [manifest.native, manifest.native_linux ?? null, manifest.wasm ?? null, manifest.preview]) {
       if (name !== null && !Object.hasOwn(manifest.files, name)) wrong.push(`${name} isn't in the folder`);
     }
   }

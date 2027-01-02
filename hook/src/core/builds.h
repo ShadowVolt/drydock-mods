@@ -92,6 +92,8 @@ struct Offsets
     int sentientSpokeLock;          // DaSentient::m_SpokeLock (QReadWriteLock)
     int sentientLastSpoke;          // DaSentient::m_LastSpoke
     int creatureBody;               // DaCreature::m_pBody (pointer)
+    int bdMorale;                   // DaBd::m_Morale (qint8)
+    int auGlobalServerSkew;         // AuGlobal::m_ServerMSecSkew (qint64)
 };
 
 struct Build

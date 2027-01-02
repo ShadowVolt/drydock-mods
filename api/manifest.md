@@ -6,9 +6,9 @@ A mod or asset pack is a folder with these files. Its name is its `id`.
 |---|---|
 | `mod.json` | What the mod or pack is, what it uses, its options, its files |
 | `mod.sig` | The signature of `mod.json`. An unsigned mod or pack has none |
-| the library for Windows | A DLL, `native` in `mod.json` (`null` for `"kind": "assets"`) |
-| the library for Linux | A shared object, `native_linux` in `mod.json` (optional / `null`) |
-| the library for Preview | WebAssembly, `preview` in `mod.json` (`null` for `"kind": "assets"` or native-only mods) |
+| the portable WebAssembly module | WebAssembly, `wasm` or `preview` in `mod.json` (`null` for `"kind": "assets"` or native-only/mixin mods). Default runtime for non-mixin code mods in both the OpenShores hook and Drydock Preview |
+| the library for Windows | A DLL, `native` in `mod.json` (`null` for `"kind": "assets"` or WASM-only non-mixin mods; required on Windows for `"mixins"`) |
+| the library for Linux | A shared object, `native_linux` in `mod.json` (optional / `null`; required on Linux for `"mixins"`) |
 
 `mod.json` is UTF-8, at most 256 KB. `manifest.schema.json` beside this page defines the schema used before signing. A host ignores unknown fields.
 
@@ -52,9 +52,10 @@ A mod or asset pack is a folder with these files. Its name is its `id`.
 | `objects` | Optional (for `"kind": "mod"`, max 64): declarative placeable objects exposed in Drydock's Furnish shelf, `Add` menu, Outliner, Inspector, and viewport overlays (below) |
 | `behaviors` | Optional (for `"kind": "mod"`, max 64): declarative attachable behaviors exposed in Drydock's Inspector, `Moving Parts`, `Surface`, Outliner, and viewport overlays (below) |
 | `uses` | Which parts of the API the mod calls (below). Calls outside `uses` do nothing |
-| `native` | Windows DLL filename, or `null` for asset packs |
+| `native` | Windows DLL filename, or `null` for asset packs and WASM-only non-mixin code mods |
 | `native_linux` | Optional Linux x86_64 `.so` filename, or `null` (covered by `files` and `mod.sig`) |
-| `preview` | WebAssembly filename for Preview, or `null` |
+| `wasm` | Optional portable WebAssembly filename (`.wasm`), preferred over `preview` by both the OpenShores hook and Drydock Preview (`null` for asset packs or native-only mods) |
+| `preview` | WebAssembly filename for Preview and the hook when `wasm` is omitted, or `null` (key remains required in `mod.json`). Non-mixin code mods must declare at least one of `wasm`, `preview`, `native`, or `native_linux`; mixin mods (`"uses": ["mixins"]`) must declare `native` and/or `native_linux` |
 | `options` | Player-selectable options (max 32). Supports three types: `"choice"` (default when `type` is omitted; `default` is one of `choices`' values), `"folder"` (read-only sandboxed user folder; `osm_option` returns `"1"` if configured or `""` if unset, never leaking the OS path), and `"pack-ref"` (references an installed pack of `pack_type`, optional `default` pack `id`). |
 | `mixins` | Engine functions hooked by a native mod (below) |
 | `files` | Every file in the folder except `mod.json` and `mod.sig`, mapped to its lowercase 64-hex SHA-256 |
@@ -207,7 +208,7 @@ Drydock keeps the existing `DRYDOCK\x1a` v1 companion JSON block unchanged (stor
 
 One line: the base64 of 64 bytes, an ECDSA signature on curve P-256 over the SHA-256 of `mod.json` bytes (r then s, 32 bytes each, big-endian). `tools/sign.mjs` produces it.
 
-A mod or pack is **signed** when the signature matches any trusted collaborator P-256 key (`drydock-official` or `openshores-hooks`) and every file in `files` matches its SHA-256; **not signed** without `mod.sig`; and **broken** otherwise. Broken mods/packs never load. Unsigned mods/packs run in Preview and on RFC1918 allowlisted local servers only.
+A mod or pack is **signed** when the signature matches any trusted collaborator P-256 key (`drydock-official` or `crazykristi drydock mods`) and every file in `files` matches its SHA-256; **not signed** without `mod.sig`; and **broken** otherwise. Broken mods/packs never load. Unsigned mods/packs run in Preview and on RFC1918 allowlisted local servers only.
 
 # Tags (API 1.2 / 1.3)
 
@@ -293,6 +294,7 @@ All speed and range tokens are non-negative integers with at least 1 digit (`0`.
 
 - All custom `objects[]`/`behaviors[]` tags **must** start with `#osm1-x-<mod.id>-` so display-pack parsers statically skip them without tripping `displaySeen` or refusing the part as an unknown display pack.
 - Ship system markers use `#osm1-x-sys-<key>` on tiny (`0.25 ft`) `BIT_HIDE` `Mesh` parts for the 9 canonical keys: `power`, `shields`, `capacitor`, `maneuver`, `sensors`, `life_support`, `fuel`, `hold`, `ftl`.
+- Ship NPC crew override markers use `#osm1-x-immersive-npcs-crew-n<count>` (`0`..`120`, e.g., `#osm1-x-immersive-npcs-crew-n24` or `#osm1-x-immersive-npcs-crew-n0`) on a `BIT_HIDE` `Mesh` part, authored via Drydock's **Ship Properties › NPC Crew** control.
 
 ## Independent Tag-Family Parsing
 

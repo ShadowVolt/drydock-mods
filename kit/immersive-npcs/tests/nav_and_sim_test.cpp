@@ -2500,6 +2500,219 @@ void testPersonalSpaceSeparatesCrowdedNpcs() {
     CHECK(a1.px >= 0.0f && a1.px <= 36.0f && a1.py >= 0.0f && a1.py <= 36.0f);
 }
 
+void testLateShipAndBuildingNavRebuild() {
+    MockHostEnv env;
+    env.reset();
+
+    // 1. Late ship nav: empty on looks 1 & 2 (t=0.0, t=1.0), rooms appear before t=2.0.
+    auto& sd = env.ships[103];
+    sd.state.has = OSM_HAS_ON | OSM_HAS_CREW_META;
+    sd.state.on = OSM_POWER_PLANT | OSM_LIFE_SUPPORT;
+    sd.state.ship_structure = static_cast<uint32_t>(npc::ShipStructure::Spaceship);
+    sd.state.crew_capacity = 8;
+
+    npc::ShipNav nav;
+    const auto* d0 = nav.getOrBuild(103, 1030, false, nullptr, 0.0);
+    CHECK(d0 != nullptr && d0->rooms.empty());
+    const uint32_t rev0 = d0 ? d0->revision : 0u;
+
+    const auto* d1 = nav.getOrBuild(103, 1030, false, nullptr, 1.0);
+    CHECK(d1 != nullptr && d1->rooms.empty());
+
+    // Rooms arrive mid-second; call at t=1.4 is throttled (<1.0s since t=1.0), call at t=2.0 rebuilds.
+    sd.rooms.push_back(makeRoom(1, "Bridge", -12, -12, 0, 12, 12, 10));
+    sd.rooms.push_back(makeRoom(2, "Engineering", 12, -12, 0, 36, 12, 10));
+    sd.edges.push_back(makeEdge(1, static_cast<uint32_t>(npc::WalkEdgeKind::Door), 1, 2, 12, 0, 0, 13, 0, 0));
+    sd.spots.push_back(makeSpot(1, OSM_SPOT_BERTH, 1, 0, 0, 0));
+    sd.spots.push_back(makeSpot(2, OSM_SPOT_WORK, 2, 24, 0, 0));
+
+    const auto* d_throttled = nav.getOrBuild(103, 1030, false, nullptr, 1.4);
+    CHECK(d_throttled != nullptr && d_throttled->rooms.empty());
+
+    const auto* d2 = nav.getOrBuild(103, 1030, false, nullptr, 2.0);
+    CHECK(d2 != nullptr);
+    CHECK(d2->rooms.size() == 2u);
+    CHECK(d2->revision > rev0);
+
+    // 2. OldPlan synthesized -> real rooms rebuild preserves actors in place and doesn't trim in view.
+    auto& s104 = env.ships[104];
+    s104.state = sd.state;
+    s104.state.crew_capacity = 6;
+    s104.use_old_plan_floors = true;
+    s104.old_plan_min[0] = -16.0f; s104.old_plan_min[1] = -16.0f;
+    s104.old_plan_max[0] =  16.0f; s104.old_plan_max[1] =  16.0f;
+    s104.old_plan_floor_z = 0.0f;
+    s104.old_plan_ceil_z = 10.0f;
+    const float bounds_hint[6] = { -16.0f, -16.0f, 0.0f, 16.0f, 16.0f, 10.0f };
+
+    const auto* synth = nav.getOrBuild(104, 1040, false, bounds_hint, 0.0);
+    CHECK(synth != nullptr && synth->is_old_plan && !synth->rooms.empty());
+
+    npc::IdentityStore ids;
+    npc::CrowdSim sim;
+    OsmPlayerView pv = {};
+    pv.size = sizeof(pv);
+    pv.parent_kind = OSM_FRAME_SHIP;
+    pv.parent_handle = 104u;
+    pv.pos[0] = 0.0f; pv.pos[1] = 0.0f; pv.pos[2] = 0.0f;
+    pv.look[0] = 0.0f; pv.look[1] = 1.0f; pv.look[2] = 0.0f;
+    sim.setPlayerView(pv);
+
+    sim.syncShip(104, *synth, s104.state, {}, ids, npc::Density::High, 0);
+    const uint32_t before_count = sim.shipActorCount(104);
+    CHECK(before_count >= 2u);
+    sim.debugPlaceShipActorInRoom(104, 0u, synth->rooms[0].room_id, 2.0f, 5.0f, 0.0f);
+    npc::ActorDebugState before_a0 = {};
+    CHECK(sim.debugGetShipActor(104, 0u, before_a0));
+
+    // Real rooms now arrive covering (2, 5, 0) in room 10, and crew capacity shrinks to 1 while actor 0 is in view.
+    s104.rooms.push_back(makeRoom(10, "Main Deck", -16, -16, 0, 16, 16, 10));
+    s104.spots.push_back(makeSpot(1, OSM_SPOT_WORK, 10, 0, 4, 0));
+    s104.state.crew_capacity = 1;
+    const auto* real_nav = nav.getOrBuild(104, 1040, false, bounds_hint, 1.5);
+    CHECK(real_nav != nullptr && !real_nav->is_old_plan && real_nav->rooms.size() == 1u);
+
+    sim.syncShip(104, *real_nav, s104.state, {}, ids, npc::Density::Low, 0);
+    // Late rebuild must NOT trim actors in view, and actor 0 keeps position + updates room_id to 10.
+    CHECK(sim.shipActorCount(104) == before_count);
+    npc::ActorDebugState after_a0 = {};
+    CHECK(sim.debugGetShipActor(104, 0u, after_a0));
+    CHECK(after_a0.actor_id == before_a0.actor_id);
+    CHECK(after_a0.room_id == 10u);
+    CHECK_NEAR(after_a0.px, 2.0f, 0.05f);
+    CHECK_NEAR(after_a0.py, 5.0f, 0.05f);
+
+    // 3. Late building interior nav: rooms appear on the 3rd look (t=2.0), throttled inside 1s.
+    npc::CityNav cnav;
+    CHECK(cnav.getOrBuildInteriorNav(77u, 0.0) == nullptr);
+    CHECK(cnav.getOrBuildInteriorNav(77u, 1.0) == nullptr);
+
+    env.world.bld_rooms[77u].push_back(makeRoom(1, "Lobby", -12, -12, 0, 12, 12, 10));
+    env.world.bld_rooms[77u].push_back(makeRoom(2, "Backroom", 12, -12, 0, 28, 12, 10));
+    // Throttled inside 1s window since t=1.0:
+    CHECK(cnav.getOrBuildInteriorNav(77u, 1.5) == nullptr);
+    // 3rd look at t=2.0 builds cleanly:
+    const auto* bnav = cnav.getOrBuildInteriorNav(77u, 2.0);
+    CHECK(bnav != nullptr);
+    CHECK(bnav->rooms.size() == 2u);
+    const uint32_t brev = bnav ? bnav->revision : 0u;
+    // Later edge + spot addition triggers clean rebuild after 1s:
+    env.world.bld_edges[77u].push_back(makeEdge(1, static_cast<uint32_t>(npc::WalkEdgeKind::Door), 1, 2, 12, 0, 0, 13, 0, 0));
+    env.world.bld_spots[77u].push_back(makeSpot(1, OSM_SPOT_WORK, 1, 0, 0, 0));
+    const auto* bnav2 = cnav.getOrBuildInteriorNav(77u, 3.1);
+    CHECK(bnav2 != nullptr);
+    CHECK(bnav2->revision > brev);
+    CHECK(bnav2->edges.size() == 1u);
+}
+
+void testBudgetedRoomGridAndSpawnReadiness() {
+    MockHostEnv env;
+    env.reset();
+
+    auto& sd = env.ships[105];
+    sd.state.has = OSM_HAS_ON | OSM_HAS_CREW_META;
+    sd.state.on = OSM_POWER_PLANT | OSM_LIFE_SUPPORT;
+    sd.state.ship_structure = static_cast<uint32_t>(npc::ShipStructure::Spaceship);
+    sd.state.crew_capacity = 9;
+    sd.use_custom_floor_height = true;
+    sd.custom_floor_height = 0.0f;
+
+    // Three 20x20 rooms at increasing distances from focus (0, 0, 0).
+    sd.rooms.push_back(makeRoom(1, "Near Hall",   -10, -10, 0,  10, 10, 10));
+    sd.rooms.push_back(makeRoom(2, "Mid Hall",     50, -10, 0,  70, 10, 10));
+    sd.rooms.push_back(makeRoom(3, "Far Hall",    130, -10, 0, 150, 10, 10));
+    sd.spots.push_back(makeSpot(1, OSM_SPOT_WORK, 1,   0, 0, 0));
+    sd.spots.push_back(makeSpot(2, OSM_SPOT_WORK, 2,  60, 0, 0));
+    sd.spots.push_back(makeSpot(3, OSM_SPOT_WORK, 3, 140, 0, 0));
+
+    npc::ShipNav nav;
+    nav.setBudgetedGrids(true);
+    const auto* d = nav.getOrBuild(105, 1050, false, nullptr, 0.0);
+    CHECK(d != nullptr && d->budgeted_grids);
+    CHECK(!npc::ShipNav::isRoomGridReady(*d, 1u));
+    CHECK(!npc::ShipNav::isRoomGridReady(*d, 2u));
+    CHECK(!npc::ShipNav::isRoomGridReady(*d, 3u));
+
+    npc::IdentityStore ids;
+    npc::CrowdSim sim;
+    // Before any grid is ready, no actors may spawn.
+    sim.syncShip(105, *d, sd.state, {}, ids, npc::Density::High, 0);
+    CHECK(sim.shipActorCount(105) == 0u);
+
+    const float focus[3] = { 0.0f, 0.0f, 0.0f };
+    // Advance small budgets (~10 floor samples per step) until nearest room (1) becomes ready; room 3 stays unready.
+    for (int step = 0; step < 64 && !npc::ShipNav::isRoomGridReady(*d, 1u); ++step) {
+        npc::WorkBudget b = npc::WorkBudget::units(600);
+        npc::ShipNav::advanceRoomGrids(*d, focus, b);
+    }
+    CHECK(npc::ShipNav::isRoomGridReady(*d, 1u));
+    CHECK(!npc::ShipNav::isRoomGridReady(*d, 3u));
+
+    // Syncing now must spawn actors ONLY in ready rooms (room 1, never unready room 3).
+    sim.syncShip(105, *d, sd.state, {}, ids, npc::Density::High, 0);
+    CHECK(sim.shipActorCount(105) >= 1u);
+    for (uint32_t i = 0; i < sim.shipActorCount(105); ++i) {
+        npc::ActorDebugState st = {};
+        CHECK(sim.debugGetShipActor(105, i, st));
+        CHECK(npc::ShipNav::isRoomGridReady(*d, st.room_id));
+        CHECK(st.room_id != 3u);
+    }
+
+    // Finish remaining room grids, then full crew spawns.
+    for (int step = 0; step < 256; ++step) {
+        npc::WorkBudget b = npc::WorkBudget::units(1200);
+        if (npc::ShipNav::advanceRoomGrids(*d, focus, b)) break;
+    }
+    CHECK(npc::ShipNav::isRoomGridReady(*d, 2u));
+    CHECK(npc::ShipNav::isRoomGridReady(*d, 3u));
+    sim.syncShip(105, *d, sd.state, {}, ids, npc::Density::High, 0);
+    CHECK(sim.shipActorCount(105) >= 3u);
+}
+
+void testCrewCountDesignTagParsing() {
+    MockHostEnv env;
+    env.reset();
+
+    auto& sd = env.ships[106];
+    sd.state.has = OSM_HAS_ON | OSM_HAS_CREW_META;
+    sd.state.on = OSM_POWER_PLANT | OSM_LIFE_SUPPORT;
+    sd.state.ship_structure = static_cast<uint32_t>(npc::ShipStructure::Spaceship);
+    sd.state.crew_capacity = 12;
+    sd.rooms.push_back(makeRoom(1, "Bridge", -10, -10, 0, 10, 10, 10));
+
+    // Canonical tag placed far outside any room AABB must still be parsed.
+    OsmTaggedPart tag = {};
+    tag.part = 900;
+    tag.min[0] = 500.0f; tag.min[1] = 500.0f; tag.min[2] = 500.0f;
+    tag.max[0] = 501.0f; tag.max[1] = 501.0f; tag.max[2] = 501.0f;
+    copyText(tag.group, sizeof(tag.group), "#osm1-x-immersive-npcs-crew-n0");
+    sd.tagged = { tag };
+
+    npc::ShipNav nav;
+    const auto* d0_ptr = nav.getOrBuild(106, 1060);
+    CHECK(d0_ptr != nullptr && d0_ptr->has_crew_count_tag && d0_ptr->crew_count_tag == 0u);
+    const npc::ShipNavData d0 = d0_ptr ? *d0_ptr : npc::ShipNavData{};
+
+    copyText(sd.tagged[0].group, sizeof(sd.tagged[0].group), "#osm1-x-immersive-npcs-crew-n7");
+    nav.invalidate(1060);
+    const auto* d7_ptr = nav.getOrBuild(106, 1060);
+    CHECK(d7_ptr != nullptr && d7_ptr->has_crew_count_tag && d7_ptr->crew_count_tag == 7u);
+    const npc::ShipNavData d7 = d7_ptr ? *d7_ptr : npc::ShipNavData{};
+
+    // Hand-typed shorthand & clamping at 120.
+    copyText(sd.tagged[0].group, sizeof(sd.tagged[0].group), "#osm1-x-immersive-npcs-crew-250");
+    nav.invalidate(1060);
+    const auto* dmax = nav.getOrBuild(106, 1060);
+    CHECK(dmax != nullptr && dmax->has_crew_count_tag && dmax->crew_count_tag == 120u);
+
+    npc::IdentityStore ids;
+    npc::CrowdSim sim;
+    sim.syncShip(106, d7, sd.state, {}, ids, npc::Density::Low, 0, static_cast<int32_t>(d7.crew_count_tag));
+    CHECK(sim.shipActorCount(106) == 7u);
+    sim.syncShip(106, d0, sd.state, {}, ids, npc::Density::High, 0, static_cast<int32_t>(d0.crew_count_tag));
+    CHECK(sim.shipActorCount(106) == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -2525,6 +2738,9 @@ int main() {
     testHiddenLiftActorDoesNotShiftOutfitsOrIds();
     testNestedTransporterRoomDoesNotPoisonOuterRing();
     testPersonalSpaceSeparatesCrowdedNpcs();
+    testLateShipAndBuildingNavRebuild();
+    testBudgetedRoomGridAndSpawnReadiness();
+    testCrewCountDesignTagParsing();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "nav_and_sim_test: %d failure(s)\n", g_failures);

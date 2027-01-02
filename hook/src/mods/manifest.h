@@ -80,12 +80,14 @@ struct Manifest
     QString native;      // Windows DLL, empty for null / asset packs
     QString nativeLinux; // Linux .so, empty for null / omitted
     QString preview;     // empty for none
+    QString wasm;        // portable WebAssembly binary, empty for null / omitted
     QVector<Option> options;
     QVector<Mixin> mixins;
     QStringList runtimeHiddenPrefixes; // API 1.3 objects[].tag.prefix with runtime_hidden: true
     QHash<QString, QByteArray> files; // name to sha256, in lower-case hex
 
     bool isAssets() const { return kind == QLatin1String("assets"); }
+    QString wasmBinary() const { return !wasm.isEmpty() ? wasm : preview; }
 };
 
 constexpr int kMostManifestBytes = 256 * 1024;

@@ -304,8 +304,8 @@ const KnownBuild kBuilds[] = {
          0x1636430, 0x163634c, 0x1636338, 0x16362fe, 0x1636306},
     },
     {
-        "e363171b389cac03f83eb208b839e076", 0u, "OpenShores 2.0.9.1 Linux x86_64",
-        // Verified against OpenShores 2.0.9.1 ELF (ba9aed75302ada88c939d7b7730de68d6613ea6f).
+        "e363171b389cac03f83eb208b839e076", 0u, "OpenShores 2.0.9.6 Linux x86_64",
+        // Verified against OpenShores 2.0.9.6 ELF (ba9aed75302ada88c939d7b7730de68d6613ea6f; matches hook/src/core/builds.cpp:30).
         0x748, 0x750,
         {}, {}, {}, {}, {},
         {0x4d0, 0xf0, 0x8c},
@@ -313,10 +313,20 @@ const KnownBuild kBuilds[] = {
         true,
         {0, {}, {}, 0, {}, {}, 0, 0xb0, 0x40, 0x30, 0x28, 15, 0, 0, 0, 0, 0},
         "ba9aed75302ada88c939d7b7730de68d6613ea6f",
+        // waylandMouse: measured on OpenShores 2.0.9.6 Linux x86_64 (ba9aed75...) via objdump -d.
+        // AuRawMouse::{IsActive,Take}, s_Raw{Active,X,Y}, AuDesignerView::{GrabMouse,ReleaseMouse,SetCursor},
+        // gp_AuGlobal, AuApp::IsSceneConnected, DaAtom::IsInTransition, ProcessControls() [clone .part.0],
+        // and AuDesignerView offsets: m_bFreeMouse +0x49, m_MouseGrabbed +0xfd, m_SceneRendered +0x17c,
+        // m_ControlLock +0x9b0, m_MouseVecAtom +0xa5c.
+        {0xab6fe0, 0xab6ff0, 0x31d0358, 0x31d0360, 0x31d035c,
+         0xa469e0, 0xa46a10, 0xa89200, 0xa89324, 0x32cb0f8,
+         0xf6c4a0, 0x16147a0,
+         0xa74d60, 0xa74e78, 0xa74dba,
+         0x49, 0xfd, 0x17c, 0x9b0, 0xa5c},
     },
     {
-        "de5ba6336e2b115dc7394c1950f6223f", 0u, "OpenShores 2.0.9.6 Linux x86_64",
-        // OpenShores 2.0.9.6 Linux x86_64 (f8266591c6b08ebd974ebab40949342381c9b7f2); targets resolved by ELF symbol.
+        "de5ba6336e2b115dc7394c1950f6223f", 0u, "OpenShores 2.0.9.1 Linux x86_64 (alt)",
+        // OpenShores 2.0.9.1 Linux x86_64 (f8266591c6b08ebd974ebab40949342381c9b7f2; matches hook/src/core/builds.cpp:47).
         0x748, 0x750,
         {}, {}, {}, {}, {},
         {0x4d0, 0xf0, 0x8c},
@@ -324,6 +334,7 @@ const KnownBuild kBuilds[] = {
         true,
         {0, {}, {}, 0, {}, {}, 0, 0xb0, 0x40, 0x30, 0x28, 15, 0, 0, 0, 0, 0},
         "f8266591c6b08ebd974ebab40949342381c9b7f2",
+        {}, // waylandMouse: not measured for this build yet
     },
 };
 

@@ -820,7 +820,7 @@ TEST(api13_lifecycle_wiring_hidden_owner_routing_world_audio_and_anchors)
     loader.playerInput()->setInteractPromptOffsetsForTest(int(offsetof(MockPromptView, lock)),
                                                           int(offsetof(MockPromptView, prompt)));
     loader.playerInput()->installEventFilterOn(&watched);
-    loader.playerInput()->onUpdateInteract(&view, nullptr, nullptr, nullptr, 0u, false, nullptr, 0);
+    loader.playerInput()->onRenderInteractPrompt(&view);
 
     loader.npcHud()->setPrompt(QStringLiteral("ui-owner-a"), 77u, QStringLiteral("E"), QStringLiteral("Talk"));
     CHECK(sendTestKey(&watched, Qt::Key_E));
@@ -929,15 +929,17 @@ TEST(api13_lifecycle_wiring_hidden_owner_routing_world_audio_and_anchors)
     CHECK(hostC.table()->actors_submit(hostC.table()->self, OSM_FRAME_SHIP, 3u, &otherInst, sizeof(otherInst), 1u) == 1u);
     CHECK(hud.speechBubble(mA.id, 91u, QStringLiteral("Anchored"), 4.f, 0u) != 0u);
     const auto bubbles = hud.liveBubbles();
+    // Human proxy archetype defaults to headPivot[2] = 4.6, bodyScale = 1.0 -> head-top lift = 4.6 + 1.4 = 6.0.
+    const float expectedHeadTop = 6.0f;
     CHECK(bubbles.size() == 1 && bubbles[0].hasPos &&
           std::fabs(bubbles[0].pos[0] - 5.f) < 1e-4f &&
           std::fabs(bubbles[0].pos[1] - 6.f) < 1e-4f &&
-          std::fabs(bubbles[0].pos[2] - 7.f) < 1e-4f);
+          std::fabs(bubbles[0].pos[2] - (7.f + expectedHeadTop)) < 1e-4f);
 
     // 6. Loader::stop clears runtimeHiddenPrefixes, PlayerInput binding (no re-install on later prompt), and hooks.
     loader.stop();
     CHECK(ship::runtimeHiddenPrefixes().isEmpty());
-    loader.playerInput()->onUpdateInteract(&view, nullptr, nullptr, nullptr, 0u, false, nullptr, 0);
+    loader.playerInput()->onRenderInteractPrompt(&view);
     CHECK(!sendTestKey(&watched, Qt::Key_E));
     CHECK(g_ownerEventsA.size() == 6 && g_ownerEventsB.isEmpty());
 }

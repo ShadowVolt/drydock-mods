@@ -47,6 +47,7 @@ class DaSc;
 namespace mods {
 
 struct DisplayDef;
+class WasmMod;
 
 struct Settings
 {
@@ -86,6 +87,9 @@ public:
     // Invokes OsmMod.ship_draw for visible/aboard non-cloaked ships (even with zero #osd1- tags).
     void shipDraw(OsmShip ship, double now, bool aboard = true, bool cloakedExternal = false);
 
+    // What has to go on with time, whether or not a ship is in view: voices, music, particles, ships that are gone. Any number of times a frame.
+    void tick();
+
     // Invokes OsmMod.world_tick once per world render frame even when no ship is in view.
     void worldTick(double now);
 
@@ -111,6 +115,9 @@ public:
 
     core::Mixins* mixins() const;
     QStringList running() const;
+    // For the log: does a running mod draw actors, and how many are in the last batches for a frame.
+    bool drawsActors() const;
+    uint32_t submittedTo(uint32_t frameKind, uint32_t frameHandle) const;
     OsmShip shipHandle(const DaSc* ship) const;
     double nowSec() const;
     ship::Ships* ships() const { return m_ships.get(); }
@@ -137,6 +144,7 @@ private:
         Signed isSigned = Signed::No;
         QString signerLabel;
         OsmMod calls = {};
+        std::unique_ptr<WasmMod> wasm;
         std::unique_ptr<Host> host;
         QElapsedTimer since;
         bool isOut = false;
@@ -174,6 +182,7 @@ private:
     };
 
     template <class F> void call(Running& mod, F&& f);
+    template <class F> void callWasm(Running& mod, F&& f);
     void stopModResources(const QString& id);
 
     void readFolder();
@@ -230,6 +239,7 @@ private:
     QHash<OsmShip, OnShip> m_open;
     QHash<OsmBuilding, OnShip> m_openBuildings;
     QHash<QString, QHash<OsmShip, ShipDrawPace>> m_shipDrawPace;
+    QHash<QString, QHash<OsmBuilding, double>> m_buildingDrawNext;
     QSet<uint32_t> m_loggedMany;
     QSet<QString> m_runtimeHiddenPrefixes;
     uint32_t m_hiddenGen = 0;

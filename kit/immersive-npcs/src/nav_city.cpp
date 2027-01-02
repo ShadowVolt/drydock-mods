@@ -574,6 +574,7 @@ void CityNav::clear() {
     m_domainIndex.clear();
     m_links.clear();
     m_interiorCache.clear();
+    m_interiorMeta.clear();
 }
 
 const DomainGrid* CityNav::findDomainLocked(const NavDomainKey& key) const {
@@ -875,7 +876,9 @@ uint32_t CityNav::classifySettlement(const OsmCityInfo& info,
 }
 
 bool CityNav::isWeatherHazard(const OsmCityInfo& info) {
-    return info.wx_condition >= 2u || info.hazard_kind != 0u;
+    // AuWxProfile::CONDITION: storm, hail, blizzard, dust and ash. Life goes on in rain, snow, fog and ice haze.
+    const uint32_t wx = info.wx_condition;
+    return wx == 3u || wx == 4u || wx == 5u || wx == 7u || wx == 8u || info.hazard_kind != 0u;
 }
 
 bool CityNav::isNight(const OsmCityInfo& info) {
@@ -1173,16 +1176,41 @@ bool CityNav::nearestBoundaryCell(const DomainGrid& grid,
     return false;
 }
 
-const ShipNavData* CityNav::getOrBuildInteriorNav(OsmBuilding building) {
+const ShipNavData* CityNav::getOrBuildInteriorNav(OsmBuilding building, double now_s) {
     if (building == 0u) return nullptr;
+
     const auto it = m_interiorCache.find(building);
-    if (it != m_interiorCache.end()) {
-        return it->second.rooms.empty() ? nullptr : &it->second;
+    InteriorMeta& meta = m_interiorMeta[building];
+    if (meta.probed && now_s >= 0.0 && now_s >= meta.last_probe_s && (now_s - meta.last_probe_s) < 1.0) {
+        return (it != m_interiorCache.end() && !it->second.rooms.empty()) ? &it->second : nullptr;
     }
 
 #if !defined(__wasm__)
     if (!osm_host) return nullptr;
 #endif
+
+    const uint32_t rc = std::min<uint32_t>(osm_building_walk_rooms(building, nullptr, sizeof(OsmWalkRoom), 0), ShipNav::kMaxRooms);
+    const uint32_t ec = std::min<uint32_t>(osm_building_walk_edges(building, nullptr, sizeof(OsmWalkEdge), 0), ShipNav::kMaxEdges);
+    const uint32_t sc = std::min<uint32_t>(osm_building_walk_spots(building, nullptr, sizeof(OsmWalkSpot), 0), ShipNav::kMaxSpots);
+    const uint32_t tc = std::min<uint32_t>(osm_building_parts_tagged(building, kNpcMarkerPrefix, nullptr, sizeof(OsmTaggedPart), 0), ShipNav::kMaxTagged);
+
+    meta.probed = true;
+    if (now_s >= 0.0) meta.last_probe_s = now_s;
+
+    if (it != m_interiorCache.end() &&
+        rc == meta.raw_rooms && ec == meta.raw_edges && sc == meta.raw_spots && tc == meta.raw_tagged) {
+        return it->second.rooms.empty() ? nullptr : &it->second;
+    }
+
+    meta.raw_rooms = rc;
+    meta.raw_edges = ec;
+    meta.raw_spots = sc;
+    meta.raw_tagged = tc;
+
+    if (rc == 0u) {
+        if (it != m_interiorCache.end()) m_interiorCache.erase(it);
+        return nullptr;
+    }
 
     std::vector<OsmWalkRoom> raw_rooms;
     std::vector<OsmWalkEdge> raw_edges;
@@ -1197,6 +1225,9 @@ const ShipNavData* CityNav::getOrBuildInteriorNav(OsmBuilding building) {
     boundedBuildingTaggedParts(building, raw_tagged);
 
     ShipNavData built = ShipNav::buildFromRaw(building, 0u, raw_rooms, raw_edges, raw_spots, raw_tagged);
+    if (it != m_interiorCache.end()) {
+        built.revision = it->second.revision + 1u;
+    }
     auto res = m_interiorCache.insert_or_assign(building, std::move(built));
     return &res.first->second;
 }

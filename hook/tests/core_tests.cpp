@@ -351,6 +351,10 @@ TEST(the_tool_reads_instructions_as_the_hook_does)
 
 TEST(fingerprints_of_the_clients)
 {
+    if (qgetenv("CLIENT_COPIES").trimmed().isEmpty()) {
+        std::printf("SKIP fingerprints_of_the_clients: CLIENT_COPIES unset\n");
+        return;
+    }
     const char* const names[] = {"_ZNK8DaVessel14AlertConditionEv", "_ZN4DaSc17SetAlertConditionEN5AuDef15ALERT_CONDITIONE", game::kRenderLast, game::kLockDesign,
                                  game::kPartWrite, game::kHighestPartId, game::kMatrix, game::kCloakLook};
     QStringList perClient[2];

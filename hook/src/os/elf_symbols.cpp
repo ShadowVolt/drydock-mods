@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: MIT
 #include "elf_symbols.h"
 
+#include <QByteArray>
+#include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 
 #include <cstring>
+#include <memory>
 
 #if defined(__linux__)
 #include <elf.h>
@@ -24,23 +31,30 @@ int baseCallback(struct dl_phdr_info* info, size_t /*size*/, void* data)
     return 0;
 }
 
-template <class T> bool readPod(const QByteArray& bytes, size_t off, T* out)
+bool readAt(QFile& f, qint64 offset, void* out, qint64 bytes)
 {
-    if (off > static_cast<size_t>(bytes.size()) || sizeof(T) > static_cast<size_t>(bytes.size()) - off)
+    if (offset < 0 || bytes < 0 || !f.seek(offset))
         return false;
-    std::memcpy(out, bytes.constData() + off, sizeof(T));
-    return true;
+    return f.read(static_cast<char*>(out), bytes) == bytes;
 }
 
-bool isValidElf64(const QByteArray& data, Elf64_Ehdr* ehdr)
+QByteArray readSlice(QFile& f, qint64 offset, qint64 bytes, qint64 fileSize)
 {
-    if (!readPod(data, 0, ehdr))
+    if (offset < 0 || bytes <= 0 || offset > fileSize || bytes > fileSize - offset || bytes > (256ll * 1024ll * 1024ll))
+        return {};
+    if (!f.seek(offset))
+        return {};
+    QByteArray out = f.read(bytes);
+    return out.size() == bytes ? out : QByteArray();
+}
+
+bool isValidElf64Header(const Elf64_Ehdr& ehdr)
+{
+    if (std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0)
         return false;
-    if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0)
+    if (ehdr.e_ident[EI_CLASS] != ELFCLASS64 || ehdr.e_ident[EI_DATA] != ELFDATA2LSB)
         return false;
-    if (ehdr->e_ident[EI_CLASS] != ELFCLASS64 || ehdr->e_ident[EI_DATA] != ELFDATA2LSB)
-        return false;
-    if (ehdr->e_shentsize < sizeof(Elf64_Shdr) || ehdr->e_shnum == 0)
+    if (ehdr.e_shentsize < sizeof(Elf64_Shdr) || ehdr.e_shnum == 0)
         return false;
     return true;
 }
@@ -66,6 +80,7 @@ bool parseNoteBuildId(const char* ptr, size_t size, QString* outHex)
     }
     return false;
 }
+
 bool containsCold(const char* name, size_t len)
 {
     static constexpr const char kCold[] = ".cold";
@@ -79,44 +94,165 @@ bool containsCold(const char* name, size_t len)
     return false;
 }
 
-bool findInSymSection(const QByteArray& data, const Elf64_Ehdr& ehdr, const Elf64_Shdr& symSh,
-                      const char* mangledName, size_t wantedLen, SymbolInfo* out)
+struct CachedElf
 {
-    const size_t total = static_cast<size_t>(data.size());
+    qint64 fileSize = -1;
+    qint64 mtimeMs = 0;
+    bool valid = false;
+    bool isPie = false;
+    bool hasBuildId = false;
+    QString buildId;
+    QHash<QByteArray, SymbolInfo> symbols;
+};
+
+struct ElfCache
+{
+    QMutex lock;
+    QHash<QString, std::shared_ptr<CachedElf>> entries;
+    uint64_t loadCount = 0;
+};
+
+ElfCache& elfCache()
+{
+    static ElfCache cache;
+    return cache;
+}
+
+void indexSymSection(QFile& f, qint64 fileSize, const QByteArray& shTable, const Elf64_Ehdr& ehdr,
+                     const Elf64_Shdr& symSh, QHash<QByteArray, SymbolInfo>* symbols)
+{
     if (symSh.sh_entsize < sizeof(Elf64_Sym) || symSh.sh_link >= ehdr.e_shnum)
-        return false;
-    if (symSh.sh_offset > total || symSh.sh_size > total - symSh.sh_offset)
-        return false;
-
+        return;
     Elf64_Shdr strSh = {};
-    if (!readPod(data, size_t(ehdr.e_shoff) + size_t(symSh.sh_link) * ehdr.e_shentsize, &strSh))
-        return false;
-    if (strSh.sh_offset > total || strSh.sh_size > total - strSh.sh_offset)
-        return false;
+    const size_t strHdrOff = size_t(symSh.sh_link) * size_t(ehdr.e_shentsize);
+    if (strHdrOff + sizeof(Elf64_Shdr) > size_t(shTable.size()))
+        return;
+    std::memcpy(&strSh, shTable.constData() + strHdrOff, sizeof(strSh));
 
-    const char* strTab = data.constData() + strSh.sh_offset;
-    const size_t strSize = size_t(strSh.sh_size);
+    const QByteArray symBytes = readSlice(f, qint64(symSh.sh_offset), qint64(symSh.sh_size), fileSize);
+    const QByteArray strBytes = readSlice(f, qint64(strSh.sh_offset), qint64(strSh.sh_size), fileSize);
+    if (symBytes.isEmpty() || strBytes.isEmpty())
+        return;
+
+    const char* strTab = strBytes.constData();
+    const size_t strSize = size_t(strBytes.size());
     const size_t symCount = size_t(symSh.sh_size / symSh.sh_entsize);
+    symbols->reserve(symbols->size() + int(symCount));
 
     for (size_t i = 0; i < symCount; ++i) {
-        Elf64_Sym sym = {};
-        if (!readPod(data, size_t(symSh.sh_offset) + i * symSh.sh_entsize, &sym))
+        const size_t symOff = i * size_t(symSh.sh_entsize);
+        if (symOff + sizeof(Elf64_Sym) > size_t(symBytes.size()))
             break;
+        Elf64_Sym sym = {};
+        std::memcpy(&sym, symBytes.constData() + symOff, sizeof(sym));
         if (sym.st_value == 0 || sym.st_shndx == SHN_UNDEF || sym.st_name >= strSize)
             continue;
         const char* name = strTab + sym.st_name;
         const size_t maxLen = strSize - size_t(sym.st_name);
         const size_t nameLen = strnlen(name, maxLen);
-        // Ignore GCC cold-path split clones (.cold, .cold.0, etc.).
-        if (containsCold(name, nameLen))
+        if (nameLen == 0 || containsCold(name, nameLen))
             continue;
-        if (nameLen == wantedLen && std::memcmp(name, mangledName, wantedLen) == 0) {
-            out->addr = static_cast<uintptr_t>(sym.st_value);
-            out->size = static_cast<size_t>(sym.st_size);
-            return true;
+        const QByteArray key(name, int(nameLen));
+        if (!symbols->contains(key))
+            symbols->insert(key, {static_cast<uintptr_t>(sym.st_value), static_cast<size_t>(sym.st_size)});
+    }
+}
+
+std::shared_ptr<CachedElf> loadElf(const QString& exePath, qint64 fileSize, qint64 mtimeMs)
+{
+    auto entry = std::make_shared<CachedElf>();
+    entry->fileSize = fileSize;
+    entry->mtimeMs = mtimeMs;
+
+    QFile f(exePath);
+    if (!f.open(QIODevice::ReadOnly))
+        return entry;
+    const qint64 totalSize = f.size();
+    entry->fileSize = totalSize;
+
+    Elf64_Ehdr ehdr = {};
+    if (!readAt(f, 0, &ehdr, sizeof(ehdr)) || !isValidElf64Header(ehdr))
+        return entry;
+
+    const qint64 shBytes = qint64(ehdr.e_shnum) * qint64(ehdr.e_shentsize);
+    const QByteArray shTable = readSlice(f, qint64(ehdr.e_shoff), shBytes, totalSize);
+    if (shTable.isEmpty())
+        return entry;
+
+    entry->valid = true;
+    entry->isPie = (ehdr.e_type == ET_DYN);
+
+    for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
+        Elf64_Shdr sh = {};
+        std::memcpy(&sh, shTable.constData() + size_t(i) * size_t(ehdr.e_shentsize), sizeof(sh));
+        if (sh.sh_type != SHT_NOTE || sh.sh_size == 0)
+            continue;
+        const QByteArray note = readSlice(f, qint64(sh.sh_offset), qint64(sh.sh_size), totalSize);
+        if (!note.isEmpty() && parseNoteBuildId(note.constData(), size_t(note.size()), &entry->buildId)) {
+            entry->hasBuildId = true;
+            break;
         }
     }
-    return false;
+    if (!entry->hasBuildId && ehdr.e_phentsize >= sizeof(Elf64_Phdr) && ehdr.e_phnum > 0) {
+        const qint64 phBytes = qint64(ehdr.e_phnum) * qint64(ehdr.e_phentsize);
+        const QByteArray phTable = readSlice(f, qint64(ehdr.e_phoff), phBytes, totalSize);
+        if (!phTable.isEmpty()) {
+            for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
+                Elf64_Phdr ph = {};
+                std::memcpy(&ph, phTable.constData() + size_t(i) * size_t(ehdr.e_phentsize), sizeof(ph));
+                if (ph.p_type != PT_NOTE || ph.p_filesz == 0)
+                    continue;
+                const QByteArray note = readSlice(f, qint64(ph.p_offset), qint64(ph.p_filesz), totalSize);
+                if (!note.isEmpty() && parseNoteBuildId(note.constData(), size_t(note.size()), &entry->buildId)) {
+                    entry->hasBuildId = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // SHT_SYMTAB takes precedence over SHT_DYNSYM, preserving prior lookup semantics.
+    const uint32_t kinds[2] = {SHT_SYMTAB, SHT_DYNSYM};
+    for (uint32_t kind : kinds) {
+        for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
+            Elf64_Shdr sh = {};
+            std::memcpy(&sh, shTable.constData() + size_t(i) * size_t(ehdr.e_shentsize), sizeof(sh));
+            if (sh.sh_type != kind)
+                continue;
+            indexSymSection(f, totalSize, shTable, ehdr, sh, &entry->symbols);
+        }
+    }
+
+    return entry;
+}
+
+std::shared_ptr<CachedElf> getCachedElf(const QString& exePath)
+{
+    ElfCache& cache = elfCache();
+    const bool isSelf = (exePath == QLatin1String("/proc/self/exe"));
+    if (isSelf) {
+        QMutexLocker locked(&cache.lock);
+        const auto it = cache.entries.constFind(exePath);
+        if (it != cache.entries.constEnd() && it.value())
+            return it.value();
+    }
+
+    const QFileInfo fi(exePath);
+    const qint64 size = fi.exists() ? fi.size() : -1;
+    const qint64 mtimeMs = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : 0;
+
+    if (!isSelf) {
+        QMutexLocker locked(&cache.lock);
+        const auto it = cache.entries.constFind(exePath);
+        if (it != cache.entries.constEnd() && it.value() && it.value()->fileSize == size && it.value()->mtimeMs == mtimeMs)
+            return it.value();
+    }
+
+    std::shared_ptr<CachedElf> loaded = loadElf(exePath, size, mtimeMs);
+    QMutexLocker locked(&cache.lock);
+    ++cache.loadCount;
+    cache.entries.insert(exePath, loaded);
+    return loaded;
 }
 #endif
 
@@ -138,48 +274,12 @@ bool readBuildId(const QString& exePath, QString* buildIdHex)
     if (buildIdHex)
         buildIdHex->clear();
 #if defined(__linux__)
-    QFile f(exePath);
-    if (!f.open(QIODevice::ReadOnly))
+    const std::shared_ptr<CachedElf> entry = getCachedElf(exePath);
+    if (!entry || !entry->valid || !entry->hasBuildId)
         return false;
-    const QByteArray data = f.readAll();
-    Elf64_Ehdr ehdr = {};
-    if (!isValidElf64(data, &ehdr))
-        return false;
-
-    const size_t total = static_cast<size_t>(data.size());
-    for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
-        Elf64_Shdr sh = {};
-        if (!readPod(data, size_t(ehdr.e_shoff) + size_t(i) * ehdr.e_shentsize, &sh))
-            return false;
-        if (sh.sh_type != SHT_NOTE)
-            continue;
-        if (sh.sh_offset > total || sh.sh_size > total - sh.sh_offset)
-            continue;
-        QString found;
-        if (parseNoteBuildId(data.constData() + sh.sh_offset, size_t(sh.sh_size), &found)) {
-            if (buildIdHex)
-                *buildIdHex = found;
-            return true;
-        }
-    }
-    if (ehdr.e_phentsize >= sizeof(Elf64_Phdr)) {
-        for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
-            Elf64_Phdr ph = {};
-            if (!readPod(data, size_t(ehdr.e_phoff) + size_t(i) * ehdr.e_phentsize, &ph))
-                return false;
-            if (ph.p_type != PT_NOTE)
-                continue;
-            if (ph.p_offset > total || ph.p_filesz > total - ph.p_offset)
-                continue;
-            QString found;
-            if (parseNoteBuildId(data.constData() + ph.p_offset, size_t(ph.p_filesz), &found)) {
-                if (buildIdHex)
-                    *buildIdHex = found;
-                return true;
-            }
-        }
-    }
-    return false;
+    if (buildIdHex)
+        *buildIdHex = entry->buildId;
+    return true;
 #else
     Q_UNUSED(exePath);
     return false;
@@ -193,40 +293,18 @@ bool findSymbolInfo(const QString& exePath, const char* mangledName, SymbolInfo*
 #if defined(__linux__)
     if (!mangledName || !mangledName[0] || !out)
         return false;
-    QFile f(exePath);
-    if (!f.open(QIODevice::ReadOnly))
-        return false;
-    const QByteArray data = f.readAll();
-    Elf64_Ehdr ehdr = {};
-    if (!isValidElf64(data, &ehdr))
+    const std::shared_ptr<CachedElf> entry = getCachedElf(exePath);
+    if (!entry || !entry->valid)
         return false;
 
-    const size_t wantedLen = std::strlen(mangledName);
-    const uint32_t kinds[2] = {SHT_SYMTAB, SHT_DYNSYM};
-    SymbolInfo found;
-    bool ok = false;
-    for (uint32_t kind : kinds) {
-        for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
-            Elf64_Shdr sh = {};
-            if (!readPod(data, size_t(ehdr.e_shoff) + size_t(i) * ehdr.e_shentsize, &sh))
-                return false;
-            if (sh.sh_type != kind)
-                continue;
-            if (findInSymSection(data, ehdr, sh, mangledName, wantedLen, &found)) {
-                ok = true;
-                break;
-            }
-        }
-        if (ok)
-            break;
-    }
-    if (!ok)
+    const QByteArray key = QByteArray::fromRawData(mangledName, int(std::strlen(mangledName)));
+    const auto it = entry->symbols.constFind(key);
+    if (it == entry->symbols.constEnd())
         return false;
 
-    const bool isPie = ehdr.e_type == ET_DYN;
-    const uintptr_t base = (isPie && exePath == QLatin1String("/proc/self/exe")) ? mainExeBase() : 0;
-    out->addr = base + found.addr;
-    out->size = found.size;
+    const uintptr_t base = (entry->isPie && exePath == QLatin1String("/proc/self/exe")) ? mainExeBase() : 0;
+    out->addr = base + it->addr;
+    out->size = it->size;
     return true;
 #else
     Q_UNUSED(exePath);
@@ -239,6 +317,27 @@ uintptr_t findSymbol(const QString& exePath, const char* mangledName)
 {
     SymbolInfo info;
     return findSymbolInfo(exePath, mangledName, &info) ? info.addr : 0;
+}
+
+void clearCache()
+{
+#if defined(__linux__)
+    ElfCache& cache = elfCache();
+    QMutexLocker locked(&cache.lock);
+    cache.entries.clear();
+    cache.loadCount = 0;
+#endif
+}
+
+uint64_t cacheLoadCountForTest()
+{
+#if defined(__linux__)
+    ElfCache& cache = elfCache();
+    QMutexLocker locked(&cache.lock);
+    return cache.loadCount;
+#else
+    return 0;
+#endif
 }
 
 } // namespace elf

@@ -21,6 +21,8 @@ public:
     static constexpr float kDefaultChatterGain = 0.28f;
     static constexpr float kDefaultStepGain = 0.20f;
 
+    static constexpr float kPlazaMoveRestartFt = 80.0f;
+
     void init(const char* pack_id);
     void setEnabled(bool enabled);
     bool isEnabled() const { return m_enabled; }
@@ -92,6 +94,8 @@ private:
     uint32_t m_bedFrameHandle = 0;
     uint32_t m_bedVoice = 0;
     float m_bedGain = 0.0f;
+    float m_bedPos[3] = { 0.0f, 0.0f, 0.0f };
+    bool m_hasBedPos = false;
 
     uint32_t m_nextSeq = 1;
     uint32_t m_chatterCursor = 0;

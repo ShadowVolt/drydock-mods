@@ -697,6 +697,71 @@ void testEmpireNameListPriorityAndFallback() {
     g_env.empire_name.clear();
 }
 
+void testMultiSpeciesParsingAndPicking() {
+    // Single species unchanged.
+    const auto single = npc::parseWeightedSpecies("Human");
+    CHECK(single.size() == 1u);
+    CHECK_EQ_STR(single[0].name, "Human");
+    CHECK(single[0].weight == 1u);
+    CHECK_EQ_STR(npc::pickWeightedSpecies(single, 0ull), "Human");
+    CHECK_EQ_STR(npc::pickWeightedSpecies(single, 999ull), "Human");
+
+    // Weighted multi-species.
+    const auto weighted = npc::parseWeightedSpecies("Kethari=65;Valkyn=35");
+    CHECK(weighted.size() == 2u);
+    CHECK_EQ_STR(weighted[0].name, "Kethari");
+    CHECK(weighted[0].weight == 65u);
+    CHECK_EQ_STR(weighted[1].name, "Valkyn");
+    CHECK(weighted[1].weight == 35u);
+
+    // Equal weights when omitted.
+    const auto equal = npc::parseWeightedSpecies("A;B");
+    CHECK(equal.size() == 2u);
+    CHECK_EQ_STR(equal[0].name, "A");
+    CHECK(equal[0].weight == 1u);
+    CHECK_EQ_STR(equal[1].name, "B");
+    CHECK(equal[1].weight == 1u);
+
+    // Whitespace, empty entries, multiple '=', invalid/zero/out-of-range weights.
+    const auto messy = npc::parseWeightedSpecies("  Alpha = 40 ; ; Beta=foo ; Gamma=bar=25 ; Delta=0 ; Epsilon=10001 ; =50 ");
+    CHECK(messy.size() == 5u);
+    CHECK_EQ_STR(messy[0].name, "Alpha");
+    CHECK(messy[0].weight == 40u);
+    CHECK_EQ_STR(messy[1].name, "Beta=foo");
+    CHECK(messy[1].weight == 1u);
+    CHECK_EQ_STR(messy[2].name, "Gamma=bar");
+    CHECK(messy[2].weight == 25u);
+    CHECK_EQ_STR(messy[3].name, "Delta=0");
+    CHECK(messy[3].weight == 1u);
+    CHECK_EQ_STR(messy[4].name, "Epsilon=10001");
+    CHECK(messy[4].weight == 1u);
+
+    CHECK(npc::parseWeightedSpecies("").empty());
+    CHECK(npc::parseWeightedSpecies("  ;  ; ").empty());
+    CHECK_EQ_STR(npc::pickWeightedSpecies({}, 42ull), "");
+
+    // Distribution across sequential IDs is smooth and roughly matches 65/35 and 50/50.
+    uint32_t k_count = 0u, v_count = 0u;
+    for (uint32_t i = 0u; i < 2000u; ++i) {
+        const std::string sp = npc::pickWeightedSpecies(weighted, 0xC1710000ull ^ static_cast<uint64_t>(i));
+        if (sp == "Kethari") ++k_count;
+        else if (sp == "Valkyn") ++v_count;
+        else CHECK(false);
+    }
+    CHECK(k_count >= 1150u && k_count <= 1450u);
+    CHECK(v_count >= 550u && v_count <= 850u);
+
+    uint32_t a_count = 0u, b_count = 0u;
+    for (uint32_t i = 0u; i < 1000u; ++i) {
+        const std::string sp = npc::pickWeightedSpecies(equal, 100ull ^ static_cast<uint64_t>(i));
+        if (sp == "A") ++a_count;
+        else if (sp == "B") ++b_count;
+        else CHECK(false);
+    }
+    CHECK(a_count >= 420u && a_count <= 580u);
+    CHECK(b_count >= 420u && b_count <= 580u);
+}
+
 } // namespace
 
 // Define osm_host for static inline wrappers in api/osm.h.
@@ -711,6 +776,7 @@ int main() {
     testPackTieBreakById();
     testSequenceClampAtUint64MaxMinusOne();
     testEmpireNameListPriorityAndFallback();
+    testMultiSpeciesParsingAndPicking();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED with %d error(s)\n", g_failures);

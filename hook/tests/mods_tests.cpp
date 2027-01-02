@@ -279,6 +279,8 @@ TEST(signature_yes_no_broken)
     const auto brokenBy = [&](const char* file, int at, const char* says) {
         const QString path = mod.filePath(QLatin1String(file));
         const QByteArray was = readFile(path);
+        if (at < 0 || was.size() <= at)
+            return false;
         QByteArray now = was;
         now[at] = char(now[at] ^ 1);
         writeFile(path, now);
@@ -286,15 +288,25 @@ TEST(signature_yes_no_broken)
         writeFile(path, was);
         return isBroken;
     };
-    CHECK(brokenBy("good.dll", 1000, "good.dll"));
+#ifdef __linux__
+    const char* const nativeBin = "good.so";
+#else
+    const char* const nativeBin = "good.dll";
+#endif
+    const QString nativePath = mod.filePath(QLatin1String(nativeBin));
+    CHECK(QFile::exists(nativePath) && readFile(nativePath).size() > 1000);
+    CHECK(brokenBy(nativeBin, 1000, nativeBin));
     CHECK(brokenBy("mod.json", 20, "mod.json"));
     CHECK(brokenBy("mod.sig", 5, "signature"));
     writeFile(mod.filePath(QStringLiteral("extra.dll")), "x");
     CHECK(checkMod(mod, key, &why) == Signed::Broken && why.contains(QStringLiteral("extra.dll")));
     QFile::remove(mod.filePath(QStringLiteral("extra.dll")));
     CHECK(checkMod(mod, key, &why) == Signed::Yes);
-    QFile::remove(mod.filePath(QStringLiteral("good.wasm")));
-    CHECK(checkMod(mod, key, &why) == Signed::Broken && why.contains(QStringLiteral("good.wasm")));
+    const QString missingName = QFile::exists(mod.filePath(QStringLiteral("good.wasm")))
+        ? QStringLiteral("good.wasm")
+        : QString::fromLatin1(nativeBin);
+    QFile::remove(mod.filePath(missingName));
+    CHECK(checkMod(mod, key, &why) == Signed::Broken && why.contains(missingName));
 }
 
 TEST(settings_read_and_kept)
@@ -609,6 +621,11 @@ void childWith(const Folder& folder, const QByteArray& until)
 TEST(a_mod_that_ends_the_game_is_off_next_time)
 {
     Folder folder({QStringLiteral("good"), QStringLiteral("bad")});
+    // Keep bad native-only in this copy so it tests native CrashNote hang recovery even when bad.wasm is built.
+    const QString badJsonPath = folder.mod(QStringLiteral("bad")) + QStringLiteral("/mod.json");
+    QJsonObject badJson = QJsonDocument::fromJson(readFile(badJsonPath)).object();
+    badJson.insert(QStringLiteral("preview"), QJsonValue::Null);
+    writeFile(badJsonPath, json(badJson));
     childWith(folder, "does not come back");
     for (int start = 0; start < 2; ++start) {
         Log log;
@@ -742,6 +759,82 @@ TEST(manifest_v11_assets_and_rules)
     QJsonObject badNative = QJsonDocument::fromJson(assetJson).object();
     badNative.insert(QStringLiteral("kind"), QStringLiteral("mod"));
     CHECK(!readManifest(json(badNative), &why) && why.startsWith(QStringLiteral("native")));
+
+    QJsonObject linuxOnly = badNative;
+    linuxOnly.insert(QStringLiteral("native_linux"), QStringLiteral("myvoice.so"));
+    const auto okLinuxOnly = readManifest(json(linuxOnly), &why);
+    CHECK(okLinuxOnly.has_value() && okLinuxOnly->native.isEmpty() && okLinuxOnly->nativeLinux == QLatin1String("myvoice.so"));
+}
+
+TEST(manifest_wasm_and_mixin_rules)
+{
+    QString why;
+    const QByteArray base = R"({
+      "id": "wmod",
+      "name": "Wasm Mod",
+      "description": "Portable wasm mod manifest test.",
+      "version": "1.0.0",
+      "api": [1, 3],
+      "kind": "mod",
+      "displays": [],
+      "uses": ["ship", "panels"],
+      "native": null,
+      "native_linux": null,
+      "preview": null,
+      "wasm": "wmod.wasm",
+      "options": [],
+      "mixins": [],
+      "files": {}
+    })";
+    const auto wasmOnly = readManifest(base, &why);
+    CHECK(wasmOnly.has_value() && wasmOnly->wasm == QLatin1String("wmod.wasm") && wasmOnly->wasmBinary() == QLatin1String("wmod.wasm"));
+
+    QJsonObject previewOnly = QJsonDocument::fromJson(base).object();
+    previewOnly.remove(QStringLiteral("wasm"));
+    previewOnly.insert(QStringLiteral("preview"), QStringLiteral("legacy.wasm"));
+    const auto okPreviewOnly = readManifest(json(previewOnly), &why);
+    CHECK(okPreviewOnly.has_value() && okPreviewOnly->wasm.isEmpty() && okPreviewOnly->wasmBinary() == QLatin1String("legacy.wasm"));
+
+    QJsonObject both = QJsonDocument::fromJson(base).object();
+    both.insert(QStringLiteral("preview"), QStringLiteral("legacy.wasm"));
+    const auto okBoth = readManifest(json(both), &why);
+    CHECK(okBoth.has_value() && okBoth->wasmBinary() == QLatin1String("wmod.wasm"));
+
+    QJsonObject badMixin = QJsonDocument::fromJson(base).object();
+    badMixin.insert(QStringLiteral("uses"), QJsonArray{QStringLiteral("mixins")});
+    CHECK(!readManifest(json(badMixin), &why) && why.startsWith(QStringLiteral("native")));
+
+    QJsonObject badMixinPreview = previewOnly;
+    badMixinPreview.insert(QStringLiteral("uses"), QJsonArray{QStringLiteral("mixins")});
+    CHECK(!readManifest(json(badMixinPreview), &why) && why.startsWith(QStringLiteral("native")));
+
+    QJsonObject badNone = QJsonDocument::fromJson(base).object();
+    badNone.insert(QStringLiteral("wasm"), QJsonValue::Null);
+    CHECK(!readManifest(json(badNone), &why) && why.startsWith(QStringLiteral("native")));
+
+    QJsonObject badPath = QJsonDocument::fromJson(base).object();
+    badPath.insert(QStringLiteral("wasm"), QStringLiteral("../evil.wasm"));
+    CHECK(!readManifest(json(badPath), &why) && why.startsWith(QStringLiteral("wasm")));
+
+    QJsonObject badAssetWasm = QJsonDocument::fromJson(base).object();
+    badAssetWasm.insert(QStringLiteral("kind"), QStringLiteral("assets"));
+    badAssetWasm.insert(QStringLiteral("uses"), QJsonArray{});
+    CHECK(!readManifest(json(badAssetWasm), &why) && why.startsWith(QStringLiteral("wasm")));
+
+    QJsonObject badAssetNative = badAssetWasm;
+    badAssetNative.insert(QStringLiteral("wasm"), QJsonValue::Null);
+    badAssetNative.insert(QStringLiteral("native"), QStringLiteral("a.dll"));
+    CHECK(!readManifest(json(badAssetNative), &why) && why.startsWith(QStringLiteral("native")));
+
+    QJsonObject badAssetLinux = badAssetWasm;
+    badAssetLinux.insert(QStringLiteral("wasm"), QJsonValue::Null);
+    badAssetLinux.insert(QStringLiteral("native_linux"), QStringLiteral("a.so"));
+    CHECK(!readManifest(json(badAssetLinux), &why) && why.startsWith(QStringLiteral("native_linux")));
+
+    QJsonObject badAssetPreview = badAssetWasm;
+    badAssetPreview.insert(QStringLiteral("wasm"), QJsonValue::Null);
+    badAssetPreview.insert(QStringLiteral("preview"), QStringLiteral("a.wasm"));
+    CHECK(!readManifest(json(badAssetPreview), &why) && why.startsWith(QStringLiteral("preview")));
 }
 
 TEST(packs_caps_and_traversal_checks)
@@ -913,7 +1006,7 @@ TEST(e2_trusted_keys_and_check_mod_trusted)
         const QString label = QString::fromLatin1(kTrustedKeys[i].label);
         if (label == QLatin1String("drydock-official"))
             sawDrydock = true;
-        if (label == QLatin1String("openshores-hooks"))
+        if (label == QLatin1String("crazykristi drydock mods"))
             sawOshl = true;
         CHECK(std::strlen(kTrustedKeys[i].hex128) == 128);
     }

@@ -2,6 +2,8 @@
 // Standalone host-ABI test harness for kit/part-fx: verifies PNG texture decode & fallback,
 // OSMM v1 AABB per-node pivot calculation (c/lo/hi), and no-hyphen rig ID rejection.
 // Build and run standalone with:
+// With arguments it plays a pack and writes what the mod asks of the host; tests/part-fx-rigs.test.mjs runs it so:
+//   test_part_fx <folder with the packs> <group tag of the part> [on|alert|gear=<number>] [to=<seconds>] [show] ...
 //   g++ -std=c++17 -Wall -Wextra -Werror -DPART_FX_TEST -I../../api part_fx.cpp test_part_fx.cpp -o test_part_fx && ./test_part_fx
 #ifdef PART_FX_TEST
 #include "osm.h"
@@ -13,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -47,11 +51,21 @@ struct StubState {
   std::vector<CreatedMesh> created;
   std::vector<DrawnCall> drawn;
   int hiddenCount = 0;
+  std::string folder; // of the packs; empty: the files above
+  uint32_t on = OSM_POWER_PLANT;
+  uint32_t alert = OSM_GREEN;
+  uint32_t pace = 0;
+  bool isHidden = false;
+  uint32_t archetypeState = 1;
+  std::vector<std::string> log;
+  std::vector<std::string> archetypes; // "<pack>/<model> <pack>/<picture>", by handle - 1
+  std::vector<std::string> clips;
+  std::vector<OsmActorInstance> actors;
 };
 
 StubState gStub;
 
-void stubLog(void*, const char*) {}
+void stubLog(void*, const char* text) { gStub.log.push_back(text); }
 int stubAboard(void*, OsmDisplay) { return 1; }
 int stubViewer(void*, OsmDisplay, float*) { return 0; }
 int stubShipState(void*, OsmShip, OsmShipState* out) {
@@ -59,8 +73,8 @@ int stubShipState(void*, OsmShip, OsmShipState* out) {
   memset(out, 0, sizeof(*out));
   out->size = sizeof(*out);
   out->has = OSM_HAS_ON | OSM_HAS_ALERT;
-  out->on = OSM_POWER_PLANT;
-  out->alert = OSM_GREEN;
+  out->on = gStub.on;
+  out->alert = gStub.alert;
   return 1;
 }
 uint32_t stubSystems(void*, OsmShip, OsmSystem*, uint32_t, uint32_t) { return 0; }
@@ -87,7 +101,7 @@ void stubSceneMesh(void*, const float*, uint32_t, const uint32_t*, uint32_t, uin
 void stubSceneText(void*, float, float, float, float, uint32_t, uint32_t, const char*) {}
 void stubScenePanel(void*, const float*, const float*, const float*) {}
 void stubSceneEnd(void*) {}
-void stubShipPace(void*, OsmShip, uint32_t) {}
+void stubShipPace(void*, OsmShip, uint32_t pace) { gStub.pace = pace; }
 OsmSound stubSoundLoad(void*, const char*, const char*, uint32_t) { return 0; }
 uint32_t stubSoundPlay(void*, OsmSound, OsmShip, const float*, float, float, uint32_t) { return 0; }
 void stubSoundStop(void*, uint32_t) {}
@@ -123,6 +137,7 @@ uint32_t stubPartsTagged(void*, OsmShip, const char*, OsmTaggedPart* out, uint32
 
 void stubPartHide(void*, OsmShip, uint16_t, uint32_t hidden) {
   if (hidden) ++gStub.hiddenCount;
+  gStub.isHidden = hidden != 0;
 }
 OsmMesh stubPartMeshOf(void*, OsmShip, uint16_t) { return 0; }
 
@@ -151,7 +166,13 @@ void stubDrawMesh(void*, OsmShip, OsmMesh mesh, const float* mat4, uint32_t, flo
 
 uint32_t stubPackList(void*, const char*, char*, uint32_t, uint32_t) { return 0; }
 
-uint32_t stubPackFile(void*, const char*, const char* file, uint8_t* out, uint32_t most) {
+uint32_t stubPackFile(void*, const char* pack, const char* file, uint8_t* out, uint32_t most) {
+  if (!gStub.folder.empty()) {
+    std::ifstream in(gStub.folder + "/" + pack + "/" + file, std::ios::binary);
+    const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (out && !bytes.empty()) memcpy(out, bytes.data(), bytes.size() < most ? bytes.size() : most);
+    return static_cast<uint32_t>(bytes.size());
+  }
   if (strcmp(file, "models.json") == 0) {
     if (gStub.modelsJson.size() > most) return 0;
     memcpy(out, gStub.modelsJson.data(), gStub.modelsJson.size());
@@ -168,6 +189,21 @@ uint32_t stubPackFile(void*, const char*, const char* file, uint8_t* out, uint32
     return static_cast<uint32_t>(gStub.texBytes.size());
   }
   return 0;
+}
+
+OsmArchetype stubArchetype(void*, const OsmArchetypeDesc* d) {
+  gStub.archetypes.push_back(std::string(d->custom_pack_id) + "/" + d->custom_rig_file + " " + d->outfit_pack_id + "/" + d->outfit_tex_file);
+  return static_cast<OsmArchetype>(gStub.archetypes.size());
+}
+uint32_t stubArchetypeReady(void*, OsmArchetype) { return gStub.archetypeState; }
+void stubArchetypeFree(void*, OsmArchetype) {}
+OsmClip stubClipLoad(void*, const char* pack, const char* file) {
+  gStub.clips.push_back(std::string(pack) + "/" + file);
+  return static_cast<OsmClip>(gStub.clips.size());
+}
+uint32_t stubActorsSubmit(void*, uint32_t, uint32_t, const OsmActorInstance* list, uint32_t, uint32_t count) {
+  gStub.actors.assign(list, list + count);
+  return count;
 }
 
 uint32_t stubImageDecode(void*, const uint8_t* data, uint32_t len, uint32_t* out_w, uint32_t* out_h,
@@ -240,6 +276,11 @@ OsmHost makeHost() {
   h.pack_list = stubPackList;
   h.pack_file = stubPackFile;
   h.image_decode = stubImageDecode;
+  h.archetype_from_species = stubArchetype;
+  h.archetype_ready = stubArchetypeReady;
+  h.archetype_free = stubArchetypeFree;
+  h.clip_load = stubClipLoad;
+  h.actors_submit = stubActorsSubmit;
   return h;
 }
 
@@ -369,16 +410,16 @@ void testTextures() {
   assert(gStub.created[0].texW == 0 && gStub.created[0].texH == 0);
   mod.stop();
 
-  // 3. Oversized dimensions (>1024) returned by decoder fall back cleanly to untextured mesh.
+  // 3. Oversized dimensions (>2048) returned by decoder fall back cleanly to untextured mesh.
   gStub = StubState{};
   gStub.tagGroup = "#osm1-model-scifi-big_tex";
   gStub.meshBytes = makeSampleOsmm();
   gStub.texExists = true;
   gStub.texBytes = {0x89, 'P', 'N', 'G'};
   gStub.decodeReturn = 1;
-  gStub.decodeW = 2048;
+  gStub.decodeW = 4096;
   gStub.decodeH = 1;
-  gStub.decodePixels.assign(2048 * 4, 0xFF);
+  gStub.decodePixels.assign(4096 * 4, 0xFF);
   gStub.modelsJson =
       "{\"rigs\":[{\"id\":\"big_tex\",\"nodes\":[{\"name\":\"n\",\"mesh\":\"bar.osmm\",\"texture\":\"tex.png\"}]}]}";
 
@@ -408,9 +449,66 @@ void testHyphenatedRigIdRejected() {
   mod.stop();
 }
 
+template <typename T, typename F>
+void printList(const char* name, const std::vector<T>& list, F one) {
+  printf("\"%s\":[", name);
+  for (size_t i = 0; i < list.size(); ++i) {
+    if (i) printf(",");
+    one(list[i]);
+  }
+  printf("]");
+}
+
+int play(int argc, char** argv) {
+  gStub.folder = argv[1];
+  gStub.tagGroup = argv[2];
+  gStub.decodeReturn = 1;
+  gStub.decodeW = gStub.decodeH = 1;
+  gStub.decodePixels = {255, 255, 255, 255};
+  OsmHost host = makeHost();
+  OsmMod mod{};
+  mod.size = sizeof(OsmMod);
+  if (!osm_mod_entry(&host, &mod) || !mod.start()) return 1;
+  const auto text = [](const std::string& t) { printf("\"%s\"", t.c_str()); };
+  int draws = 0; // at 120 a second, which divides into frames of 24 and of 30
+  for (int i = 3; i < argc; ++i) {
+    const std::string word = argv[i];
+    const std::string key = word.substr(0, word.find('='));
+    const double value = word.find('=') == std::string::npos ? 0.0 : atof(word.c_str() + word.find('=') + 1);
+    if (key == "on") gStub.on = value != 0.0 ? uint32_t(OSM_POWER_PLANT) : 0u;
+    else if (key == "gear") gStub.on = (gStub.on & ~uint32_t(OSM_LANDED)) | (value != 0.0 ? uint32_t(OSM_LANDED) : 0u);
+    else if (key == "alert") gStub.alert = static_cast<uint32_t>(value);
+    else if (key == "ready") gStub.archetypeState = static_cast<uint32_t>(value);
+    else if (key == "to") {
+      for (; draws <= value * 120.0 + 1e-6; ++draws) {
+        gStub.drawn.clear();
+        mod.ship_draw(1, draws / 120.0);
+      }
+    } else if (key == "show") {
+      printf("{\"hidden\":%s,\"pace\":%u,\"meshes\":%u,", gStub.isHidden ? "true" : "false", gStub.pace, static_cast<unsigned>(gStub.drawn.size()));
+      printList("log", gStub.log, text);
+      printf(",");
+      printList("archetypes", gStub.archetypes, text);
+      printf(",");
+      printList("clips", gStub.clips, text);
+      printf(",");
+      printList("actors", gStub.actors, [](const OsmActorInstance& a) {
+        printf("{\"archetype\":%u,\"a\":%u,\"b\":%u,\"phaseA\":%.7f,\"phaseB\":%.7f,\"blend\":%.5f,\"flags\":%u,\"light\":%g,\"xform\":[",
+               a.archetype, a.clip_a, a.clip_b, a.phase_a, a.phase_b, a.blend, a.flags, a.light[0]);
+        for (int k = 0; k < 12; ++k) printf(k ? ",%.6f" : "%.6f", a.xform[k]);
+        printf("]}");
+      });
+      printf("}\n");
+    }
+  }
+  mod.stop();
+  return gStub.actors.empty() ? 0 : 1;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 2) return play(argc, argv);
   // Verify pivot c, lo, hi against sample OSMM AABB x=[2,6], y=[0,0], z=[0,2].
   // Note: rotation is around X axis, so test lo/hi along X as well as Y/Z center.
   const float pCenter[3] = {4.0f, 0.0f, 1.0f};

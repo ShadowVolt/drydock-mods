@@ -17,7 +17,7 @@ namespace mods {
 
 const TrustedKey kTrustedKeys[] = {
     {"drydock-official", "b603f50ebdfcd2171be3e8fa78d58039d4389d2a85380bb85a972ad1c44d898d4755bc46ac008a4c1b9f8efb4314a7b8d1ee3b5a96df4053bbfea93513ef23bb"},
-    {"openshores-hooks", "d7c5b462e7941138309df63d65c4bd538e5cb11f1fd3da3f5462296b3d01043414be895415a2b35b96cb40a2363b7d0ef4fbff15386ae2673a2a738a1938f08b"},
+    {"crazykristi drydock mods", "d7c5b462e7941138309df63d65c4bd538e5cb11f1fd3da3f5462296b3d01043414be895415a2b35b96cb40a2363b7d0ef4fbff15386ae2673a2a738a1938f08b"},
 };
 const int kTrustedKeyCount = 2;
 const char* const kModsKeyHex = kTrustedKeys[0].hex128;

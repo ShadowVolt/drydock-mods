@@ -12,6 +12,9 @@
 #include "game/calls.h"
 #include "game/crew.h"
 #include "game/names.h"
+#include "game/scene_place.h"
+#include "game/world_nav.h"
+#include "mods/route_log.h"
 #include "mods/loader.h"
 #include "ui/ingame_settings.h"
 #include <QApplication>
@@ -186,7 +189,7 @@ struct DetourHooks
     using EndLightShadowFn = void (*)(void*, const void*);
     using WorldShadowDepthFn = void (*)(void*, void*, void*, const void*, void*);
     using RenderInteractPromptFn = void (*)(void*);
-    using UpdateInteractFn = void (*)(void*, void*, void*, const void*, uint32_t, bool, const void*, int);
+    using SetRenderLightsFn = void (*)(void*, void*, const void*, const void*, float);
 
     static InitGlFn origInitGl;
     static GetLightsFn origGetLights;
@@ -201,7 +204,7 @@ struct DetourHooks
     static WorldShadowDepthFn origGlobeShadowDepth;
     static WorldShadowDepthFn origRingShadowDepth;
     static RenderInteractPromptFn origRenderInteractPrompt;
-    static UpdateInteractFn origUpdateInteract;
+    static SetRenderLightsFn origSetRenderLights;
 
     static void hookInitGl(void* self, unsigned int maxLights);
     static void hookGetLights(const void* ship, const void* person, const double* model, void* suns, void* lights);
@@ -217,8 +220,7 @@ struct DetourHooks
     static void hookGlobeShadowDepth(void* globe, void* ari, void* matrices, const void* sceneAtom, void* passData);
     static void hookRingShadowDepth(void* ring, void* ari, void* matrices, const void* sceneAtom, void* passData);
     static void hookRenderInteractPrompt(void* designerView);
-    static void hookUpdateInteract(void* designerView, void* person, void* inputs, const void* targetId,
-                                   uint32_t context, bool canInteract, const void* loc, int mode);
+    static void hookSetRenderLights(void* atom, void* re, const void* sunsList, const void* lightsList, float ambientLight);
 };
 DetourHooks::InitGlFn DetourHooks::origInitGl = nullptr;
 DetourHooks::GetLightsFn DetourHooks::origGetLights = nullptr;
@@ -233,7 +235,7 @@ DetourHooks::EndLightShadowFn DetourHooks::origEndLightShadow = nullptr;
 DetourHooks::WorldShadowDepthFn DetourHooks::origGlobeShadowDepth = nullptr;
 DetourHooks::WorldShadowDepthFn DetourHooks::origRingShadowDepth = nullptr;
 DetourHooks::RenderInteractPromptFn DetourHooks::origRenderInteractPrompt = nullptr;
-DetourHooks::UpdateInteractFn DetourHooks::origUpdateInteract = nullptr;
+DetourHooks::SetRenderLightsFn DetourHooks::origSetRenderLights = nullptr;
 
 // Thread-local active render pass, projection, and frame context captured by DaAtom::RenderSc (PASS_Near == 3).
 constexpr int kRenderPassNear = 3;
@@ -271,6 +273,7 @@ public:
             m_loader->serverActors()->removeSuppressionDetours();
             m_loader->playerInput()->clearBinding();
             m_loader->playerInput()->setHooks(nullptr, {});
+            m_loader->actors()->setSpeciesDnaLookup({});
             m_loader->buildings()->removeRenderHook();
             m_loader->viewscreen()->removeDetours();
             m_loader->actors()->setFrameContext(nullptr, nullptr);
@@ -290,6 +293,7 @@ public:
     {
         if (!m_loader || !ship || !projection || !matrices || os::currentThreadId() != m_thread)
             return;
+        m_loader->tick(); // first: a ship that was out of sight for a while gets a new handle here
         const bool inViewscreen = m_loader->viewscreen()->inRenderPass();
         if (!inViewscreen && g_atomRenderDepth == 0 && isFinite16(projection)) {
             std::memcpy(m_lastProjection, projection, sizeof m_lastProjection);
@@ -314,12 +318,12 @@ public:
         if (!inViewscreen) {
             if (const OsmShip h = m_loader->ships() ? m_loader->ships()->handle(static_cast<const DaSc*>(ship)) : 0) {
                 m_loader->audio()->setFrameMatrix(OSM_FRAME_SHIP, h, model);
-                if (aboard) {
+                if (aboard && placeFor(sceneAtom).frameAtom == ship) {
                     mulColMajor4(projection, model, vp);
                     eyeFromModelCol(model, eye);
                     hasVp = true;
                     m_loader->npcHud()->setCameraFrame(vp, eye, QStringLiteral("%1:%2").arg(OSM_FRAME_SHIP).arg(h));
-                    m_localCameraInNearPass = true;
+                    m_loader->playerInput()->setCameraFrame(OSM_FRAME_SHIP, h, model);
                 }
             }
         }
@@ -339,19 +343,19 @@ public:
         double pmv[16];
         mulColMajorToRowMajor(projection, model, pmv);
         ship::setPlayer(static_cast<const DaPerson*>(sceneAtom));
-        m_loader->drawn(static_cast<const DaSc*>(ship), pmv);
-        if (const OsmShip h = m_loader->ships() ? m_loader->ships()->findHandle(static_cast<const DaSc*>(ship)) : 0) {
-            const uint32_t pEmp = (sceneAtom && m_empireId) ? m_empireId(sceneAtom) : 0u;
-            const double now = m_loader->nowSec();
-            m_loader->worldNav()->refreshShipLive(h, ship, aboard, pEmp, now);
-            if (aboard && !inViewscreen) {
-                OsmWhere w = {};
-                const bool isInnermost = m_loader->ships()->where(&w) && w.aboard == h;
-                if (isInnermost)
-                    m_loader->serverActors()->refreshLive(ship, OSM_FRAME_SHIP, h, sceneAtom, {pEmp, h, 0u}, now,
-                                                          hasVp ? vp : nullptr, hasVp ? eye : nullptr);
-            }
+        const OsmShip h = m_loader->ships() ? m_loader->ships()->handle(static_cast<const DaSc*>(ship)) : 0;
+        const uint32_t pEmp = (sceneAtom && m_empireId) ? m_empireId(sceneAtom) : 0u;
+        // Before the mods are asked to draw: a mod that sees a ship without rooms takes it for one that has none.
+        // Only walk/roster-refresh the ship the player is aboard so visible distant ships/stations incur zero lock or parse work.
+        if (h) {
+            if (aboard)
+                m_loader->worldNav()->refreshShipLive(h, ship, true, pEmp, m_loader->nowSec());
+            else
+                m_loader->worldNav()->clearShipAboard(h);
         }
+        m_loader->drawn(static_cast<const DaSc*>(ship), pmv);
+        if (h && hasVp)
+            m_loader->serverActors()->refreshLive(ship, OSM_FRAME_SHIP, h, sceneAtom, {pEmp, h, 0u}, m_loader->nowSec(), vp, eye);
     }
 
     void onGetLights(const void* ship, const double* model, void* lights)
@@ -554,16 +558,25 @@ public:
         const bool aboard = aboardByte == 1;
         if (g_renderPass == kRenderPassNear && aboardByte <= 1 && !m_loader->viewscreen()->inRenderPass()) {
             m_loader->audio()->setFrameMatrix(OSM_FRAME_SHIP, h, model);
-            if (aboard) {
+            if (aboard && placeFor(g_renderSceneAtom).frameAtom == ship) {
                 double vp[16];
                 float eye[3];
                 mulColMajor4(proj, model, vp);
                 eyeFromModelCol(model, eye);
                 m_loader->npcHud()->setCameraFrame(vp, eye, QStringLiteral("%1:%2").arg(OSM_FRAME_SHIP).arg(h));
-                m_localCameraInNearPass = true;
+                m_loader->playerInput()->setCameraFrame(OSM_FRAME_SHIP, h, model);
             }
         }
-        if (m_loader->parts()->hasQueuedDraws(h)) {
+        const bool drawParts = m_loader->parts()->hasQueuedDraws(h);
+        const bool drawActors = g_renderPass == kRenderPassNear;
+        draw::CollectedLight buf[draw::Lights::kMaxLightsPerShip];
+        uint32_t lightCount = 0u;
+        if (drawParts || drawActors) {
+            float eyeShip[3];
+            eyeFromModelCol(model, eyeShip);
+            lightCount = m_loader->lights()->collectForShip(h, eyeShip, aboard, buf, draw::Lights::kMaxLightsPerShip);
+        }
+        if (drawParts) {
             double pmv[16];
             mulColMajorToRowMajor(proj, model, pmv);
             float ambient[3] = {0.35f, 0.35f, 0.35f};
@@ -574,26 +587,25 @@ public:
                 ambient[1] = std::clamp(ambient[1] * mult[1], 0.f, 1.f);
                 ambient[2] = std::clamp(ambient[2] * mult[2], 0.f, 1.f);
             }
-            float eyeShip[3];
-            eyeFromModelCol(model, eyeShip);
-            draw::CollectedLight buf[draw::Lights::kMaxLightsPerShip];
-            const uint32_t count = m_loader->lights()->collectForShip(h, eyeShip, aboard, buf, draw::Lights::kMaxLightsPerShip);
             uint32_t surfaceTex[15] = {};
             const uint32_t surfaceTexCount = m_binding.at().scSurfaceTex ? 15u : 0u;
             if (surfaceTexCount)
                 std::memcpy(surfaceTex, static_cast<const char*>(ship) + m_binding.at().scSurfaceTex, sizeof(surfaceTex));
-            m_loader->parts()->renderQueued(h, pmv, ambient, buf, count, surfaceTexCount ? surfaceTex : nullptr, surfaceTexCount);
+            m_loader->parts()->renderQueued(h, pmv, ambient, buf, lightCount, surfaceTexCount ? surfaceTex : nullptr, surfaceTexCount);
         }
-        if (g_renderPass == kRenderPassNear)
-            m_loader->actors()->renderShip(h, ship, model, proj);
+        if (drawActors)
+            m_loader->actors()->renderShip(h, ship, model, proj, buf, lightCount);
     }
 
-    void beginAtomRenderSc(int pass, const double* projection, void* matrices, const void* sceneAtom, bool isOuterNear)
+    void beginAtomRenderSc(const void* atom, int pass, const double* projection, void* matrices, const void* sceneAtom, bool isOuterNear)
     {
         if (!m_loader || os::currentThreadId() != m_thread)
             return;
-        if (isOuterNear && !m_loader->viewscreen()->inRenderPass())
-            m_localCameraInNearPass = false;
+        if (isOuterNear && !m_loader->viewscreen()->inRenderPass()) {
+            if (atom)
+                m_lastSolarSystemAtom = atom;
+            takePlace(sceneAtom);
+        }
         m_loader->actors()->setFramePass(pass, projection);
         m_loader->actors()->setFrameContext(matrices, sceneAtom);
         m_loader->worldNav()->setFrameContext(matrices, sceneAtom);
@@ -608,7 +620,7 @@ public:
         m_loader->actors()->setFramePass(prevPass, prevProjection);
     }
 
-    void onAtomRenderScAfter(void* atom, const double* projection, void* matrices, const void* sceneAtom, int pass)
+    void onAtomRenderScAfter(const double* projection, void* matrices, const void* sceneAtom, int pass)
     {
         if (!m_loader || pass != kRenderPassNear || os::currentThreadId() != m_thread)
             return;
@@ -623,31 +635,35 @@ public:
         const uint32_t pEmp = (sceneAtom && m_empireId) ? m_empireId(sceneAtom) : 0u;
         if (sceneAtom && m_sentientIsAlert)
             m_lastInCombat = m_sentientIsAlert(sceneAtom);
-        const bool isWorld = isWorldAtom(atom);
-        if (isWorld || atom != m_lastWorldProbeAtom || m_lastWorldProbeSec < 0.0 || now < m_lastWorldProbeSec || now - m_lastWorldProbeSec >= 1.0) {
-            m_lastWorldProbeAtom = atom;
-            m_lastWorldProbeSec = now;
-            m_loader->worldNav()->refreshWorldLive(atom, sceneAtom, now);
+        // `atom` is the solar system, never a world, so the world is the one that the player is on.
+        const ScenePlace& place = placeFor(sceneAtom);
+        const void* const world = place.world;
+        const double* worldModel = nullptr;
+        if (world && matrices && m_matrix && m_identity && m_binding.at().atomId > 0) {
+            worldModel = m_matrix(matrices, static_cast<const char*>(world) + m_binding.at().atomId);
+            if (worldModel && (worldModel == m_identity() || !isPlace(worldModel)))
+                worldModel = nullptr;
         }
-        if (isWorld) {
-            if (matrices && m_matrix && m_identity && m_binding.at().atomId > 0) {
-                const quint32 worldId = readAt<quint32>(atom, m_binding.at().atomId);
-                const double* model = m_matrix(matrices, static_cast<const char*>(atom) + m_binding.at().atomId);
-                if (model && model != m_identity() && isPlace(model)) {
-                    m_loader->audio()->setFrameMatrix(OSM_FRAME_WORLD, 0u, model);
-                    if (worldId != 0)
-                        m_loader->audio()->setFrameMatrix(OSM_FRAME_WORLD, worldId, model);
-                    if (!m_localCameraInNearPass) {
-                        double vp[16];
-                        float eye[3];
-                        mulColMajor4(validProj, model, vp);
-                        eyeFromModelCol(model, eye);
-                        m_loader->npcHud()->setCameraFrame(vp, eye, QStringLiteral("%1:%2").arg(OSM_FRAME_WORLD).arg(worldId));
-                        m_loader->serverActors()->refreshLive(atom, OSM_FRAME_WORLD, worldId, sceneAtom, {pEmp, 0u, 0u}, now, vp, eye);
-                    }
-                }
+        m_loader->worldNav()->refreshWorldLive(world, sceneAtom, now);
+        {
+            float ambRgb[3] = {}, fogRgb[3] = {};
+            float fogDensity = 0.f, sunlight = 1.f;
+            bool hasSceneAmb = false;
+            m_loader->worldNav()->worldAtmosphere(ambRgb, fogRgb, &fogDensity, &sunlight, &hasSceneAmb);
+            m_loader->actors()->setWorldAtmosphere(sunlight, ambRgb, fogRgb, fogDensity, hasSceneAmb);
+        }
+        m_loader->audio()->setFrameMatrix(OSM_FRAME_WORLD, 0u, worldModel);
+        if (world) {
+            if (worldModel && place.frameKind == OSM_FRAME_WORLD) {
+                double vp[16];
+                float eye[3];
+                mulColMajor4(validProj, worldModel, vp);
+                eyeFromModelCol(worldModel, eye);
+                m_loader->npcHud()->setCameraFrame(vp, eye, QStringLiteral("%1:0").arg(OSM_FRAME_WORLD));
+                m_loader->playerInput()->setCameraFrame(OSM_FRAME_WORLD, 0u, worldModel);
+                m_loader->serverActors()->refreshLive(world, OSM_FRAME_WORLD, 0u, sceneAtom, {pEmp, 0u, 0u}, now, vp, eye);
             }
-            m_loader->worldNav()->onWorldFrame(atom, validProj);
+            m_loader->worldNav()->onWorldFrame(world, validProj);
         } else {
             m_loader->worldNav()->onWorldProjection(validProj);
         }
@@ -655,8 +671,9 @@ public:
             m_lastWorldTickSec = now;
             m_loader->worldTick(now);
         }
-        if (isWorld)
-            m_loader->actors()->renderWorld(atom, validProj);
+        if (world && worldModel)
+            m_loader->actors()->renderWorld(world, validProj);
+        logRoute(now);
     }
 
     void onEndSunShadow(const void* cascadesA, const void* cascadesB)
@@ -671,10 +688,22 @@ public:
             m_loader->actors()->captureLightShadows(lightShadows);
     }
 
-    void onWorldShadowDepth(void* worldAtom, const void* passData)
+    void onWorldShadowDepth(void* worldAtom, const void* passData, const void* matrices)
     {
         if (m_loader)
-            m_loader->actors()->renderShadowDepth(worldAtom, passData);
+            m_loader->actors()->renderShadowDepth(worldAtom, passData, matrices);
+    }
+
+    void onSetRenderLights(const void* atom, const void* sunsList, const void* lightsList, float ambientLight)
+    {
+        if (!m_loader || os::currentThreadId() != m_thread || m_loader->viewscreen()->inRenderPass())
+            return;
+        // Skip non-world DaAtom::SetRenderLights calls (DaDesignBase / DaArena) once a solar system atom is known.
+        if (m_lastSolarSystemAtom && atom && atom != m_lastSolarSystemAtom)
+            return;
+        draw::Actors::SceneLights sl;
+        game::extractSceneLights(sunsList, lightsList, ambientLight, &sl);
+        m_loader->actors()->setSceneLights(sl);
     }
 
     void onRenderInteractPrompt(void* designerView)
@@ -692,17 +721,6 @@ public:
         m_loader->npcHud()->renderOverlay(designerView, showHud);
     }
 
-    void onUpdateInteract(void* designerView, void* person, void* inputs, const void* targetId,
-                          uint32_t context, bool canInteract, const void* loc, int mode)
-    {
-        if (!m_loader)
-            return;
-        const void* playerAtom = person ? person : g_renderSceneAtom;
-        const bool inCombat = (playerAtom && m_sentientIsAlert) ? m_sentientIsAlert(playerAtom) : false;
-        m_lastInCombat = inCombat;
-        m_loader->playerInput()->setAutoDismissState(inCombat, isModalUiOpen());
-        m_loader->playerInput()->onUpdateInteract(designerView, person, inputs, targetId, context, canInteract, loc, mode);
-    }
 #endif
 
 private:
@@ -786,13 +804,10 @@ private:
         m_bdDesignParts = reinterpret_cast<DesignPartsFn>(m_binding.fn(names::kBdDesignParts));
         m_deleteDeviceObjects = reinterpret_cast<DeleteDevFn>(m_binding.fn(game::kDeleteDeviceObjects));
         m_appendGlLight = reinterpret_cast<AppendLightFn>(m_binding.fn(game::kAppendGlLight));
-        m_findEnvironment = reinterpret_cast<FindEnvFn>(m_binding.fn(names::kFindEnvironmentAtom));
         m_atomLocation = reinterpret_cast<AtomLocFn>(m_binding.fn(names::kAtomLocation));
         m_sentientIsAlert = reinterpret_cast<SentientAlertFn>(m_binding.fn(names::kSentientIsAlert));
         m_empireId = reinterpret_cast<EmpireIdFn>(m_binding.fn(names::kEmpireId));
-        m_worldGlobeVtbl = m_binding.table(names::kWorldGlobeTable);
-        m_worldRingVtbl = m_binding.table(names::kWorldRingSectionTable);
-        m_worldSphereVtbl = m_binding.table(names::kWorldSphereTable);
+        m_types.bind(m_binding);
         m_ours = reinterpret_cast<quintptr>(&ModsRenderLast::call);
 
         // A5: Verify vtable/slot/target and install RenderLast swap BEFORE creating or starting loader/mixins.
@@ -819,6 +834,9 @@ private:
         m_loader->worldNav()->bind(m_binding);
         m_loader->serverActors()->bind(m_binding);
         m_loader->actors()->bind(m_binding);
+        m_loader->actors()->setSpeciesDnaLookup([wn = m_loader->worldNav()](const QString& speciesName, QByteArray* out) {
+            return wn && wn->lookupSpeciesDna(speciesName, out);
+        });
         m_loader->playerInput()->bind(m_binding);
         m_loader->start(resolveModsRoot(QDir(m_dir)));
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
@@ -871,7 +889,7 @@ private:
         installOne("DaWorldGlobe::RenderSunShadowDepth", names::kGlobeRenderSunShadowDepth, &DetourHooks::hookGlobeShadowDepth, &DetourHooks::origGlobeShadowDepth);
         installOne("DaWorldRingSection::RenderSunShadowDepth", names::kRingRenderSunShadowDepth, &DetourHooks::hookRingShadowDepth, &DetourHooks::origRingShadowDepth);
         installOne("AuDesignerView::RenderInteractPrompt", names::kRenderInteractPrompt, &DetourHooks::hookRenderInteractPrompt, &DetourHooks::origRenderInteractPrompt);
-        installOne("AuDesignerView::UpdateInteract", names::kUpdateInteract, &DetourHooks::hookUpdateInteract, &DetourHooks::origUpdateInteract);
+        installOne("DaAtom::SetRenderLights", names::kSetRenderLights, &DetourHooks::hookSetRenderLights, &DetourHooks::origSetRenderLights);
         if (m_loader->serverActors()->installSuppressionDetours(m_binding))
             hooked << QStringLiteral("ServerActors suppression");
         else
@@ -917,18 +935,46 @@ private:
     using DesignPartsFn = const void* (*)(const void*);
     using DeleteDevFn = void (*)(void*, void*);
     using AppendLightFn = void (*)(void*, const void*);
-    using FindEnvFn = const void* (*)(const void*);
     using AtomLocFn = void (*)(void*, const void*);
     using SentientAlertFn = bool (*)(const void*);
     using EmpireIdFn = uint32_t (*)(const void*);
-    bool isWorldAtom(const void* atom) const
+    using ScenePlace = game::ScenePlace;
+
+    // The player's place, taken once a frame at the start of the near pass; RenderLast comes after it in the same frame.
+    const ScenePlace& placeFor(const void* sceneAtom)
     {
-        if (!atom || (!m_worldGlobeVtbl && !m_worldRingVtbl && !m_worldSphereVtbl))
-            return false;
-        const quintptr vptr = *reinterpret_cast<const quintptr*>(atom);
-        return (m_worldGlobeVtbl && vptr == m_worldGlobeVtbl) ||
-               (m_worldRingVtbl && vptr == m_worldRingVtbl) ||
-               (m_worldSphereVtbl && vptr == m_worldSphereVtbl);
+        if (sceneAtom != m_placeOf) {
+            m_place = game::placeOf(m_types, sceneAtom);
+            m_placeOf = sceneAtom;
+        }
+        return m_place;
+    }
+
+    void takePlace(const void* sceneAtom)
+    {
+        m_placeOf = nullptr;
+        m_place = {};
+        const ScenePlace& place = placeFor(sceneAtom);
+        uint32_t handle = 0;
+        if (place.frameKind == OSM_FRAME_SHIP)
+            handle = m_loader->ships() ? m_loader->ships()->handle(static_cast<const DaSc*>(place.frameAtom)) : 0;
+        else if (place.frameKind == OSM_FRAME_BUILDING)
+            handle = m_loader->buildings()->handleFor(place.frameAtom);
+        const bool known = place.hasPose && (handle || place.frameKind == OSM_FRAME_WORLD);
+        m_loader->playerInput()->setPlace(known ? place.frameKind : 0u, handle, known ? place.pose : nullptr);
+    }
+
+    // What came of the way from the game to a drawn NPC, for mods.log: one line when it changes, not more.
+    void logRoute(double now)
+    {
+        if (now >= m_nextRouteLook || now < m_nextRouteLook - 10.0) {
+            m_nextRouteLook = now + 0.5;
+            const quint32 worldId = m_place.world ? readAt<quint32>(m_place.world, m_binding.at().atomId) : 0u;
+            const OsmShip ship = m_place.frameKind == OSM_FRAME_SHIP && m_loader->ships()
+                                     ? m_loader->ships()->findHandle(static_cast<const DaSc*>(m_place.frameAtom)) : 0;
+            for (const QString& line : m_routeLog.look(*m_loader, worldId, ship, now))
+                log(line);
+        }
     }
 
     uint32_t m_thread = 0;
@@ -943,21 +989,20 @@ private:
     DesignPartsFn m_bdDesignParts = nullptr;
     DeleteDevFn m_deleteDeviceObjects = nullptr;
     AppendLightFn m_appendGlLight = nullptr;
-    FindEnvFn m_findEnvironment = nullptr;
     AtomLocFn m_atomLocation = nullptr;
     SentientAlertFn m_sentientIsAlert = nullptr;
     EmpireIdFn m_empireId = nullptr;
-    quintptr m_worldGlobeVtbl = 0;
-    quintptr m_worldRingVtbl = 0;
-    quintptr m_worldSphereVtbl = 0;
+    game::AtomTypes m_types;
+    ScenePlace m_place;
+    const void* m_placeOf = nullptr;
+    mods::RouteLog m_routeLog;
+    double m_nextRouteLook = 0.0;
     std::vector<void*> m_installedDetours;
     double m_lastProjection[16] = {};
     bool m_hasProjection = false;
-    bool m_localCameraInNearPass = false;
+    const void* m_lastSolarSystemAtom = nullptr;
     bool m_lastInCombat = false;
     double m_lastWorldTickSec = -1.0;
-    double m_lastWorldProbeSec = -1.0;
-    const void* m_lastWorldProbeAtom = nullptr;
     mods::Loader* m_loader = nullptr;
     ui::InGameSettings m_inGameSettings;
 public:
@@ -974,15 +1019,12 @@ public:
         double pmv[16];
         mulColMajorToRowMajor(projection, model, pmv);
         const quint32 bdAtomId = readAt<quint32>(bd, atomOff);
-        quint32 parentId = 0;
-        if (sceneAtom && m_findEnvironment) {
-            if (const void* env = m_findEnvironment(sceneAtom))
-                parentId = readAt<quint32>(env, atomOff);
-        }
-        const bool aboard = sceneAtom != nullptr && bdAtomId != 0 && parentId == bdAtomId;
+        const bool aboard = placeFor(sceneAtom).frameAtom == bd;
         const OsmBuilding bdHandle = m_loader->buildings()->handleFor(bd);
-        if (bdHandle)
+        if (bdHandle) {
             m_loader->buildings()->setAboard(bdHandle, aboard);
+            m_loader->actors()->setFrameAtom(OSM_FRAME_BUILDING, bdHandle, bdAtomId);
+        }
         double vp[16] = {};
         float eye[3] = {};
         bool hasVp = false;
@@ -993,7 +1035,7 @@ public:
                 eyeFromModelCol(model, eye);
                 hasVp = true;
                 m_loader->npcHud()->setCameraFrame(vp, eye, QStringLiteral("%1:%2").arg(OSM_FRAME_BUILDING).arg(bdHandle));
-                m_localCameraInNearPass = true;
+                m_loader->playerInput()->setCameraFrame(OSM_FRAME_BUILDING, bdHandle, model);
             }
         }
         struct FrameContextGuard
@@ -1119,7 +1161,7 @@ void DetourHooks::hookAtomRenderSc(void* atom, const double* projection, void* a
         const void* prevSceneAtom = g_renderSceneAtom;
         int prevAtomDepth = g_atomRenderDepth;
         int pass;
-        AtomRenderGuard(int p, const double* proj, void* mats, const void* scene) : pass(p)
+        AtomRenderGuard(const void* atomPtr, int p, const double* proj, void* mats, const void* scene) : pass(p)
         {
             if (prevHasProj)
                 std::memcpy(prevProj, g_renderProjection, sizeof prevProj);
@@ -1136,7 +1178,7 @@ void DetourHooks::hookAtomRenderSc(void* atom, const double* projection, void* a
             if (pass == kRenderPassNear)
                 ++g_nearRenderDepth;
             if (ModsRenderLast::owner)
-                ModsRenderLast::owner->beginAtomRenderSc(pass, g_hasRenderProjection ? g_renderProjection : nullptr,
+                ModsRenderLast::owner->beginAtomRenderSc(atomPtr, pass, g_hasRenderProjection ? g_renderProjection : nullptr,
                                                          mats, scene, pass == kRenderPassNear && g_nearRenderDepth == 1);
         }
         ~AtomRenderGuard()
@@ -1153,11 +1195,11 @@ void DetourHooks::hookAtomRenderSc(void* atom, const double* projection, void* a
             if (ModsRenderLast::owner)
                 ModsRenderLast::owner->endAtomRenderSc(prevPass, prevHasProj ? prevProj : nullptr, prevMatrices, prevSceneAtom);
         }
-    } guard(pass, projection, matrices, sceneAtom);
+    } guard(atom, pass, projection, matrices, sceneAtom);
 
     origAtomRenderSc(atom, projection, ari, matrices, sceneAtom, s1, s2, s3, s4, s5, s6, pass);
     if (ModsRenderLast::owner && pass == kRenderPassNear && g_nearRenderDepth == 1)
-        ModsRenderLast::owner->onAtomRenderScAfter(atom, projection, matrices, sceneAtom, pass);
+        ModsRenderLast::owner->onAtomRenderScAfter(projection, matrices, sceneAtom, pass);
 }
 
 void DetourHooks::hookEndSunShadow(void* glsl, const void* cascadesA, const void* cascadesB)
@@ -1178,14 +1220,14 @@ void DetourHooks::hookGlobeShadowDepth(void* globe, void* ari, void* matrices, c
 {
     origGlobeShadowDepth(globe, ari, matrices, sceneAtom, passData);
     if (ModsRenderLast::owner)
-        ModsRenderLast::owner->onWorldShadowDepth(globe, passData);
+        ModsRenderLast::owner->onWorldShadowDepth(globe, passData, matrices);
 }
 
 void DetourHooks::hookRingShadowDepth(void* ring, void* ari, void* matrices, const void* sceneAtom, void* passData)
 {
     origRingShadowDepth(ring, ari, matrices, sceneAtom, passData);
     if (ModsRenderLast::owner)
-        ModsRenderLast::owner->onWorldShadowDepth(ring, passData);
+        ModsRenderLast::owner->onWorldShadowDepth(ring, passData, matrices);
 }
 
 void DetourHooks::hookRenderInteractPrompt(void* designerView)
@@ -1195,12 +1237,11 @@ void DetourHooks::hookRenderInteractPrompt(void* designerView)
         ModsRenderLast::owner->onRenderInteractPrompt(designerView);
 }
 
-void DetourHooks::hookUpdateInteract(void* designerView, void* person, void* inputs, const void* targetId,
-                                     uint32_t context, bool canInteract, const void* loc, int mode)
+void DetourHooks::hookSetRenderLights(void* atom, void* re, const void* sunsList, const void* lightsList, float ambientLight)
 {
-    origUpdateInteract(designerView, person, inputs, targetId, context, canInteract, loc, mode);
+    origSetRenderLights(atom, re, sunsList, lightsList, ambientLight);
     if (ModsRenderLast::owner)
-        ModsRenderLast::owner->onUpdateInteract(designerView, person, inputs, targetId, context, canInteract, loc, mode);
+        ModsRenderLast::owner->onSetRenderLights(atom, sunsList, lightsList, ambientLight);
 }
 #endif
 

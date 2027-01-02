@@ -37,6 +37,8 @@ struct KnownBuild
     PaletteRepairLayout paletteRepair;
     // ELF NT_GNU_BUILD_ID (lower-case hex) for Linux builds; empty on Windows PE builds.
     const char* gnuBuildId = "";
+    // Linux native Wayland mouse-look patch layout (guards.h). Zeros: inactive.
+    WaylandMouseLayout waylandMouse = {};
 };
 
 // Every known build, oldest first.

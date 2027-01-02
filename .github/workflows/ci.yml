@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: MIT
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  linux:
+    name: Linux (Ubuntu 22.04)
+    runs-on: ubuntu-22.04
+    env:
+      WASI_SDK_VERSION: '25.0'
+      WASI_SDK: ${{ runner.temp }}/wasi-sdk
+      WASMTIME_VERSION: 'v52.0.1'
+      WASMTIME_SHA256_LINUX: 'a700878350b2bd6ac51396504acb7c5ef89817dd8e72f9e8a7be5888396c65e2'
+      WASMTIME_DIR: ${{ runner.temp }}/wasmtime
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ gcc pkg-config binutils qtbase5-dev qtbase5-dev-tools libgl1-mesa-dev
+
+      - name: Cache wasi-sdk
+        id: cache-wasi
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasi-sdk
+          key: wasi-sdk-${{ runner.os }}-${{ env.WASI_SDK_VERSION }}
+
+      - name: Install wasi-sdk
+        if: steps.cache-wasi.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$WASI_SDK"
+          curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz" \
+            | tar -xz --strip-components=1 -C "$WASI_SDK"
+
+      - name: Cache wasmtime
+        id: cache-wasmtime
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasmtime
+          key: wasmtime-${{ runner.os }}-${{ env.WASMTIME_VERSION }}-${{ env.WASMTIME_SHA256_LINUX }}
+
+      - name: Install wasmtime
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/wasmtime-${WASMTIME_VERSION}-x86_64-linux-c-api.tar.xz" -o "$tmp"
+          echo "${WASMTIME_SHA256_LINUX}  $tmp" | sha256sum -c -
+          rm -rf "$WASMTIME_DIR"
+          mkdir -p "$WASMTIME_DIR"
+          tar -xJf "$tmp" --strip-components=1 -C "$WASMTIME_DIR"
+
+      - name: Print toolchain versions
+        run: |
+          g++ --version | sed -n '1p'
+          ldd --version | sed -n '1p'
+          node --version
+          qmake --version
+          [ -x "$WASI_SDK/bin/clang++" ] || { echo "wasi-sdk clang++ missing at $WASI_SDK" >&2; exit 1; }
+          "$WASI_SDK/bin/clang++" --version | sed -n '1p'
+          [ -f "$WASMTIME_DIR/lib/libwasmtime.a" ] || { echo "libwasmtime.a missing at $WASMTIME_DIR" >&2; exit 1; }
+
+      - name: Run JS tests
+        run: node --test tests/*.test.mjs
+
+      - name: Check C/C++ API layout
+        run: g++ -std=c++17 -Wall -Wextra -Werror -Iapi hook/tests/api_layout.cpp -o /tmp/api_layout && /tmp/api_layout
+
+      - name: Build kit mods (so, wasm)
+        run: TARGETS=so,wasm WASI_SDK="$WASI_SDK" bash kit/build.sh
+
+      - name: Run same-draws parity test
+        run: TARGETS=so,wasm WASI_SDK="$WASI_SDK" bash tests/same-draws/run.sh displays
+
+      - name: Run immersive-npcs tests
+        run: bash kit/immersive-npcs/tests/run.sh all
+
+      - name: Run drydock-client Linux tests
+        run: bash kit/drydock-client/build-linux.sh test
+
+      - name: Build and test hook
+        run: WASMTIME_DIR="$WASMTIME_DIR" bash hook/build-linux.sh all
+
+  windows:
+    name: Windows (MinGW GCC 11.2 + Qt 5.15.2)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      WASI_SDK_VERSION: '25.0'
+      WASMTIME_VERSION: 'v52.0.1'
+      WASMTIME_SHA256_WINDOWS: '0225cb1e9f4a2f7f6f6dbba68c17dd24df80821aeb4908fc7d54d717701b6294'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Qt 5.15.2 and MinGW-w64 GCC 11.2.0
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_mingw81'
+          archives: 'qtbase'
+          tools: 'tools_mingw90,qt.tools.win64_mingw900'
+          cache: 'true'
+
+      - name: Cache wasi-sdk
+        id: cache-wasi
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasi-sdk
+          key: wasi-sdk-${{ runner.os }}-${{ env.WASI_SDK_VERSION }}
+
+      - name: Install wasi-sdk
+        if: steps.cache-wasi.outputs.cache-hit != 'true'
+        run: |
+          WASI_DIR="$(cygpath -u "${{ runner.temp }}/wasi-sdk")"
+          mkdir -p "$WASI_DIR"
+          TAR_BIN=/usr/bin/tar
+          [ -x "$TAR_BIN" ] || TAR_BIN="$(command -v tar || true)"
+          [ -n "$TAR_BIN" ] || { echo "tar not found" >&2; exit 1; }
+          curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-windows.tar.gz" \
+            | "$TAR_BIN" -xz --strip-components=1 -C "$WASI_DIR"
+
+      - name: Cache wasmtime
+        id: cache-wasmtime
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasmtime
+          key: wasmtime-${{ runner.os }}-${{ env.WASMTIME_VERSION }}-${{ env.WASMTIME_SHA256_WINDOWS }}
+
+      - name: Install wasmtime
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          WT_DIR="$(cygpath -u "${{ runner.temp }}/wasmtime")"
+          tmp="$(mktemp --suffix=.zip)"
+          ex="$(mktemp -d)"
+          trap 'rm -rf "$tmp" "$ex"' EXIT
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/wasmtime-${WASMTIME_VERSION}-x86_64-mingw-c-api.zip" -o "$tmp"
+          echo "${WASMTIME_SHA256_WINDOWS}  $tmp" | sha256sum -c -
+          sys_tar="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}" 2>/dev/null || echo /c/Windows)/System32/tar.exe"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q "$tmp" -d "$ex"
+          elif [ -x "$sys_tar" ]; then
+            "$sys_tar" -xf "$(cygpath -w "$tmp")" -C "$(cygpath -w "$ex")"
+          else
+            powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$tmp")' -DestinationPath '$(cygpath -w "$ex")' -Force"
+          fi
+          rm -rf "$WT_DIR"
+          mkdir -p "$WT_DIR"
+          cp -r "$ex/wasmtime-${WASMTIME_VERSION}-x86_64-mingw-c-api/." "$WT_DIR/"
+
+      - name: Configure and verify toolchain
+        run: |
+          : "${QT_ROOT_DIR:?QT_ROOT_DIR not set by install-qt-action}"
+          : "${IQTA_TOOLS:?IQTA_TOOLS not set by install-qt-action}"
+          QT_SDK="$(cygpath -u "$QT_ROOT_DIR")"
+          TOOLS_DIR="$(cygpath -u "$IQTA_TOOLS")"
+          MINGW_GXX="$(find "$TOOLS_DIR" -type f -name 'g++.exe' -print -quit)"
+          [ -n "$MINGW_GXX" ] || { echo "MinGW g++.exe not found under $TOOLS_DIR" >&2; exit 1; }
+          MINGW_BIN="$(dirname "$MINGW_GXX")"
+          WASI_SDK="$(cygpath -u "${{ runner.temp }}/wasi-sdk")"
+          WASMTIME_DIR="$(cygpath -u "${{ runner.temp }}/wasmtime")"
+
+          gcc_ver="$("$MINGW_BIN/g++" -dumpfullversion -dumpversion | tr -d '\r')"
+          case "$gcc_ver" in
+            11|11.*) ;;
+            *) echo "Expected MinGW GCC 11.*, got '$gcc_ver' from $MINGW_BIN/g++" >&2; exit 1 ;;
+          esac
+
+          [ -f "$QT_SDK/bin/moc.exe" ] || { echo "moc.exe missing under QT_SDK=$QT_SDK" >&2; exit 1; }
+          [ -f "$QT_SDK/bin/Qt5Core.dll" ] || { echo "Qt5Core.dll missing under QT_SDK=$QT_SDK" >&2; exit 1; }
+          [ -f "$QT_SDK/lib/libQt5Core.a" ] || { echo "libQt5Core.a missing under QT_SDK=$QT_SDK" >&2; exit 1; }
+          [ -x "$WASI_SDK/bin/clang++.exe" ] || [ -x "$WASI_SDK/bin/clang++" ] || { echo "wasi-sdk clang++ missing at $WASI_SDK" >&2; exit 1; }
+          [ -f "$WASMTIME_DIR/lib/libwasmtime.a" ] || { echo "libwasmtime.a missing at $WASMTIME_DIR" >&2; exit 1; }
+
+          {
+            echo "QT_SDK=$QT_SDK"
+            echo "MINGW_BIN=$MINGW_BIN"
+            echo "WASI_SDK=$WASI_SDK"
+            echo "WASMTIME_DIR=$WASMTIME_DIR"
+          } >> "$GITHUB_ENV"
+
+          echo "QT_SDK=$QT_SDK"
+          echo "MINGW_BIN=$MINGW_BIN"
+          echo "WASI_SDK=$WASI_SDK"
+          echo "WASMTIME_DIR=$WASMTIME_DIR"
+          "$MINGW_BIN/g++" --version | sed -n '1p'
+          "$MINGW_BIN/g++" -dumpmachine
+          "$QT_SDK/bin/qmake.exe" --version
+          node --version
+          "$WASI_SDK/bin/clang++" --version | sed -n '1p'
+
+      - name: Run JS tests
+        run: node --test tests/*.test.mjs
+
+      - name: Check C/C++ API layout
+        run: '"$MINGW_BIN/g++" -std=c++17 -Wall -Wextra -Werror -Iapi hook/tests/api_layout.cpp -o /tmp/api_layout.exe && PATH="$MINGW_BIN:$PATH" /tmp/api_layout.exe'
+
+      - name: Build kit mods (dll, wasm)
+        run: TARGETS=dll,wasm MINGW_BIN="$MINGW_BIN" WASI_SDK="$WASI_SDK" bash kit/build.sh
+
+      - name: Run same-draws parity test
+        run: TARGETS=dll,wasm MINGW_BIN="$MINGW_BIN" WASI_SDK="$WASI_SDK" bash tests/same-draws/run.sh displays
+
+      - name: Run immersive-npcs tests
+        run: MINGW_BIN="$MINGW_BIN" bash kit/immersive-npcs/tests/run.sh all
+
+      - name: Build and test hook
+        run: env -u CLIENT_DIR -u CLIENT_COPIES MINGW_BIN="$MINGW_BIN" QT_SDK="$QT_SDK" WASMTIME_DIR="$WASMTIME_DIR" bash hook/build.sh all

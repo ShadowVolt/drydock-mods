@@ -7,6 +7,7 @@
 #include "game/faces.h"
 #include "modlimits.h"
 #include "os/os.h"
+#include "wasm_mod.h"
 #include "words.h"
 
 #include <QApplication>
@@ -97,6 +98,24 @@ QString platformBinaryOf(const Manifest& m)
 #else
     return m.nativeLinux;
 #endif
+}
+
+enum class RuntimeChoice { None, Wasm, Native };
+
+RuntimeChoice chooseRuntime(const Manifest& m)
+{
+    const QString nativeName = platformBinaryOf(m);
+    if (m.uses & UseMixins)
+        return nativeName.isEmpty() ? RuntimeChoice::None : RuntimeChoice::Native;
+    const bool preferNative = qgetenv("DRYDOCK_PREFER_NATIVE") == "1";
+    const QString wasmName = m.wasmBinary();
+    if (preferNative && !nativeName.isEmpty())
+        return RuntimeChoice::Native;
+    if (!wasmName.isEmpty())
+        return RuntimeChoice::Wasm;
+    if (!nativeName.isEmpty())
+        return RuntimeChoice::Native;
+    return RuntimeChoice::None;
 }
 
 } // namespace
@@ -223,6 +242,7 @@ void Loader::stopModResources(const QString& id)
     m_serverActors.stopMod(id);
     m_storage.stopMod(id);
     m_shipDrawPace.remove(id);
+    m_buildingDrawNext.remove(id);
 }
 
 template <class F> void Loader::call(Running& mod, F&& f)
@@ -247,9 +267,31 @@ template <class F> void Loader::call(Running& mod, F&& f)
         why = QStringLiteral("no word of what");
     }
     mod.isOut = true;
+    if (mod.wasm)
+        mod.wasm->abandon();
+    mod.wasm.reset();
     stopModResources(mod.manifest.id);
     refreshRuntimeHiddenPrefixes();
     m_log(QStringLiteral("%1: off until the next start, because it threw an error: %2").arg(mod.manifest.id, why));
+}
+
+template <class F> void Loader::callWasm(Running& mod, F&& f)
+{
+    if (mod.isOut || !mod.wasm)
+        return;
+    QString err;
+    bool ok = false;
+    call(mod, [&] { ok = f(*mod.wasm, &err); });
+    if (!ok && !mod.isOut) {
+        mod.isOut = true;
+        if (mod.wasm)
+            mod.wasm->abandon();
+        mod.wasm.reset();
+        stopModResources(mod.manifest.id);
+        refreshRuntimeHiddenPrefixes();
+        m_log(QStringLiteral("%1: off until the next start, because [wasm] %2")
+                  .arg(mod.manifest.id, err.isEmpty() ? QStringLiteral("trapped or timed out") : err));
+    }
 }
 
 void Loader::readFolder()
@@ -578,6 +620,54 @@ bool Loader::blockServers(const std::vector<Found>& found)
 
 bool Loader::load(Running& mod, const QDir& folder, QString* why)
 {
+    const RuntimeChoice choice = chooseRuntime(mod.manifest);
+    if (choice == RuntimeChoice::Wasm) {
+        const QString wasmName = mod.manifest.wasmBinary();
+        const QString path = folder.absoluteFilePath(wasmName);
+        const QFileInfo fi(path);
+        if (!fi.exists() || !fi.isFile()) {
+            *why = QStringLiteral("[wasm] missing %1").arg(wasmName);
+            return false;
+        }
+        constexpr qint64 kMaxWasmFileBytes = 64ll * 1024ll * 1024ll;
+        if (fi.size() <= 0 || fi.size() > kMaxWasmFileBytes) {
+            *why = QStringLiteral("[wasm] %1 size %2 exceeds limit").arg(wasmName).arg(fi.size());
+            return false;
+        }
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            *why = QStringLiteral("[wasm] can't read %1").arg(wasmName);
+            return false;
+        }
+        const QByteArray bytes = f.readAll();
+        bool isGood = false;
+        call(mod, [&] {
+            QString err;
+            mod.wasm = WasmMod::load(bytes, mod.host->table(), &err, &Host::reportWasmOver);
+            if (!mod.wasm) {
+                *why = QStringLiteral("[wasm] %1").arg(err.isEmpty() ? QStringLiteral("can't load %1").arg(wasmName) : err);
+                return;
+            }
+            mod.since.start();
+            if (!mod.wasm->start(&err)) {
+                *why = QStringLiteral("[wasm] %1").arg(err.isEmpty() ? QStringLiteral("it can't run, by its own word") : err);
+                mod.wasm->abandon();
+                mod.wasm.reset();
+                return;
+            }
+            isGood = true;
+        });
+        if (!isGood) {
+            if (mod.wasm)
+                mod.wasm->abandon();
+            mod.wasm.reset();
+            stopModResources(mod.manifest.id);
+            if (why->isEmpty())
+                *why = QStringLiteral("[wasm] it threw an error at its start");
+        }
+        return isGood;
+    }
+
     const QString binName = platformBinaryOf(mod.manifest);
     if (binName.isEmpty()) {
         *why = QStringLiteral("no native library for this platform");
@@ -708,8 +798,12 @@ void Loader::start(const QDir& mods)
         m_mixins->declare(f.manifest.id, rows);
     }
     for (const Found& f : codeMods) {
-        if (platformBinaryOf(f.manifest).isEmpty()) {
-            m_log(QStringLiteral("%1: skipped, no native library for this platform").arg(f.manifest.id));
+        if (chooseRuntime(f.manifest) == RuntimeChoice::None) {
+            const bool isMixin = (f.manifest.uses & UseMixins) != 0;
+            m_log(QStringLiteral("%1: skipped, %2")
+                      .arg(f.manifest.id,
+                           isMixin ? QStringLiteral("no native library for this platform")
+                                   : QStringLiteral("no WebAssembly or native library for this platform")));
             m_skippedMods.append(f);
             continue;
         }
@@ -744,8 +838,13 @@ void Loader::start(const QDir& mods)
         QString why;
         const bool runs = load(*mod, f.folder, &why);
         if (runs) {
-            m_log(QStringLiteral("%1: runs, version %2, %3").arg(f.manifest.id, f.manifest.version, f.isSigned == Signed::Yes ? QStringLiteral("signed") : QStringLiteral("not signed")));
+            const QString runtimeTag = mod->wasm ? QStringLiteral("[wasm]") : QStringLiteral("[native]");
+            m_log(QStringLiteral("%1: runs, version %2, %3 %4")
+                      .arg(f.manifest.id, f.manifest.version,
+                           f.isSigned == Signed::Yes ? QStringLiteral("signed") : QStringLiteral("not signed"),
+                           runtimeTag));
         } else {
+            mod->wasm.reset();
             m_mixins->drop(f.manifest.id);
             stopModResources(f.manifest.id);
             mod->isOut = true;
@@ -837,18 +936,26 @@ void Loader::drawn(const DaSc* ship, const double pmv[16])
     m_log(QStringLiteral("displays are off until the next start, because of an error: %1").arg(why));
 }
 
-void Loader::draw(const DaSc* ship, const double pmv[16])
+void Loader::tick()
 {
-    const double now = double(m_clock.nsecsElapsed()) / 1e9;
+    const double now = nowSec();
     const double dt = m_lastTickSec > 0.0 ? std::max(0.0, now - m_lastTickSec) : 0.0;
+    if (m_isOff || (m_lastTickSec > 0.0 && dt < 0.001))
+        return;
     m_lastTickSec = now;
     m_audio.tick(now);
     m_music.setDucking(m_audio.isVoiceActive());
     m_music.tick(now);
     if (dt > 0.0)
         m_particles.step(dt);
+    if (m_ships)
+        forget(m_ships->beginFrame(now));
+}
 
-    forget(m_ships->beginFrame(now));
+void Loader::draw(const DaSc* ship, const double pmv[16])
+{
+    tick();
+    const double now = nowSec();
     if (m_designsDirty && m_game.build()) {
         m_designs = std::make_unique<ship::DesignBook>(m_game, currentKinds());
         m_designsDirty = false;
@@ -883,7 +990,8 @@ void Loader::shipDraw(OsmShip ship, double now, bool aboard, bool cloakedExterna
     if (m_isOff || !ship || (!aboard && cloakedExternal))
         return;
     for (const auto& mod : m_running) {
-        if (mod->isOut || !mod->calls.ship_draw || !(mod->manifest.uses & (UseEffects | UseActors | UseWorld | UseUi | UseStorage)))
+        if (mod->isOut || (mod->wasm ? !mod->wasm->hasShipDraw() : !mod->calls.ship_draw) ||
+            !(mod->manifest.uses & (UseEffects | UseParts | UseActors | UseWorld | UseUi | UseStorage)))
             continue;
         ShipDrawPace& p = m_shipDrawPace[mod->manifest.id][ship];
         const uint32_t pace = mod->host->shipPaceOf(ship);
@@ -896,7 +1004,11 @@ void Loader::shipDraw(OsmShip ship, double now, bool aboard, bool cloakedExterna
             continue;
         p.next = (isFirst || now - p.next > period) ? now + period : p.next + period;
         p.drawn = now;
-        call(*mod, [&] { mod->calls.ship_draw(ship, double(mod->since.nsecsElapsed()) / 1e9); });
+        m_parts.beginDraw(mod->manifest.id, ship);
+        if (mod->wasm)
+            callWasm(*mod, [&](WasmMod& w, QString* e) { return w.shipDraw(ship, double(mod->since.nsecsElapsed()) / 1e9, e); });
+        else
+            call(*mod, [&] { mod->calls.ship_draw(ship, double(mod->since.nsecsElapsed()) / 1e9); });
     }
 }
 
@@ -905,12 +1017,16 @@ void Loader::worldTick(double now)
     if (m_isOff)
         return;
     (void)now;
+    tick();
     for (const auto& mod : m_running) {
-        if (mod->isOut || !mod->calls.world_tick)
+        if (mod->isOut || (mod->wasm ? !mod->wasm->hasWorldTick() : !mod->calls.world_tick))
             continue;
         if (!(mod->manifest.uses & (UseEffects | UseActors | UseWorld | UseUi | UseStorage)))
             continue;
-        call(*mod, [&] { mod->calls.world_tick(double(mod->since.nsecsElapsed()) / 1e9); });
+        if (mod->wasm)
+            callWasm(*mod, [&](WasmMod& w, QString* e) { return w.worldTick(double(mod->since.nsecsElapsed()) / 1e9, e); });
+        else
+            call(*mod, [&] { mod->calls.world_tick(double(mod->since.nsecsElapsed()) / 1e9); });
     }
 }
 
@@ -918,13 +1034,24 @@ void Loader::buildingDraw(OsmBuilding building, double now)
 {
     if (m_isOff || !building)
         return;
-    (void)now;
+    const bool aboard = m_buildings.aboard(building);
+    constexpr double kOffBuildingPeriodSec = 0.25; // 4 Hz when not inside this building
     for (const auto& mod : m_running) {
-        if (mod->isOut || !mod->calls.building_draw)
+        if (mod->isOut || (mod->wasm ? !mod->wasm->hasBuildingDraw() : !mod->calls.building_draw))
             continue;
         if (!(mod->manifest.uses & (UseEffects | UseActors | UseWorld | UseUi | UseStorage)))
             continue;
-        call(*mod, [&] { mod->calls.building_draw(building, double(mod->since.nsecsElapsed()) / 1e9); });
+        if (!aboard) {
+            auto& byBd = m_buildingDrawNext[mod->manifest.id];
+            const auto it = byBd.constFind(building);
+            if (it != byBd.constEnd() && now >= it.value() - kOffBuildingPeriodSec && now + 0.002 < it.value())
+                continue;
+            byBd.insert(building, now + kOffBuildingPeriodSec);
+        }
+        if (mod->wasm)
+            callWasm(*mod, [&](WasmMod& w, QString* e) { return w.buildingDraw(building, double(mod->since.nsecsElapsed()) / 1e9, e); });
+        else
+            call(*mod, [&] { mod->calls.building_draw(building, double(mod->since.nsecsElapsed()) / 1e9); });
     }
 }
 
@@ -941,9 +1068,12 @@ void Loader::dispatchUiEvent(const QString& ownerMod, uint32_t kind, uint32_t ac
     for (const auto& mod : m_running) {
         if (mod->isOut || mod->manifest.id != ownerMod)
             continue;
-        if (!(mod->manifest.uses & UseUi) || !mod->calls.event)
+        if (!(mod->manifest.uses & UseUi) || (!mod->wasm && !mod->calls.event))
             return;
-        call(*mod, [&] { mod->calls.event(0, &ev); });
+        if (mod->wasm)
+            callWasm(*mod, [&](WasmMod& w, QString* e) { return w.event(0, &ev, e); });
+        else
+            call(*mod, [&] { mod->calls.event(0, &ev); });
         return;
     }
 }
@@ -1007,6 +1137,8 @@ QVector<draw::Shown> Loader::shown(OsmShip ship, const ship::Design& design, con
             d.packDrawing++;
             continue;
         }
+        if (!d.mod || d.mod->isOut)
+            continue;
         float at[3];
         if (hasEye)
             draw::eyeAt(d.face, eye, at);
@@ -1022,7 +1154,10 @@ QVector<draw::Shown> Loader::shown(OsmShip ship, const ship::Design& design, con
             continue;
         d.next = isFirst || now - d.next > period ? now + period : d.next + period;
         d.drawn = now;
-        call(*d.mod, [&] { d.mod->calls.display_draw(d.display, double(d.mod->since.nsecsElapsed()) / 1e9); });
+        if (d.mod->wasm)
+            callWasm(*d.mod, [&](WasmMod& w, QString* e) { return w.displayDraw(d.display, double(d.mod->since.nsecsElapsed()) / 1e9, e); });
+        else
+            call(*d.mod, [&] { d.mod->calls.display_draw(d.display, double(d.mod->since.nsecsElapsed()) / 1e9); });
     }
     for (const Open& d : qAsConst(on->displays)) {
         if (d.packDef) {
@@ -1152,7 +1287,10 @@ void Loader::openAndClose(OsmShip ship, const ship::Design& design, const double
         putText(info.options, d.face.tag.up ? QStringLiteral("up") : QString());
         const float fwd[3] = {float(d.face.toShip[2]), float(d.face.toShip[6]), float(d.face.toShip[10])};
         d.mod->host->opened(d.display, ship, 0, info.at, fwd);
-        call(*d.mod, [&] { d.mod->calls.display_open(d.display, &info); });
+        if (d.mod->wasm)
+            callWasm(*d.mod, [&](WasmMod& w, QString* e) { return w.displayOpen(d.display, &info, e); });
+        else
+            call(*d.mod, [&] { d.mod->calls.display_open(d.display, &info); });
     }
     m_open.insert(ship, on);
     if (!m_idle.isActive() && m_ships)
@@ -1169,7 +1307,7 @@ void Loader::giveEvents(const QVector<ship::ShipEvent>& events)
         const bool isUi = e.event.kind == OSM_EVENT_INTERACT || e.event.kind == OSM_EVENT_UI_CHOICE;
         const auto on = m_open.constFind(e.ship);
         for (const auto& mod : m_running) {
-            if (!mod->calls.event)
+            if (mod->isOut || (!mod->wasm && !mod->calls.event))
                 continue;
             if (isUi ? !(mod->manifest.uses & UseUi)
                      : (!(mod->manifest.uses & UseEvents) ||
@@ -1179,7 +1317,10 @@ void Loader::giveEvents(const QVector<ship::ShipEvent>& events)
             if (!isUi && !mod->manifest.displays.isEmpty() &&
                 (on == m_open.constEnd() || std::none_of(on->displays.cbegin(), on->displays.cend(), [&](const Open& d) { return d.mod == mod.get(); })))
                 continue;
-            call(*mod, [&] { mod->calls.event(e.ship, &e.event); });
+            if (mod->wasm)
+                callWasm(*mod, [&](WasmMod& w, QString* err) { return w.event(e.ship, &e.event, err); });
+            else
+                call(*mod, [&] { mod->calls.event(e.ship, &e.event); });
         }
     }
 }
@@ -1292,7 +1433,10 @@ void Loader::buildingDrawn(const void* bd, const float origin[3], const double p
             putText(info.options, d.face.tag.up ? QStringLiteral("up") : QString());
             const float fwd[3] = {float(d.face.toShip[2]), float(d.face.toShip[6]), float(d.face.toShip[10])};
             d.mod->host->opened(d.display, 0, building, info.place, fwd);
-            call(*d.mod, [&] { d.mod->calls.display_open(d.display, &info); });
+            if (d.mod->wasm)
+                callWasm(*d.mod, [&](WasmMod& w, QString* e) { return w.displayOpen(d.display, &info, e); });
+            else
+                call(*d.mod, [&] { d.mod->calls.display_open(d.display, &info); });
         }
         known = m_openBuildings.insert(building, on);
     }
@@ -1341,7 +1485,10 @@ void Loader::buildingDrawn(const void* bd, const float origin[3], const double p
             continue;
         d.next = isFirst || now - d.next > period ? now + period : d.next + period;
         d.drawn = now;
-        call(*d.mod, [&] { d.mod->calls.display_draw(d.display, double(d.mod->since.nsecsElapsed()) / 1e9); });
+        if (d.mod->wasm)
+            callWasm(*d.mod, [&](WasmMod& w, QString* e) { return w.displayDraw(d.display, double(d.mod->since.nsecsElapsed()) / 1e9, e); });
+        else
+            call(*d.mod, [&] { d.mod->calls.display_draw(d.display, double(d.mod->since.nsecsElapsed()) / 1e9); });
     }
     for (const Open& d : qAsConst(known->displays)) {
         if (d.packDef) {
@@ -1380,13 +1527,19 @@ void Loader::closeAllBuilding(OsmBuilding building, bool forgetHandle)
     const OnShip on = m_openBuildings.take(building);
     for (const Open& d : on.displays) {
         if (d.mod) {
-            call(*d.mod, [&] { d.mod->calls.display_close(d.display); });
+            if (d.mod->wasm)
+                callWasm(*d.mod, [&](WasmMod& w, QString* e) { return w.displayClose(d.display, e); });
+            else
+                call(*d.mod, [&] { d.mod->calls.display_close(d.display); });
             d.mod->host->closed(d.display);
         }
         m_painter.forget(d.display);
     }
-    if (forgetHandle)
+    if (forgetHandle) {
+        for (auto it = m_buildingDrawNext.begin(); it != m_buildingDrawNext.end(); ++it)
+            it->remove(building);
         m_buildings.forget(building);
+    }
 }
 
 void Loader::closeAll(OsmShip ship)
@@ -1395,7 +1548,10 @@ void Loader::closeAll(OsmShip ship)
     for (const Open& d : on.displays) {
         m_viewscreen.forgetDisplay(d.display);
         if (d.mod) {
-            call(*d.mod, [&] { d.mod->calls.display_close(d.display); });
+            if (d.mod->wasm)
+                callWasm(*d.mod, [&](WasmMod& w, QString* e) { return w.displayClose(d.display, e); });
+            else
+                call(*d.mod, [&] { d.mod->calls.display_close(d.display); });
             d.mod->host->closed(d.display);
         }
         m_painter.forget(d.display);
@@ -1413,6 +1569,9 @@ void Loader::forget(const QVector<OsmShip>& gone)
         m_parts.forgetShip(ship);
         m_viewscreen.forgetShip(ship);
         m_worldNav.forgetShip(ship);
+        for (const auto& mod : m_running)
+            if (mod->host)
+                mod->host->forgetFrame(OSM_FRAME_SHIP, ship);
         for (auto it = m_shipDrawPace.begin(); it != m_shipDrawPace.end(); ++it)
             it->remove(ship);
     }
@@ -1432,8 +1591,13 @@ void Loader::stopMod(const QString& modId)
     for (auto& mod : m_running) {
         if (mod->manifest.id != modId)
             continue;
-        if (!mod->isOut && mod->calls.stop)
-            call(*mod, [&] { mod->calls.stop(); });
+        if (!mod->isOut) {
+            if (mod->wasm)
+                call(*mod, [&] { mod->wasm->stop(); });
+            else if (mod->calls.stop)
+                call(*mod, [&] { mod->calls.stop(); });
+        }
+        mod->wasm.reset();
         mod->isOut = true;
         break;
     }
@@ -1457,11 +1621,17 @@ void Loader::stop()
     const QList<OsmBuilding> bds = m_openBuildings.keys();
     for (const OsmBuilding bd : bds)
         closeAllBuilding(bd);
+    m_buildingDrawNext.clear();
     m_music.shutdown();
     m_viewscreen.cleanup();
     for (auto mod = m_running.rbegin(); mod != m_running.rend(); ++mod) {
-        if ((*mod)->calls.stop)
-            call(**mod, [&] { (*mod)->calls.stop(); });
+        if (!(*mod)->isOut) {
+            if ((*mod)->wasm)
+                call(**mod, [&] { (*mod)->wasm->stop(); });
+            else if ((*mod)->calls.stop)
+                call(**mod, [&] { (*mod)->calls.stop(); });
+        }
+        (*mod)->wasm.reset();
         stopModResources((*mod)->manifest.id);
         (*mod)->isOut = true;
     }
@@ -1484,6 +1654,20 @@ QStringList Loader::running() const
         if (!mod->isOut)
             all << mod->manifest.id;
     return all;
+}
+
+bool Loader::drawsActors() const
+{
+    return std::any_of(m_running.begin(), m_running.end(), [](const auto& mod) { return !mod->isOut && (mod->manifest.uses & UseActors); });
+}
+
+uint32_t Loader::submittedTo(uint32_t frameKind, uint32_t frameHandle) const
+{
+    uint32_t n = 0;
+    for (const auto& mod : m_running)
+        if (!mod->isOut && mod->host)
+            n += mod->host->submittedTo(frameKind, frameHandle);
+    return n;
 }
 
 OsmShip Loader::shipHandle(const DaSc* ship) const

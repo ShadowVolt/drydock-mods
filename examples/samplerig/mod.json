@@ -1,0 +1,25 @@
+{
+  "id": "samplerig",
+  "name": "Sample Animated Rig",
+  "description": "Articulated 3-bone scanner arm (.osmm v2) with looping scan and landing-gear stow clips.",
+  "version": "1.0.0",
+  "api": [
+    1,
+    3
+  ],
+  "kind": "assets",
+  "pack_type": "models",
+  "displays": [],
+  "uses": [],
+  "native": null,
+  "preview": null,
+  "options": [],
+  "mixins": [],
+  "files": {
+    "models.json": "cdc383723f2f1f13f0811ee11002af2918369ab30749103fef68d5ea0b7b7a5d",
+    "scan.osma": "06d124777de169738a761305f63929f6ae60b34e4f7f96c2a4e0164c657c9f7d",
+    "scanner_arm.osmm": "b5b6f457ff8b8af3436e015d075cf0f9005f3111ae2aea69f06f409c42e15ae7",
+    "scanner_arm.png": "2c7da052db207c9002b22ec2edf4ba9df9cb0c85e056066df67ef7720eb2f163",
+    "stow.osma": "792388824d4e7719f68a6e521cbe4c4046d0aa1c5173e09f2d852d22359360ee"
+  }
+}

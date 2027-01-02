@@ -351,12 +351,9 @@ Manifest read(const QJsonObject& in)
     }
 
     const QJsonValue nativeVal = field(in, "native", top);
-    if (nativeVal.isNull()) {
-        if (!m.isAssets())
+    if (!nativeVal.isNull()) {
+        if (!nativeVal.isString() || !fits(nativeVal.toString(), kFile))
             wrong(QStringLiteral("native"), "isn't of the right form");
-    } else if (!nativeVal.isString() || !fits(nativeVal.toString(), kFile)) {
-        wrong(QStringLiteral("native"), "isn't of the right form");
-    } else {
         m.native = nativeVal.toString();
     }
 
@@ -369,6 +366,29 @@ Manifest read(const QJsonObject& in)
 
     if (!field(in, "preview", top).isNull())
         m.preview = text(in, "preview", top, kFile);
+
+    const QJsonValue wasmVal = in.value(QStringLiteral("wasm"));
+    if (!wasmVal.isUndefined() && !wasmVal.isNull()) {
+        if (!wasmVal.isString() || !fits(wasmVal.toString(), kFile))
+            wrong(QStringLiteral("wasm"), "isn't of the right form");
+        m.wasm = wasmVal.toString();
+    }
+
+    if (m.isAssets()) {
+        if (!m.native.isEmpty())
+            wrong(QStringLiteral("native"), "must be null for an asset pack");
+        if (!m.nativeLinux.isEmpty())
+            wrong(QStringLiteral("native_linux"), "must be null or omitted for an asset pack");
+        if (!m.preview.isEmpty())
+            wrong(QStringLiteral("preview"), "must be null for an asset pack");
+        if (!m.wasm.isEmpty())
+            wrong(QStringLiteral("wasm"), "must be null or omitted for an asset pack");
+    } else if (m.uses & UseMixins) {
+        if (m.native.isEmpty() && m.nativeLinux.isEmpty())
+            wrong(QStringLiteral("native"), "is required when \"mixins\" is in uses");
+    } else if (m.native.isEmpty() && m.nativeLinux.isEmpty() && m.wasm.isEmpty() && m.preview.isEmpty()) {
+        wrong(QStringLiteral("native"), "must be set, or one of native_linux, wasm, or preview");
+    }
 
     seen.clear();
     const QJsonArray options = list(in, "options", top, 32);

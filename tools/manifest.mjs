@@ -83,6 +83,9 @@ function look(rule, value, where, wrong) {
     if (value.length < (rule.minItems ?? 0)) wrong.push(`${where} has fewer than ${rule.minItems}`);
     if (value.length > (rule.maxItems ?? Infinity)) wrong.push(`${where} has more than ${rule.maxItems}`);
     if (rule.uniqueItems && new Set(value.map((v) => JSON.stringify(v))).size !== value.length) wrong.push(`${where} has something twice`);
+    if (rule.contains && Array.isArray(value) && !value.some((v) => { const probe = []; look(rule.contains, v, where, probe); return !probe.length; })) {
+      wrong.push(`${where} doesn't contain a matching item`);
+    }
     value.forEach((v, i) => {
       const own = rule.prefixItems?.[i] ?? rule.items;
       if (own !== undefined) look(own, v, `${where}[${i}]`, wrong);
@@ -97,10 +100,14 @@ function look(rule, value, where, wrong) {
       if (own !== undefined) look(own, v, name(key), wrong);
     }
   }
-  if (rule.if && rule.then) {
+  if (rule.if) {
     const probe = [];
     look(rule.if, value, where, probe);
-    if (!probe.length) look(rule.then, value, where, wrong);
+    if (!probe.length && rule.then) look(rule.then, value, where, wrong);
+    else if (probe.length && rule.else) look(rule.else, value, where, wrong);
+  }
+  if (rule.allOf) {
+    for (const sub of rule.allOf) look(sub, value, where, wrong);
   }
 }
 
@@ -130,14 +137,19 @@ export function wrongIn(manifest) {
     if (manifest.native !== null) wrong.push('assets pack must set native to null');
     if (manifest.native_linux !== undefined && manifest.native_linux !== null) wrong.push('assets pack must omit native_linux or set it to null');
     if (manifest.preview !== null) wrong.push('assets pack must set preview to null');
+    if (manifest.wasm !== undefined && manifest.wasm !== null) wrong.push('assets pack must omit wasm or set it to null');
     if (manifest.uses.length > 0) wrong.push('assets pack must have empty uses');
+  } else if (manifest.uses.includes('mixins')) {
+    if (manifest.native === null && !manifest.native_linux) wrong.push('mixin mod must specify native or native_linux');
   } else {
-    if (manifest.native === null && !manifest.native_linux) wrong.push('mod must specify native or native_linux');
+    if (manifest.native === null && !manifest.native_linux && !manifest.wasm && manifest.preview === null) {
+      wrong.push('mod must specify native, native_linux, wasm, or preview');
+    }
   }
   if ((manifest.pack_type === 'models' || manifest.pack_type === 'displays') && !MODEL_PACK_ID_RE.test(manifest.id)) {
     wrong.push(`${manifest.pack_type} pack id "${manifest.id}" must not contain hyphens`);
   }
-  for (const field of ['native', 'native_linux', 'preview']) {
+  for (const field of ['native', 'native_linux', 'preview', 'wasm']) {
     if (typeof manifest[field] === 'string' && !isFlatFilename(manifest[field])) {
       wrong.push(`${field} "${manifest[field]}" must be a flat filename with no path separators`);
     }

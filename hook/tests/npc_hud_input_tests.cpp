@@ -106,12 +106,12 @@ TEST(npc_hud_input_e_collision_rule)
     // Zero offsets or missing lock offset must be guarded safely and never hijack E.
     input.setInteractPromptOffsetsForTest(0, 0);
     view.interactPrompt.clear();
-    input.onUpdateInteract(&view, nullptr, nullptr, nullptr, 0u, false, nullptr, 0);
+    input.onRenderInteractPrompt(&view);
     CHECK(!sendKey(&watched, Qt::Key_E));
     CHECK(events.isEmpty());
 
     input.setInteractPromptOffsetsForTest(0, int(offsetof(MockDesignerView, interactPrompt)));
-    input.onUpdateInteract(&view, nullptr, nullptr, nullptr, 0u, false, nullptr, 0);
+    input.onRenderInteractPrompt(&view);
     CHECK(!sendKey(&watched, Qt::Key_E));
     CHECK(events.isEmpty());
 
@@ -121,18 +121,18 @@ TEST(npc_hud_input_e_collision_rule)
 
     // Non-empty stock prompt (door/console/forage): E NOT consumed, no OSM_EVENT_INTERACT.
     view.interactPrompt = QStringLiteral("Open Airlock Door");
-    input.onUpdateInteract(&view, nullptr, nullptr, nullptr, 0u, true, nullptr, 0);
+    input.onRenderInteractPrompt(&view);
     CHECK(!sendKey(&watched, Qt::Key_E));
     CHECK(events.isEmpty());
 
     view.interactPrompt = QStringLiteral("Forage Berries");
-    input.onUpdateInteract(&view, nullptr, nullptr, nullptr, 0u, true, nullptr, 0);
+    input.onRenderInteractPrompt(&view);
     CHECK(!sendKey(&watched, Qt::Key_E));
     CHECK(events.isEmpty());
 
     // Empty stock prompt + active NPC prompt: E consumed, emits OSM_EVENT_INTERACT.
     view.interactPrompt.clear();
-    input.onUpdateInteract(&view, nullptr, nullptr, nullptr, 0u, false, nullptr, 0);
+    input.onRenderInteractPrompt(&view);
     CHECK(sendKey(&watched, Qt::Key_E));
     CHECK(events.size() == 1);
     if (events.size() == 1) {
@@ -185,7 +185,7 @@ TEST(npc_hud_input_fallback_keys)
     view.interactPrompt = QStringLiteral("Helm Console");
     input.setInteractPromptOffsetsForTest(int(offsetof(MockDesignerView, interactPromptLock)),
                                           int(offsetof(MockDesignerView, interactPrompt)));
-    input.onUpdateInteract(&view, nullptr, nullptr, nullptr, 0u, true, nullptr, 0);
+    input.onRenderInteractPrompt(&view);
     hud.setPrompt(QStringLiteral("npc-mod"), 99u, QStringLiteral("E"), QStringLiteral("Speak"));
 
     CHECK(!sendKey(&watched, Qt::Key_F));
@@ -544,4 +544,221 @@ TEST(npc_hud_input_shaders_gl150)
         CHECK(std::strstr(src, "layout(location") == nullptr);
         CHECK(std::strstr(src, "glVertexAttribDivisor") == nullptr);
     }
+}
+
+TEST(npc_hud_input_camera_frame_pitch_and_persistence)
+{
+    auto nearF = [](float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; };
+    auto makeCameraModel = [](double pitchRad, double camX, double camY, double camZ, double out[16]) {
+        // Upright camera looking toward +Y, pitched upward by +pitchRad (negative = looking down).
+        // row0 (+X_eye) = (1, 0, 0)
+        // row1 (+Y_eye) = (0, -sin(pitch), cos(pitch))
+        // row2 (+Z_eye) = (0, -cos(pitch), -sin(pitch)) so -Z_eye = (0, cos(pitch), sin(pitch))
+        const double c = std::cos(pitchRad);
+        const double s = std::sin(pitchRad);
+        std::memset(out, 0, 16 * sizeof(double));
+        out[0] = 1.0;
+        out[5] = -s;
+        out[6] = -c;
+        out[9] = c;
+        out[10] = -s;
+        out[15] = 1.0;
+        // T = -R * eye
+        out[12] = -(out[0] * camX + out[4] * camY + out[8] * camZ);
+        out[13] = -(out[1] * camX + out[5] * camY + out[9] * camZ);
+        out[14] = -(out[2] * camX + out[6] * camY + out[10] * camZ);
+    };
+
+    const double identityPose[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        10, 20, 30, 1,
+    };
+
+    game::PlayerInput input;
+    input.setPlace(OSM_FRAME_WORLD, 0u, identityPose);
+
+    // Pitched down 45 degrees from eye (10.5, 20.25, 35.4).
+    const double down45 = -3.14159265358979323846 / 4.0;
+    double modelDown[16] = {};
+    makeCameraModel(down45, 10.5, 20.25, 35.4, modelDown);
+    input.setCameraFrame(OSM_FRAME_WORLD, 0u, modelDown);
+
+    OsmPlayerView pv = {};
+    pv.size = sizeof(pv);
+    CHECK(input.playerView(&pv) == 1u);
+    CHECK(nearF(pv.pos[0], 10.f) && nearF(pv.pos[1], 20.f) && nearF(pv.pos[2], 30.f)); // feet preserved from setPlace
+    CHECK(nearF(pv.eye[0], 10.5f) && nearF(pv.eye[1], 20.25f) && nearF(pv.eye[2], 35.4f));
+    CHECK(nearF(pv.look[0], 0.f) && nearF(pv.look[1], float(std::cos(down45))) && nearF(pv.look[2], float(std::sin(down45))));
+
+    // Subsequent setPlace in the same frame updates feet pos without clobbering the pitched ray back to horizontal.
+    const double movedPose[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        11, 22, 30, 1,
+    };
+    input.setPlace(OSM_FRAME_WORLD, 0u, movedPose);
+    CHECK(input.playerView(&pv) == 1u);
+    CHECK(nearF(pv.pos[0], 11.f) && nearF(pv.pos[1], 22.f) && nearF(pv.pos[2], 30.f));
+    CHECK(nearF(pv.eye[0], 10.5f) && nearF(pv.eye[1], 20.25f) && nearF(pv.eye[2], 35.4f));
+    CHECK(nearF(pv.look[2], float(std::sin(down45))));
+
+    // Pitched up 30 degrees (within 1st-person eye tolerance of head at (11, 22, 32.5)).
+    const double up30 = 3.14159265358979323846 / 6.0;
+    double modelUp[16] = {};
+    makeCameraModel(up30, 12.0, 21.0, 34.0, modelUp);
+    input.setCameraFrame(OSM_FRAME_WORLD, 0u, modelUp);
+    CHECK(input.playerView(&pv) == 1u);
+    CHECK(nearF(pv.eye[0], 12.f) && nearF(pv.eye[1], 21.f) && nearF(pv.eye[2], 34.f));
+    CHECK(nearF(pv.look[0], 0.f) && nearF(pv.look[1], float(std::cos(up30))) && nearF(pv.look[2], float(std::sin(up30))));
+
+    // 3rd-person camera pulled 10 ft behind & 4 ft above keeps eye anchored at player's head while preserving pitched look.
+    double model3rd[16] = {};
+    makeCameraModel(up30, 11.0, 12.0, 36.5, model3rd);
+    input.setCameraFrame(OSM_FRAME_WORLD, 0u, model3rd);
+    input.setPlace(OSM_FRAME_WORLD, 0u, movedPose);
+    CHECK(input.playerView(&pv) == 1u);
+    CHECK(nearF(pv.eye[0], 11.f) && nearF(pv.eye[1], 22.f) && nearF(pv.eye[2], 30.f + float(game::PlayerInput::kEyeHeightFt)));
+    CHECK(nearF(pv.look[1], float(std::cos(up30))) && nearF(pv.look[2], float(std::sin(up30))));
+
+    // Degenerate / non-finite camera matrix is ignored cleanly.
+    double badMat[16] = {};
+    std::memcpy(badMat, modelDown, sizeof(badMat));
+    badMat[6] = std::numeric_limits<double>::quiet_NaN();
+    input.setCameraFrame(OSM_FRAME_WORLD, 0u, badMat);
+    CHECK(input.playerView(&pv) == 1u);
+    CHECK(nearF(pv.look[2], float(std::sin(up30))));
+
+    // Switching frame kind resets cached camera frame back to setPlace fallback until updated for the new frame.
+    input.setPlace(OSM_FRAME_SHIP, 5u, identityPose);
+    CHECK(input.playerView(&pv) == 1u);
+    CHECK(nearF(pv.eye[2], 30.f + float(game::PlayerInput::kEyeHeightFt)));
+    CHECK(nearF(pv.look[1], 1.f) && nearF(pv.look[2], 0.f));
+
+    // setCameraFrame for a different frame does not overwrite the active frame.
+    input.setCameraFrame(OSM_FRAME_WORLD, 0u, modelDown);
+    CHECK(input.playerView(&pv) == 1u);
+    CHECK(nearF(pv.look[1], 1.f) && nearF(pv.look[2], 0.f));
+}
+
+TEST(batched_sync_anchors_updates_bubbles_cards_and_prunes)
+{
+    auto nearF = [](float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; };
+    draw::NpcHud hud;
+    double now = 10.0;
+    hud.setClock([&] { return now; });
+
+    const QString m1 = QStringLiteral("m1");
+    const QString m2 = QStringLiteral("m2");
+    const QString roomA = QStringLiteral("3:0");
+    const QString roomB = QStringLiteral("1:5");
+
+    // 1. Seed anchors across two rooms for m1 and one room for m2.
+    const draw::NpcHud::AnchorUpdate batch1[2] = {
+        {10u, {1.f, 2.f, 3.f}},
+        {20u, {4.f, 5.f, 6.f}},
+    };
+    const draw::NpcHud::AnchorUpdate otherRoom[1] = {
+        {30u, {7.f, 8.f, 9.f}},
+    };
+    const draw::NpcHud::AnchorUpdate otherMod[1] = {
+        {40u, {11.f, 12.f, 13.f}},
+    };
+    hud.syncAnchorsForMod(m1, roomA, batch1, 2u);
+    hud.syncAnchorsForMod(m1, roomB, otherRoom, 1u);
+    hud.syncAnchorsForMod(m2, roomA, otherMod, 1u);
+
+    // 2. Open speech bubbles on actors 10, 20, 30, 40, a prompt on actor 20, and a dialogue card on actor 10.
+    CHECK(hud.speechBubble(m1, 10u, QStringLiteral("Hello 10"), 5.f, 0u) != 0u);
+    CHECK(hud.speechBubble(m1, 20u, QStringLiteral("Hello 20"), 5.f, 0u) != 0u);
+    CHECK(hud.speechBubble(m1, 30u, QStringLiteral("Hello 30"), 5.f, 0u) != 0u);
+    CHECK(hud.speechBubble(m2, 40u, QStringLiteral("Hello 40"), 5.f, 0u) != 0u);
+    hud.setPrompt(m1, 20u, QStringLiteral("E"), QStringLiteral("Talk to 20"));
+    const OsmDialogueCard card10 = makeCard(10u, "Speaker 10", "Crew", "Initial line.", 2u);
+    CHECK(hud.openCard(m1, &card10) != 0u);
+
+    // 3. Sync m1 in roomA with only actor 10 at a new position (dropping actor 20).
+    const draw::NpcHud::AnchorUpdate batch2[1] = {
+        {10u, {5.f, 6.f, 7.f}},
+    };
+    hud.syncAnchorsForMod(m1, roomA, batch2, 1u);
+
+    // 4. Verify card & bubble updates for actor 10, pruning of actor 20, and isolation of roomB / m2.
+    CHECK(hud.hasActiveCard());
+    const draw::NpcHud::CardEntry activeCard = hud.activeCard();
+    CHECK(activeCard.actorId == 10u && activeCard.hasAnchor);
+    CHECK(nearF(activeCard.anchorPos[0], 5.f) && nearF(activeCard.anchorPos[1], 6.f) && nearF(activeCard.anchorPos[2], 7.f));
+    CHECK(!hud.hasActivePrompt());
+    CHECK(hud.activePromptActor() == 0u);
+
+    auto findBubble = [](const QVector<draw::NpcHud::BubbleEntry>& list, const QString& mod, uint32_t actorId) -> const draw::NpcHud::BubbleEntry* {
+        for (const auto& b : list) {
+            if (b.modId == mod && b.actorId == actorId)
+                return &b;
+        }
+        return nullptr;
+    };
+
+    const auto live1 = hud.liveBubbles(now);
+    CHECK(live1.size() == 3);
+    const auto* b10 = findBubble(live1, m1, 10u);
+    const auto* b20 = findBubble(live1, m1, 20u);
+    const auto* b30 = findBubble(live1, m1, 30u);
+    const auto* b40 = findBubble(live1, m2, 40u);
+    CHECK(b10 != nullptr && b10->hasPos && b10->roomKey == roomA);
+    if (b10)
+        CHECK(nearF(b10->pos[0], 5.f) && nearF(b10->pos[1], 6.f) && nearF(b10->pos[2], 7.f));
+    CHECK(b20 == nullptr);
+    CHECK(b30 != nullptr && b30->hasPos && b30->roomKey == roomB);
+    if (b30)
+        CHECK(nearF(b30->pos[0], 7.f) && nearF(b30->pos[1], 8.f) && nearF(b30->pos[2], 9.f));
+    CHECK(b40 != nullptr && b40->hasPos && b40->roomKey == roomA);
+    if (b40)
+        CHECK(nearF(b40->pos[0], 11.f) && nearF(b40->pos[1], 12.f) && nearF(b40->pos[2], 13.f));
+
+    // Actor 20's anchor was pruned: a new bubble for actor 20 has no anchor position.
+    CHECK(hud.speechBubble(m1, 20u, QStringLiteral("After prune"), 5.f, 0u) != 0u);
+    const auto live1b = hud.liveBubbles(now);
+    const auto* b20After = findBubble(live1b, m1, 20u);
+    CHECK(b20After != nullptr && !b20After->hasPos);
+
+    // 5. Empty frame sync for m1 in roomA prunes actor 10's anchor, bubble, and prompt while keeping roomB and m2 intact.
+    hud.setPrompt(m1, 10u, QStringLiteral("E"), QStringLiteral("Talk to 10"));
+    hud.syncAnchorsForMod(m1, roomA, nullptr, 0u);
+    CHECK(!hud.hasActivePrompt());
+
+    const auto live2 = hud.liveBubbles(now);
+    CHECK(findBubble(live2, m1, 10u) == nullptr);
+    const auto* b30After = findBubble(live2, m1, 30u);
+    const auto* b40After = findBubble(live2, m2, 40u);
+    CHECK(b30After != nullptr && b30After->hasPos && b30After->roomKey == roomB);
+    CHECK(b40After != nullptr && b40After->hasPos && b40After->roomKey == roomA);
+
+    // Confirm actor 10's anchor is gone while actor 30's anchor in roomB still exists.
+    const OsmDialogueCard card10Again = makeCard(10u, "Speaker 10", "Crew", "No anchor.", 1u);
+    CHECK(hud.openCard(m1, &card10Again) != 0u);
+    CHECK(!hud.activeCard().hasAnchor);
+    const OsmDialogueCard card30 = makeCard(30u, "Speaker 30", "Crew", "Still anchored.", 1u);
+    CHECK(hud.openCard(m1, &card30) != 0u);
+    CHECK(hud.activeCard().hasAnchor);
+    CHECK(nearF(hud.activeCard().anchorPos[0], 7.f) && nearF(hud.activeCard().anchorPos[1], 8.f) && nearF(hud.activeCard().anchorPos[2], 9.f));
+
+    // Empty-modId fallback sync updates bubbles without a scoped anchor, without clobbering scoped anchors.
+    const draw::NpcHud::AnchorUpdate fallbackBatch[2] = {
+        {50u, {21.f, 22.f, 23.f}},
+        {40u, {99.f, 99.f, 99.f}},
+    };
+    CHECK(hud.speechBubble(m1, 50u, QStringLiteral("Fallback 50"), 5.f, 0u) != 0u);
+    hud.syncAnchorsForMod(QString(), roomA, fallbackBatch, 2u);
+    const auto live3 = hud.liveBubbles(now);
+    const auto* b50 = findBubble(live3, m1, 50u);
+    const auto* b40Scoped = findBubble(live3, m2, 40u);
+    CHECK(b50 != nullptr && b50->hasPos && b50->roomKey == roomA);
+    if (b50)
+        CHECK(nearF(b50->pos[0], 21.f) && nearF(b50->pos[1], 22.f) && nearF(b50->pos[2], 23.f));
+    CHECK(b40Scoped != nullptr && b40Scoped->hasPos);
+    if (b40Scoped)
+        CHECK(nearF(b40Scoped->pos[0], 11.f) && nearF(b40Scoped->pos[1], 12.f) && nearF(b40Scoped->pos[2], 13.f));
 }

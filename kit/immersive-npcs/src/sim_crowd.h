@@ -205,6 +205,8 @@ public:
 
     static uint32_t clipForState(NpcState st);
     static NpcState representativeStateForClip(uint32_t clip_id);
+    static float phaseRate(NpcState st, float move_speed_ft_s);
+    static std::string buildingLabel(const OsmBuildingInfo* b, bool is_home);
 
     void setPlayerView(const OsmPlayerView& view);
     void setNightMode(bool is_night) { m_shipNightOverride = is_night; }
@@ -222,7 +224,8 @@ public:
                   const std::vector<OsmRosterEntry>& roster,
                   const IdentityStore& ids,
                   Density density,
-                  uint32_t nearby_moored_or_docked = 0);
+                  uint32_t nearby_moored_or_docked = 0,
+                  int32_t crew_override = -1);
     void removeShip(OsmShip ship);
 
     // Synchronizes outdoor city/military-base/outpost crowd.
@@ -243,6 +246,16 @@ public:
     void buildShipInstances(OsmShip ship, std::vector<OsmActorInstance>& out) const;
     void buildWorldInstances(std::vector<OsmActorInstance>& out) const;
     void setActiveBuildingInterior(OsmBuilding building, const ShipNavData* interior_nav, double now_s);
+    void syncLiveBuildingInterior(OsmBuilding building,
+                                  const ShipNavData* interior_nav,
+                                  const OsmCityInfo& city,
+                                  uint64_t city_entity_id,
+                                  const LocalClock& clock,
+                                  const IdentityStore& ids,
+                                  Density density,
+                                  uint32_t arrivals,
+                                  double now_s);
+    uint32_t takeLiveInteriorDepartures();
     void buildBuildingInstances(OsmBuilding building, std::vector<OsmActorInstance>& out) const;
 
     uint32_t shipActorCount(OsmShip ship) const;
@@ -344,7 +357,10 @@ private:
     void populateShipActors(ShipBatch& batch,
                             const std::vector<OsmRosterEntry>& roster,
                             const IdentityStore& ids,
-                            uint32_t target_count);
+                            uint32_t target_count,
+                            bool nav_rebuilt = false,
+                            bool allow_trim_in_view = true,
+                            bool ready_rooms_only = false);
     void populateWorldActors(WorldBatch& batch,
                              const CityNav& city_nav,
                              const IdentityStore& ids,
@@ -381,11 +397,33 @@ private:
     const PropCache* m_propCache = nullptr;
     uint32_t m_dialogueActiveActor = 0;
     std::vector<BanterEvent> m_pendingBanter;
+    struct LiveInteriorState {
+        OsmBuilding building = 0;
+        std::shared_ptr<ShipNavData> nav;
+        CrowdSoA soa;
+        std::vector<uint8_t> traits;
+        std::vector<float> stay_timer;
+        std::unordered_map<uint32_t, uint32_t> spot_reservations;
+        OsmCityInfo city = {};
+        uint64_t city_entity_id = 0;
+        LocalClock clock;
+        double last_seen_s = 0.0;
+        float stale_timer = 0.0f;
+        uint32_t serial = 0;
+        uint32_t departures = 0;
+        bool danger = false;
+    };
+
+    void stepLiveInterior(float dt_s);
+    void spawnLiveInteriorActor(const IdentityStore& ids, bool from_door, uint32_t seed_salt);
+    void removeLiveInteriorActor(uint32_t idx);
+
     OsmBuilding m_activeInteriorBuilding = 0;
     std::shared_ptr<const ShipNavData> m_activeInteriorNav;
     double m_activeInteriorLastSeenS = 0.0;
     float m_activeInteriorStaleTimer = 0.0f;
     std::unordered_map<uint32_t, uint32_t> m_interiorSpotReservations;
+    LiveInteriorState m_liveInterior;
 
     // Reusable zero-allocation spatial hash & spot-selection scratch buffers.
     std::vector<int32_t> m_hashHead;

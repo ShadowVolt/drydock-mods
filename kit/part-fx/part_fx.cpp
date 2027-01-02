@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Animated 3D ship parts, custom model rigs, and part-anchored dynamic lights (API 1.1).
+// Animated 3D ship parts, custom model rigs, and part-anchored dynamic lights (API 1.3).
 // Parses #osm1-anim-..., #osm1-light-..., and #osm1-model-<pack>-<id> tags independently,
 // hides stock parts via osm_part_hide, transforms meshes around pivot (c/lo/hi) with smooth
 // easing at 60 Hz active / 10 Hz resting, transforms linked lights by the same 4x4 matrix,
-// and parses "models" packs' models.json rigs within hard budgets.
+// and parses "models" packs' models.json rigs within hard budgets. Models without bones are meshes this mod draws; those with
+// bones (.osmm version 2) are actors, which the host skins on the graphics card while this mod picks clips and phases.
 #define OSM_MAIN
 #define OSM_HAS_SHIP_DRAW
 #include "osm.h"
@@ -13,6 +14,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,13 +30,25 @@ constexpr int kMaxTaggedQuery = 128;
 constexpr int kMaxStationsQuery = 64;
 constexpr int kMaxCachedRigs = 32;
 constexpr int kMaxRigNodes = 64;
-constexpr uint32_t kMaxModelsJsonBytes = 131072;
-constexpr uint32_t kMaxPackBytes = 16u * 1024u * 1024u;
-constexpr uint32_t kMaxPackTriangles = 100000u;
-constexpr uint32_t kMaxTextureDim = 1024u;
-constexpr uint32_t kMaxTextureRgbaBytes = 4u * 1024u * 1024u;
-constexpr uint32_t kMaxTextureFileBytes = 4u * 1024u * 1024u;
+constexpr int kMaxPlays = 64;
+constexpr int kMaxModels = 256;
+constexpr int kMaxClips = 256;
+constexpr int kMaxJoints = 64;
+constexpr int kMaxActorsPerShip = 256;
+constexpr uint32_t kJointNameBytes = 32;
+constexpr uint32_t kJointRecordBytes = 124;
+constexpr uint32_t kClipNameBytes = 72;
+constexpr uint32_t kMaxModelsJsonBytes = 262144;
+constexpr uint32_t kMaxFileBytes = 4u * 1024u * 1024u;
+constexpr uint32_t kMaxPackBytes = 32u * 1024u * 1024u;
+constexpr uint32_t kMaxPackTriangles = 200000u;
+constexpr uint32_t kMaxRigTriangles = 50000u;
+constexpr uint32_t kMaxTextureDim = 2048u;
+constexpr uint32_t kMaxTextureRgbaBytes = 16u * 1024u * 1024u;
 
+constexpr double kFadeSec = 0.25;
+constexpr double kRemakeSec = 5.0;
+constexpr double kSlowSec = 10.0;
 constexpr double kScanIntervalSec = 2.0;
 constexpr double kOptionPollSec = 1.0;
 constexpr double kEaseRate = 6.0;
@@ -100,6 +114,85 @@ struct ModelSpec {
   int trigger = TRIG_ALWAYS;
 };
 
+enum ModelKind {
+  MODEL_NEW = 0,
+  MODEL_FAILED,
+  MODEL_STATIC,
+  MODEL_RIG
+};
+
+enum LoopKind {
+  LOOP_FILE = 0, // as the .osma says
+  LOOP_ON,
+  LOOP_OFF
+};
+
+// A model file with its picture, for all nodes of all ships that show it.
+struct ModelAsset {
+  bool used = false;
+  int kind = MODEL_NEW;
+  char pack[48] = {};
+  char mesh[104] = {};
+  char texture[104] = {};
+  float emissive = 0.0f;
+  bool doubleSided = false;
+  float min[3] = {0.0f, 0.0f, 0.0f};
+  float max[3] = {0.0f, 0.0f, 0.0f};
+  OsmMesh staticMesh = 0;
+  OsmArchetype archetype = 0;
+  bool ready = false;
+  bool pictureChecked = false;
+  bool slowTold = false;
+  double made = 0.0;
+  int jointCount = 0;
+  int clipCount = 0;
+  char joints[kMaxJoints][kJointNameBytes] = {};
+  char clips[kMaxPlays][kClipNameBytes] = {};
+};
+
+struct ClipAsset {
+  bool used = false;
+  char pack[48] = {};
+  char name[kClipNameBytes] = {};
+  OsmClip handle = 0;
+  uint32_t frames = 0;
+  float fps = 0.0f;
+  bool loop = false;
+  int jointCount = 0;
+  char joints[kMaxJoints][kJointNameBytes] = {};
+};
+
+// What the files read from a pack add up to.
+struct PackUse {
+  char pack[48] = {};
+  uint64_t triangles = 0;
+  uint64_t bytes = 0;
+};
+
+// An entry of a rig's "clips".
+struct Play {
+  char name[kClipNameBytes] = {}; // empty: the first clip of each model
+  int trigger = TRIG_ALWAYS;
+  double speed = 0.0;
+  int loop = LOOP_FILE;
+  bool once = false;
+  double seconds = 0.0;
+};
+
+struct TrackSlot {
+  int play = 0;
+  bool isHeld = false; // stands at the clip's start
+  double t = 0.0;      // seconds into the clip
+};
+
+// Where the clips of one rig on one part are: `old` fades into `cur`.
+struct Track {
+  bool hasBegun = false;
+  TrackSlot cur;
+  TrackSlot old;
+  double fade = 0.0;
+};
+
 struct RigNode {
   char name[40] = {};
   char parent[40] = {};
@@ -112,11 +205,7 @@ struct RigNode {
   int pivot = PIVOT_C;
   AnimSpec anim;
   LightSpec light;
-  OsmMesh mesh = 0;
-  bool meshAttempted = false;
-  bool hasBounds = false;
-  float min[3] = {0.0f, 0.0f, 0.0f};
-  float max[3] = {0.0f, 0.0f, 0.0f};
+  int model = 0; // 0 = none, otherwise (place in gModels + 1)
 };
 
 struct CachedRig {
@@ -126,8 +215,13 @@ struct CachedRig {
   char id[40] = {};
   int nodeCount = 0;
   RigNode nodes[kMaxRigNodes];
-  uint32_t packTrisUsed = 0;
-  uint32_t packBytesUsed = 0;
+  bool hasPlays = false;
+  int playCount = 0;
+  Play plays[kMaxPlays];
+  int16_t clipOf[kMaxRigNodes][kMaxPlays] = {}; // place in gClips, -1 = none
+  bool hasBones = false;
+  int loaded = 0; // nodes whose model was read
+  int bound = 0;  // plays whose clips were read
 };
 
 struct PartEntry {
@@ -145,18 +239,20 @@ struct PartEntry {
   double phase = 0.0; // deg for spin, cycles for others
   double nodePhase[kMaxRigNodes] = {};
   float nodeWeight[kMaxRigNodes] = {};
+  Track track;
 };
 
 struct ShipTracker {
   OsmShip ship = 0;
   bool seen = false;
-  double lastSeen = -1e9;
+  double lastSeen = 0.0;
   double lastScan = 0.0;
   double lastTick = 0.0;
   uint32_t lastPace = 0;
   int partCount = 0;
   PartEntry parts[kMaxAnimatedPerShip];
   uint32_t activeLightSlots = 0;
+  bool hasActors = false;
 };
 
 struct Options {
@@ -170,6 +266,24 @@ double gNow = 0.0;
 double gLastOptionPoll = -1e9;
 ShipTracker gShips[kMaxShips];
 CachedRig gRigs[kMaxCachedRigs];
+ModelAsset gModels[kMaxModels];
+ClipAsset gClips[kMaxClips];
+PackUse gPackUse[kMaxCachedRigs];
+OsmActorInstance gActors[kMaxActorsPerShip];
+int gActorCount = 0;
+int gLoadsLeft = 0; // files of rigs with bones that this draw may still read
+alignas(8) uint8_t gFileBuf[kMaxFileBytes];
+uint8_t gPictureBuf[kMaxFileBytes];
+uint8_t gRgbaBuf[kMaxTextureRgbaBytes];
+
+bool evalTrigger(int trig, bool hasState, const OsmShipState& state, bool anySeated);
+
+void clearFiles() {
+  for (CachedRig& rig : gRigs) rig.used = false;
+  for (ModelAsset& a : gModels) a.used = false, a.staticMesh = 0, a.archetype = 0;
+  for (ClipAsset& c : gClips) c.used = false;
+  for (PackUse& u : gPackUse) u = PackUse{};
+}
 
 // ---------------------------------------------------------------- String helpers
 
@@ -989,6 +1103,48 @@ bool parseRigNode(const char*& p, const char* end, RigNode& node) {
   return false;
 }
 
+// "swing", or { "name": "swing", "trigger": "pwr", "speed": 1, "loop": false }
+bool parsePlay(const char*& p, const char* end, Play& play) {
+  play = Play{};
+  play.speed = 1.0;
+  p = skipWs(p, end);
+  if (p < end && *p == '"') {
+    if (!parseJsonString(p, end, play.name, sizeof(play.name))) return false;
+  } else {
+    if (p >= end || *p != '{') return false;
+    ++p;
+    while (true) {
+      p = skipWs(p, end);
+      if (p < end && *p == '}') { ++p; break; }
+      char key[32];
+      if (!parseJsonString(p, end, key, sizeof(key))) return false;
+      p = skipWs(p, end);
+      if (p >= end || *p != ':') return false;
+      ++p;
+      if (strcmp(key, "name") == 0) {
+        if (!parseJsonString(p, end, play.name, sizeof(play.name))) return false;
+      } else if (strcmp(key, "trigger") == 0) {
+        char val[32];
+        if (!parseJsonString(p, end, val, sizeof(val)) || !parseTriggerName(val, play.trigger)) return false;
+      } else if (strcmp(key, "speed") == 0) {
+        if (!parseJsonNumber(p, end, play.speed) || !(play.speed > 0.0)) return false;
+        if (play.speed > 100.0) play.speed = 100.0;
+      } else if (strcmp(key, "loop") == 0) {
+        bool loop = false;
+        if (!parseJsonBool(p, end, loop)) return false;
+        play.loop = loop ? LOOP_ON : LOOP_OFF;
+      } else if (!skipJsonValue(p, end)) {
+        return false;
+      }
+      p = skipWs(p, end);
+      if (p < end && *p == ',') { ++p; continue; }
+      if (p < end && *p == '}') { ++p; break; }
+      return false;
+    }
+  }
+  return play.name[0] != '\0';
+}
+
 bool parseModelsJsonForRig(const char* json, uint32_t len, const char* wantId, CachedRig& out) {
   if (!isValidRigId(wantId)) return false;
   const char* p = skipWs(json, json + len);
@@ -1014,7 +1170,10 @@ bool parseModelsJsonForRig(const char* json, uint32_t len, const char* wantId, C
         ++p;
         char rigId[40] = {};
         int nodeCount = 0;
-        RigNode tempNodes[kMaxRigNodes];
+        static RigNode tempNodes[kMaxRigNodes];
+        static Play tempPlays[kMaxPlays];
+        bool hasPlays = false;
+        int playCount = 0;
         while (p < end) {
           p = skipWs(p, end);
           if (p < end && *p == '}') { ++p; break; }
@@ -1040,6 +1199,22 @@ bool parseModelsJsonForRig(const char* json, uint32_t len, const char* wantId, C
               if (p < end && *p == ']') { ++p; break; }
               return false;
             }
+          } else if (strcmp(rkey, "clips") == 0) {
+            p = skipWs(p, end);
+            if (p >= end || *p != '[') return false;
+            ++p;
+            hasPlays = true;
+            while (p < end) {
+              p = skipWs(p, end);
+              if (p < end && *p == ']') { ++p; break; }
+              Play play;
+              if (!parsePlay(p, end, play)) return false;
+              if (playCount < kMaxPlays) tempPlays[playCount++] = play;
+              p = skipWs(p, end);
+              if (p < end && *p == ',') { ++p; continue; }
+              if (p < end && *p == ']') { ++p; break; }
+              return false;
+            }
           } else {
             if (!skipJsonValue(p, end)) return false;
           }
@@ -1051,6 +1226,9 @@ bool parseModelsJsonForRig(const char* json, uint32_t len, const char* wantId, C
         if (isValidRigId(rigId) && strcmp(rigId, wantId) == 0 && nodeCount > 0) {
           out.nodeCount = nodeCount;
           for (int i = 0; i < nodeCount; ++i) out.nodes[i] = tempNodes[i];
+          out.hasPlays = hasPlays;
+          out.playCount = playCount;
+          for (int i = 0; i < playCount; ++i) out.plays[i] = tempPlays[i];
           // Resolve parent indices safely (must reference an earlier node to avoid cycles).
           for (int i = 0; i < nodeCount; ++i) {
             out.nodes[i].parentSlot = 0;
@@ -1084,6 +1262,17 @@ uint32_t readU32LE(const uint8_t* p) {
          (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+uint32_t readU16LE(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+}
+
+float readF32LE(const uint8_t* p) {
+  uint32_t v = readU32LE(p);
+  float f = 0.0f;
+  memcpy(&f, &v, sizeof(f));
+  return f;
+}
+
 void computeMeshAabb(const float* pos, uint32_t vCount, float outMin[3], float outMax[3]) {
   if (!pos || vCount == 0) {
     outMin[0] = outMin[1] = outMin[2] = 0.0f;
@@ -1102,73 +1291,348 @@ void computeMeshAabb(const float* pos, uint32_t vCount, float outMin[3], float o
   }
 }
 
-// Loads a simple packed OSMM v1 mesh file (and optional PNG texture) from a "models" pack if present and within budget.
-OsmMesh tryLoadRigMesh(CachedRig& rig, RigNode& node) {
-  if (node.meshAttempted) return node.mesh;
-  node.meshAttempted = true;
-  if (!node.meshFile[0]) return 0;
+void logFile(const char* pack, const char* file, const char* what) {
+  char line[320];
+  snprintf(line, sizeof(line), "%s: %s %s", pack, file, what);
+  osm_log(line);
+}
 
-  constexpr uint32_t kMaxMeshRead = 2u * 1024u * 1024u;
-  static uint8_t buf[kMaxMeshRead];
-  static uint8_t texBuf[kMaxTextureFileBytes];
-  static uint8_t rgbaBuf[kMaxTextureRgbaBytes];
-  uint32_t n = osm_pack_file(rig.pack, node.meshFile, buf, kMaxMeshRead);
-  if (n < 16 || n > kMaxMeshRead || memcmp(buf, "OSMM", 4) != 0) return 0;
-  if (rig.packBytesUsed + n > kMaxPackBytes) return 0;
+PackUse& useOfPack(const char* pack) {
+  for (PackUse& u : gPackUse) {
+    if (u.pack[0] && strcmp(u.pack, pack) == 0) return u;
+  }
+  for (PackUse& u : gPackUse) {
+    if (u.pack[0]) continue;
+    copyStr(u.pack, sizeof(u.pack), pack);
+    return u;
+  }
+  return gPackUse[kMaxCachedRigs - 1];
+}
 
-  uint32_t ver = readU32LE(buf + 4);
-  uint32_t vCount = readU32LE(buf + 8);
-  uint32_t iCount = readU32LE(buf + 12);
-  if (ver != 1 || vCount == 0 || iCount == 0 || (iCount % 3) != 0) return 0;
-  uint32_t tris = iCount / 3;
-  if (rig.packTrisUsed + tris > kMaxPackTriangles) return 0;
+// ---------------------------------------------------------------- .osmm and .osma files
 
-  uint64_t need = 16ull + static_cast<uint64_t>(vCount) * 32ull + static_cast<uint64_t>(iCount) * 4ull;
-  if (need > n) return 0;
+// A name of a fixed 32 bytes: 1 to 31 of them, the rest 0.
+bool readJointName(const uint8_t* p, char out[kJointNameBytes]) {
+  memcpy(out, p, kJointNameBytes);
+  size_t len = 0;
+  while (len < kJointNameBytes && out[len]) ++len;
+  if (len == 0 || len == kJointNameBytes) return false;
+  for (size_t i = len; i < kJointNameBytes; ++i) {
+    if (out[i]) return false;
+  }
+  return true;
+}
 
-  const float* pos = reinterpret_cast<const float*>(buf + 16);
-  const float* nrm = reinterpret_cast<const float*>(buf + 16 + vCount * 12);
-  const float* uv = reinterpret_cast<const float*>(buf + 16 + vCount * 24);
-  const uint32_t* idx = reinterpret_cast<const uint32_t*>(buf + 16 + vCount * 32);
-
-  OsmMeshDesc desc{};
-  desc.positions = pos;
-  desc.normals = nrm;
-  desc.uvs = uv;
-  desc.vertex_count = vCount;
-  desc.indices = idx;
-  desc.index_count = iCount;
-  desc.emissive = node.emissive;
-  desc.double_sided = node.doubleSided ? 1u : 0u;
-  desc.pack_id = rig.pack;
-
-  uint32_t texBytes = 0;
-  if (node.textureFile[0]) {
-    uint32_t tn = osm_pack_file(rig.pack, node.textureFile, texBuf, kMaxTextureFileBytes);
-    if (tn > 0 && tn <= kMaxTextureFileBytes &&
-        static_cast<uint64_t>(rig.packBytesUsed) + n + tn <= kMaxPackBytes) {
-      uint32_t tw = 0;
-      uint32_t th = 0;
-      if (osm_image_decode(texBuf, tn, &tw, &th, rgbaBuf, kMaxTextureRgbaBytes) &&
-          tw > 0 && th > 0 && tw <= kMaxTextureDim && th <= kMaxTextureDim &&
-          static_cast<uint64_t>(tw) * static_cast<uint64_t>(th) * 4ull <= kMaxTextureRgbaBytes) {
-        desc.texture_rgba = rgbaBuf;
-        desc.texture_w = tw;
-        desc.texture_h = th;
-        texBytes = tn;
-      }
+// Checks a whole .osmm version 2 and takes from it what the mod itself needs. Returns what is wrong with it, or null.
+const char* readRigFile(const uint8_t* buf, uint32_t n, ModelAsset& out) {
+  if (n < 24) return words::kDamaged;
+  const uint64_t v = readU32LE(buf + 8), idx = readU32LE(buf + 12);
+  const uint32_t joints = readU32LE(buf + 16), clips = readU32LE(buf + 20);
+  if (v == 0 || idx < 3 || idx % 3 != 0) return words::kDamaged;
+  if (idx / 3 > kMaxRigTriangles) return words::kTooManyTriangles;
+  if (joints == 0 || joints > uint32_t(kMaxJoints) || clips > uint32_t(kMaxPlays)) return words::kDamaged;
+  const uint64_t indicesAt = 24 + v * 32, bonesAt = indicesAt + idx * 4, weightsAt = bonesAt + v * 4;
+  const uint64_t jointsAt = weightsAt + v * 4, namesAt = jointsAt + uint64_t(joints) * kJointRecordBytes;
+  if (namesAt > n) return words::kDamaged;
+  for (uint64_t i = 0; i < v * 8; ++i) {
+    if (!isfinite(readF32LE(buf + 24 + i * 4))) return words::kDamaged;
+  }
+  for (uint64_t i = 0; i < idx; ++i) {
+    if (readU32LE(buf + indicesAt + i * 4) >= v) return words::kDamaged;
+  }
+  for (uint64_t i = 0; i < v; ++i) {
+    uint32_t sum = 0;
+    for (int k = 0; k < 4; ++k) {
+      if (buf[bonesAt + i * 4 + k] >= joints) return words::kDamaged;
+      sum += buf[weightsAt + i * 4 + k];
+    }
+    if (sum != 255) return words::kDamaged;
+  }
+  for (uint32_t j = 0; j < joints; ++j) {
+    const uint8_t* rec = buf + jointsAt + j * kJointRecordBytes;
+    const int parent = static_cast<int16_t>(readU16LE(rec + 32));
+    if (!readJointName(rec, out.joints[j]) || parent < -1 || parent >= int(j)) return words::kDamaged;
+    for (uint32_t k = 36; k < kJointRecordBytes; k += 4) {
+      if (!isfinite(readF32LE(rec + k))) return words::kDamaged;
     }
   }
-
-  OsmMesh m = osm_mesh_create(&desc);
-  if (m) {
-    node.mesh = m;
-    computeMeshAabb(pos, vCount, node.min, node.max);
-    node.hasBounds = true;
-    rig.packTrisUsed += tris;
-    rig.packBytesUsed += n + texBytes;
+  uint64_t at = namesAt;
+  for (uint32_t c = 0; c < clips; ++c) {
+    const uint64_t from = at;
+    while (at < n && buf[at]) ++at;
+    if (at >= n || at == from) return words::kDamaged;
+    copyStr(out.clips[c], sizeof(out.clips[c]), reinterpret_cast<const char*>(buf + from));
+    ++at;
   }
-  return m;
+  if (at != n) return words::kDamaged;
+  out.jointCount = int(joints);
+  out.clipCount = int(clips);
+  computeMeshAabb(reinterpret_cast<const float*>(buf + 24), uint32_t(v), out.min, out.max);
+  return nullptr;
+}
+
+// The number of the clip in gClips, or -1 when it can't be played. Each file is tried once.
+int findOrLoadClip(const char* pack, const char* name) {
+  int slot = -1;
+  for (int i = 0; i < kMaxClips; ++i) {
+    if (!gClips[i].used) {
+      slot = i;
+      break;
+    }
+    if (strcmp(gClips[i].pack, pack) == 0 && strcmp(gClips[i].name, name) == 0) return gClips[i].handle ? i : -1;
+  }
+  if (slot < 0) {
+    logFile(pack, name, words::kTooManyClips);
+    return -1;
+  }
+  ClipAsset& clip = gClips[slot];
+  clip = ClipAsset{};
+  clip.used = true;
+  copyStr(clip.pack, sizeof(clip.pack), pack);
+  copyStr(clip.name, sizeof(clip.name), name);
+  char file[kClipNameBytes + 8];
+  snprintf(file, sizeof(file), "%.*s%s", int(kClipNameBytes - 1), name, words::kClipExt);
+
+  PackUse& use = useOfPack(pack);
+  const uint32_t n = isSafePackFileName(file) ? osm_pack_file(pack, file, gFileBuf, kMaxFileBytes) : 0;
+  if (n == 0 || n > kMaxFileBytes) {
+    logFile(pack, file, words::kMissing);
+    return -1;
+  }
+  if (use.bytes + uint64_t(n) > kMaxPackBytes) {
+    logFile(pack, file, words::kPackTooLarge);
+    return -1;
+  }
+  const uint32_t joints = n >= 24 ? readU16LE(gFileBuf + 20) : 0;
+  const uint32_t frames = n >= 24 ? readU16LE(gFileBuf + 12) : 0;
+  bool good = n >= 24 && memcmp(gFileBuf, "OSMA", 4) == 0 && readU16LE(gFileBuf + 4) == 1 && frames > 0 && joints > 0 &&
+              joints <= uint32_t(kMaxJoints);
+  if (good && gFileBuf[15] != 1) {
+    logFile(pack, file, words::kBodyClip);
+    return -1;
+  }
+  const float fps = good ? readF32LE(gFileBuf + 8) : 0.0f;
+  good = good && isfinite(fps) && fps > 0.0f && 24ull + joints * 32ull + uint64_t(frames) * joints * 48ull == n;
+  for (uint32_t j = 0; good && j < joints; ++j) good = readJointName(gFileBuf + 24 + j * 32, clip.joints[j]);
+  if (good) clip.handle = osm_clip_load(pack, file);
+  if (!clip.handle) {
+    logFile(pack, file, words::kDamaged);
+    return -1;
+  }
+  clip.jointCount = int(joints);
+  clip.frames = frames;
+  clip.fps = fps;
+  clip.loop = gFileBuf[14] != 0;
+  use.bytes += n;
+  return slot;
+}
+
+bool sharesJoint(const ModelAsset& model, const ClipAsset& clip) {
+  for (int j = 0; j < model.jointCount; ++j) {
+    for (int k = 0; k < clip.jointCount; ++k) {
+      if (strcmp(model.joints[j], clip.joints[k]) == 0) return true;
+    }
+  }
+  return false;
+}
+
+// Decodes the node's picture into gRgbaBuf. What is wrong with it goes to the log, and the model stays plain.
+bool decodePicture(const ModelAsset& a, uint32_t& w, uint32_t& h, uint32_t& bytes) {
+  if (!a.texture[0]) return false;
+  const uint32_t n = osm_pack_file(a.pack, a.texture, gPictureBuf, kMaxFileBytes);
+  if (n == 0 || n > kMaxFileBytes) {
+    logFile(a.pack, a.texture, words::kMissing);
+    return false;
+  }
+  if (!osm_image_decode(gPictureBuf, n, &w, &h, gRgbaBuf, kMaxTextureRgbaBytes) || w == 0 || h == 0 || w > kMaxTextureDim ||
+      h > kMaxTextureDim || static_cast<uint64_t>(w) * h * 4ull > kMaxTextureRgbaBytes) {
+    logFile(a.pack, a.texture, words::kBadPicture);
+    return false;
+  }
+  bytes = n;
+  return true;
+}
+
+// Reads the model of a node: a static mesh is made at once, of a rig with bones only the file is read here.
+void loadModel(ModelAsset& a) {
+  const uint32_t n = osm_pack_file(a.pack, a.mesh, gFileBuf, kMaxFileBytes);
+  if (n == 0 || n > kMaxFileBytes) return logFile(a.pack, a.mesh, words::kMissing);
+  if (n < 16 || memcmp(gFileBuf, "OSMM", 4) != 0) return logFile(a.pack, a.mesh, words::kDamaged);
+  const uint32_t ver = readU32LE(gFileBuf + 4);
+  const uint32_t vCount = readU32LE(gFileBuf + 8);
+  const uint32_t iCount = readU32LE(gFileBuf + 12);
+  if ((ver != 1 && ver != 2) || vCount == 0 || iCount == 0 || (iCount % 3) != 0) return logFile(a.pack, a.mesh, words::kDamaged);
+  const uint32_t tris = iCount / 3;
+  PackUse& use = useOfPack(a.pack);
+  if (use.triangles + uint64_t(tris) > kMaxPackTriangles || use.bytes + uint64_t(n) > kMaxPackBytes) {
+    return logFile(a.pack, a.mesh, words::kPackTooLarge);
+  }
+
+  if (ver == 2) {
+    if (const char* wrong = readRigFile(gFileBuf, n, a)) return logFile(a.pack, a.mesh, wrong);
+    a.kind = MODEL_RIG;
+    use.triangles += tris;
+    use.bytes += n;
+    return;
+  }
+
+  const uint64_t need = 16ull + static_cast<uint64_t>(vCount) * 32ull + static_cast<uint64_t>(iCount) * 4ull;
+  if (need > n) return logFile(a.pack, a.mesh, words::kDamaged);
+  const float* pos = reinterpret_cast<const float*>(gFileBuf + 16);
+  OsmMeshDesc desc{};
+  desc.positions = pos;
+  desc.normals = reinterpret_cast<const float*>(gFileBuf + 16 + vCount * 12);
+  desc.uvs = reinterpret_cast<const float*>(gFileBuf + 16 + vCount * 24);
+  desc.vertex_count = vCount;
+  desc.indices = reinterpret_cast<const uint32_t*>(gFileBuf + 16 + vCount * 32);
+  desc.index_count = iCount;
+  desc.emissive = a.emissive;
+  desc.double_sided = a.doubleSided ? 1u : 0u;
+  desc.pack_id = a.pack;
+
+  uint32_t tw = 0, th = 0, texBytes = 0;
+  if (decodePicture(a, tw, th, texBytes)) {
+    desc.texture_rgba = gRgbaBuf;
+    desc.texture_w = tw;
+    desc.texture_h = th;
+  }
+  a.staticMesh = osm_mesh_create(&desc);
+  if (!a.staticMesh) return logFile(a.pack, a.mesh, words::kRefused);
+  a.kind = MODEL_STATIC;
+  computeMeshAabb(pos, vCount, a.min, a.max);
+  use.triangles += tris;
+  use.bytes += n + texBytes;
+}
+
+// Hands a rig with bones to the host, which skins it. Its picture is the node's, or the .png named like the model.
+void makeArchetype(ModelAsset& a) {
+  OsmArchetypeDesc desc{};
+  desc.body_scale_hint = 1.0f;
+  copyStr(desc.custom_pack_id, sizeof(desc.custom_pack_id), a.pack);
+  copyStr(desc.custom_rig_file, sizeof(desc.custom_rig_file), a.mesh);
+  if (a.texture[0]) {
+    if (!a.pictureChecked) {
+      uint32_t w = 0, h = 0, bytes = 0;
+      if (decodePicture(a, w, h, bytes)) useOfPack(a.pack).bytes += bytes;
+      a.pictureChecked = true;
+    }
+    copyStr(desc.outfit_pack_id, sizeof(desc.outfit_pack_id), a.pack);
+    copyStr(desc.outfit_tex_file, sizeof(desc.outfit_tex_file), a.texture);
+  }
+  a.made = gNow;
+  a.ready = false;
+  // The API has 64 bytes for a file's name.
+  a.archetype = strlen(a.mesh) < sizeof(desc.custom_rig_file) && strlen(a.texture) < sizeof(desc.outfit_tex_file)
+                    ? osm_archetype_from_species(&desc)
+                    : 0;
+  if (!a.archetype) {
+    a.kind = MODEL_FAILED;
+    logFile(a.pack, a.mesh, words::kRefused);
+  }
+}
+
+// The host may throw an archetype out of its cache when others need the room; it is made again after a while.
+bool archetypeReady(ModelAsset& a) {
+  if (a.kind != MODEL_RIG) return false;
+  if (!a.archetype) {
+    if (gNow - a.made >= kRemakeSec && gLoadsLeft > 0) {
+      --gLoadsLeft;
+      makeArchetype(a);
+    }
+    return false;
+  }
+  const uint32_t state = osm_archetype_ready(a.archetype);
+  a.ready = state == 1;
+  if (state > 1) {
+    osm_archetype_free(a.archetype);
+    a.archetype = 0;
+  } else if (!a.ready && !a.slowTold && gNow - a.made > kSlowSec) {
+    a.slowTold = true;
+    logFile(a.pack, a.mesh, words::kRefused);
+  }
+  return a.ready;
+}
+
+// The number of the node's model in gModels plus 1, 0 when there is no room for another.
+int modelSlot(const CachedRig& rig, const RigNode& node) {
+  for (int i = 0; i < kMaxModels; ++i) {
+    ModelAsset& a = gModels[i];
+    if (!a.used) {
+      a = ModelAsset{};
+      a.used = true;
+      a.made = -1e9;
+      a.emissive = node.emissive;
+      a.doubleSided = node.doubleSided;
+      copyStr(a.pack, sizeof(a.pack), rig.pack);
+      copyStr(a.mesh, sizeof(a.mesh), node.meshFile);
+      copyStr(a.texture, sizeof(a.texture), node.textureFile);
+      return i + 1;
+    }
+    if (strcmp(a.pack, rig.pack) == 0 && strcmp(a.mesh, node.meshFile) == 0 && strcmp(a.texture, node.textureFile) == 0 &&
+        a.emissive == node.emissive && a.doubleSided == node.doubleSided) {
+      return i + 1;
+    }
+  }
+  logFile(rig.pack, node.meshFile, words::kTooManyModels);
+  return 0;
+}
+
+ModelAsset* modelOf(const RigNode& node) {
+  return node.model > 0 ? &gModels[node.model - 1] : nullptr;
+}
+
+// Which clip file each node with bones takes for a play: the nodes whose model names it, or else all that have its bones.
+void bindPlay(CachedRig& rig, int p) {
+  Play& play = rig.plays[p];
+  bool isNamed = false;
+  for (int n = 0; n < rig.nodeCount && play.name[0]; ++n) {
+    const ModelAsset* a = modelOf(rig.nodes[n]);
+    for (int c = 0; a && a->kind == MODEL_RIG && c < a->clipCount; ++c) isNamed = isNamed || strcmp(a->clips[c], play.name) == 0;
+  }
+  bool isFirst = true;
+  for (int n = 0; n < rig.nodeCount; ++n) {
+    rig.clipOf[n][p] = -1;
+    const ModelAsset* a = modelOf(rig.nodes[n]);
+    if (!a || a->kind != MODEL_RIG) continue;
+    bool takes = !play.name[0] && a->clipCount > 0;
+    for (int c = 0; c < a->clipCount && !takes && isNamed; ++c) takes = strcmp(a->clips[c], play.name) == 0;
+    if (!takes && (isNamed || !play.name[0])) continue;
+    const int clip = findOrLoadClip(rig.pack, play.name[0] ? play.name : a->clips[0]);
+    if (clip < 0 || (!takes && !sharesJoint(*a, gClips[clip]))) continue;
+    rig.clipOf[n][p] = static_cast<int16_t>(clip);
+    if (isFirst) play.once = play.loop == LOOP_FILE ? !gClips[clip].loop : play.loop == LOOP_OFF;
+    isFirst = false;
+    const double steps = gClips[clip].loop && !play.once ? gClips[clip].frames : gClips[clip].frames - 1;
+    const double seconds = steps / gClips[clip].fps;
+    if (seconds > play.seconds) play.seconds = seconds;
+  }
+  if (isFirst && play.name[0]) logFile(rig.pack, play.name, words::kNothingToMove);
+}
+
+// Brings in the files of a rig, those with bones one a draw so that no picture waits for a whole pack. True when all are in.
+bool loadRig(CachedRig& rig) {
+  while (rig.loaded < rig.nodeCount) {
+    RigNode& node = rig.nodes[rig.loaded];
+    if (node.meshFile[0]) {
+      if (gLoadsLeft <= 0) return false;
+      node.model = modelSlot(rig, node);
+      ModelAsset* a = modelOf(node);
+      if (a && a->kind == MODEL_NEW) {
+        a->kind = MODEL_FAILED;
+        loadModel(*a);
+        if (a->kind == MODEL_RIG) --gLoadsLeft;
+      }
+      if (a && a->kind == MODEL_RIG) rig.hasBones = true;
+    }
+    ++rig.loaded;
+  }
+  if (!rig.hasBones) return true;
+  while (rig.bound < rig.playCount) {
+    if (gLoadsLeft <= 0) return false;
+    --gLoadsLeft;
+    bindPlay(rig, rig.bound++);
+  }
+  return true;
 }
 
 int findOrLoadRig(const char* pack, const char* id) {
@@ -1195,20 +1659,135 @@ int findOrLoadRig(const char* pack, const char* id) {
   if (n > 0 && n <= kMaxModelsJsonBytes) {
     jsonBuf[n] = '\0';
     parseModelsJsonForRig(reinterpret_cast<const char*>(jsonBuf), n, id, rig);
+    if (!rig.valid) logFile(pack, id, words::kNotInPack);
+  }
+  // Without a list of clips, each model with bones plays the first of its own.
+  if (!rig.hasPlays) {
+    rig.playCount = 1;
+    rig.plays[0].speed = 1.0;
   }
   return rig.valid ? slot : -1;
 }
 
 void freeAllRigs() {
-  for (int i = 0; i < kMaxCachedRigs; ++i) {
-    if (!gRigs[i].used) continue;
-    for (int n = 0; n < gRigs[i].nodeCount; ++n) {
-      if (gRigs[i].nodes[n].mesh) {
-        osm_mesh_free(gRigs[i].nodes[n].mesh);
-        gRigs[i].nodes[n].mesh = 0;
-      }
+  for (ModelAsset& a : gModels) {
+    if (a.staticMesh) osm_mesh_free(a.staticMesh);
+    if (a.archetype) osm_archetype_free(a.archetype);
+  }
+  clearFiles();
+}
+
+// ---------------------------------------------------------------- Clips and triggers
+
+double phaseOf(const ClipAsset& clip, const Play& play, const TrackSlot& slot) {
+  if (slot.isHeld || clip.frames < 2) return 0.0;
+  if (play.once) {
+    double u = slot.t * clip.fps / (clip.frames - 1);
+    if (u > 1.0) u = 1.0;
+    // A looping file goes on from its last pose to its first, so the last pose lies before 1.
+    return clip.loop ? u * (clip.frames - 1) / clip.frames : u;
+  }
+  const double turns = slot.t * clip.fps / (clip.loop ? clip.frames : clip.frames - 1);
+  return turns - floor(turns);
+}
+
+bool advance(const CachedRig& rig, TrackSlot& slot, double dt) {
+  if (slot.isHeld) return false;
+  const Play& play = rig.plays[slot.play];
+  if (play.once && slot.t >= play.seconds) return false;
+  slot.t += dt * play.speed;
+  if (play.once && slot.t > play.seconds) slot.t = play.seconds;
+  return play.seconds > 0.0;
+}
+
+// The last clip in the list whose trigger is on plays. With none on, the model stands as the first clip starts. A clip that
+// plays once runs back to its start when its own trigger goes off. The app has the same rules in rig-player.ts.
+// Returns true while something moves.
+bool stepTrack(const CachedRig& rig, Track& tr, double dt, bool rigActive, bool isTriggeredRig, bool hasState,
+               const OsmShipState& state, bool anySeated) {
+  int want = -1;
+  for (int p = 0; p < rig.playCount; ++p) {
+    if (rigActive && evalTrigger(rig.plays[p].trigger, hasState, state, anySeated)) want = p;
+  }
+  const TrackSlot next = want >= 0 ? TrackSlot{want, false, 0.0} : TrackSlot{0, true, 0.0};
+  if (!tr.hasBegun) {
+    tr.cur = next;
+    tr.fade = 1.0;
+    // A gear that is out when the ship comes into view doesn't come out once more.
+    if (want >= 0 && rig.plays[want].once && (isTriggeredRig || rig.plays[want].trigger != TRIG_ALWAYS)) tr.cur.t = rig.plays[want].seconds;
+    tr.hasBegun = hasState;
+    return want >= 0;
+  }
+
+  bool isOn = tr.cur.isHeld == next.isHeld && tr.cur.play == next.play;
+  bool moves = false;
+  if (!isOn && tr.fade < 1.0) {
+    // A fade is finished before the next begins, or turned round.
+    if (tr.old.isHeld == next.isHeld && tr.old.play == next.play) {
+      const TrackSlot was = tr.cur;
+      tr.cur = tr.old;
+      tr.old = was;
+      tr.fade = 1.0 - tr.fade;
+      isOn = true;
     }
-    gRigs[i] = CachedRig{};
+  } else if (!isOn) {
+    const Play& play = rig.plays[tr.cur.play];
+    if (!tr.cur.isHeld && play.once && want < tr.cur.play && tr.cur.t > 0.0) {
+      tr.cur.t -= dt * play.speed;
+      if (tr.cur.t < 0.0) tr.cur.t = 0.0;
+      return true;
+    }
+    const bool isSamePose = tr.cur.play == next.play && tr.cur.t <= 0.0;
+    tr.old = tr.cur;
+    tr.cur = next;
+    tr.fade = isSamePose ? 1.0 : 0.0;
+  }
+  if (advance(rig, tr.cur, dt)) moves = true;
+  if (tr.fade < 1.0) {
+    advance(rig, tr.old, dt);
+    tr.fade += dt / kFadeSec;
+    if (tr.fade > 1.0) tr.fade = 1.0;
+    moves = true;
+  }
+  return moves;
+}
+
+// One model with bones, where its node stands.
+void addActor(const CachedRig& rig, int n, const ModelAsset& a, const Track& tr, const float mat[16]) {
+  if (gActorCount >= kMaxActorsPerShip) return;
+  OsmActorInstance& actor = gActors[gActorCount++];
+  actor = OsmActorInstance{};
+  actor.archetype = a.archetype;
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 4; ++c) actor.xform[r * 4 + c] = mat[c * 4 + r];
+  }
+  const int now = rig.playCount ? rig.clipOf[n][tr.cur.play] : -1;
+  const int before = rig.playCount && tr.fade < 1.0 ? rig.clipOf[n][tr.old.play] : -1;
+  // Clip 0 is the pose the model rests in.
+  if (now >= 0) {
+    actor.clip_a = actor.clip_b = gClips[now].handle;
+    actor.phase_a = actor.phase_b = static_cast<float>(phaseOf(gClips[now], rig.plays[tr.cur.play], tr.cur));
+  }
+  if (tr.fade < 1.0) {
+    const float w = static_cast<float>(tr.fade * tr.fade * (3.0 - 2.0 * tr.fade));
+    if (now < 0 && before >= 0) {
+      actor.clip_a = 0;
+      actor.phase_a = 0.0f;
+      actor.clip_b = gClips[before].handle;
+      actor.phase_b = static_cast<float>(phaseOf(gClips[before], rig.plays[tr.old.play], tr.old));
+      actor.blend = 1.0f - w;
+    } else {
+      actor.clip_a = before >= 0 ? gClips[before].handle : 0;
+      actor.phase_a = before >= 0 ? static_cast<float>(phaseOf(gClips[before], rig.plays[tr.old.play], tr.old)) : 0.0f;
+      actor.blend = w;
+    }
+  }
+  actor.tint_rgba = 0xFFFFFFFFu;
+  for (float& l : actor.light) l = -1.0f;
+  if (a.doubleSided) actor.flags |= OSM_ACTOR_TWO_SIDED;
+  if (a.emissive > 0.0f) {
+    actor.flags |= OSM_ACTOR_GLOW;
+    for (int c = 0; c < 3; ++c) actor.light[c] = a.emissive;
   }
 }
 
@@ -1254,6 +1833,7 @@ ShipTracker* findOrAddShip(OsmShip ship) {
     for (uint32_t s = 0; s < uint32_t(kMaxLightsPerShip); ++s) {
       osm_light_clear(gShips[slot].ship, s);
     }
+    if (gShips[slot].hasActors) osm_actors_submit(OSM_FRAME_SHIP, gShips[slot].ship, gActors, sizeof(OsmActorInstance), 0);
   }
   gShips[slot] = ShipTracker{};
   gShips[slot].ship = ship;
@@ -1274,6 +1854,8 @@ void unhideAllForShip(ShipTracker& st) {
     if (st.activeLightSlots & (1u << slot)) osm_light_clear(st.ship, slot);
   }
   st.activeLightSlots = 0;
+  if (st.hasActors) osm_actors_submit(OSM_FRAME_SHIP, st.ship, gActors, sizeof(OsmActorInstance), 0);
+  st.hasActors = false;
 }
 
 bool evalTrigger(int trig, bool hasState, const OsmShipState& state, bool anySeated) {
@@ -1366,7 +1948,7 @@ void rescanTaggedParts(ShipTracker& st, double now) {
   uint32_t count = osm_parts_tagged(st.ship, words::kTagPrefix, tagged, sizeof(OsmTaggedPart), kMaxTaggedQuery);
   if (count > kMaxTaggedQuery) count = kMaxTaggedQuery;
 
-  PartEntry next[kMaxAnimatedPerShip];
+  static PartEntry next[kMaxAnimatedPerShip];
   int nextCount = 0;
 
   for (uint32_t i = 0; i < count && nextCount < kMaxAnimatedPerShip; ++i) {
@@ -1395,6 +1977,7 @@ void rescanTaggedParts(ShipTracker& st, double now) {
         entry.phase = st.parts[k].phase;
         memcpy(entry.nodePhase, st.parts[k].nodePhase, sizeof(entry.nodePhase));
         memcpy(entry.nodeWeight, st.parts[k].nodeWeight, sizeof(entry.nodeWeight));
+        if (strcmp(entry.model.pack, st.parts[k].model.pack) == 0 && strcmp(entry.model.id, st.parts[k].model.id) == 0) entry.track = st.parts[k].track;
         break;
       }
     }
@@ -1432,7 +2015,7 @@ int osm_mod_start(void) {
   readOptions();
   gLastOptionPoll = 0.0;
   for (int i = 0; i < kMaxShips; ++i) gShips[i] = ShipTracker{};
-  for (int i = 0; i < kMaxCachedRigs; ++i) gRigs[i] = CachedRig{};
+  clearFiles();
   osm_log(words::kStarted);
   return 1;
 }
@@ -1487,6 +2070,8 @@ void osm_ship_draw(OsmShip ship, double seconds) {
   uint32_t usedLightMask = 0;
   bool needHighPace = false;
   bool needMedPace = false;
+  gActorCount = 0;
+  gLoadsLeft = 1;
 
   for (int i = 0; i < st->partCount; ++i) {
     PartEntry& pe = st->parts[i];
@@ -1517,7 +2102,7 @@ void osm_ship_draw(OsmShip ship, double seconds) {
       buildAnimMatrix(pe.anim, pivot, pe.weight, pe.phase, partMat);
 
       if (pe.mesh) osm_draw_mesh(ship, pe.mesh, partMat, 0xFFFFFFFFu, 0.0f);
-    } else if (pe.hidden && !pe.model.valid) {
+    } else if (pe.hidden && !(pe.model.valid && gOpt.customModels && pe.rigSlot > 0)) {
       osm_part_hide(ship, pe.partId, 0);
       pe.hidden = false;
       pe.weight = 0.0f;
@@ -1535,11 +2120,16 @@ void osm_ship_draw(OsmShip ship, double seconds) {
     // 3. #osm1-model-<pack>-<id> custom rig
     if (pe.model.valid && gOpt.customModels && pe.rigSlot > 0 && pe.rigSlot <= kMaxCachedRigs) {
       CachedRig& rig = gRigs[pe.rigSlot - 1];
-      if (!pe.hidden) {
-        osm_part_hide(ship, pe.partId, 1);
-        pe.hidden = true;
-      }
+      const bool isLoaded = loadRig(rig);
+      if (!isLoaded) needHighPace = true;
       bool rigActive = evalTrigger(pe.model.trigger, hasState, state, anySeated);
+      if (isLoaded && rig.hasBones &&
+          stepTrack(rig, pe.track, dt, rigActive, pe.model.trigger != TRIG_ALWAYS, hasState, state, anySeated)) {
+        needHighPace = true;
+      }
+      // The part itself stays on show until there is something to put in its place.
+      bool isDrawn = true;
+      for (int n = 0; n < rig.nodeCount; ++n) isDrawn = isDrawn && !rig.nodes[n].meshFile[0];
 
       float worldMats[kMaxRigNodes][16];
       for (int n = 0; n < rig.nodeCount; ++n) {
@@ -1547,8 +2137,7 @@ void osm_ship_draw(OsmShip ship, double seconds) {
         float localBase[16];
         matTranslate(localBase, node.offset[0], node.offset[1], node.offset[2]);
 
-        // Load mesh first so its AABB bounds are available for per-node pivot calculation.
-        OsmMesh m = tryLoadRigMesh(rig, node);
+        ModelAsset* model = modelOf(node);
 
         float localAnim[16];
         matIdentity(localAnim);
@@ -1556,8 +2145,8 @@ void osm_ship_draw(OsmShip ship, double seconds) {
           bool nodeAct = rigActive && evalTrigger(node.anim.trigger, hasState, state, anySeated);
           if (stepAnim(node.anim, nodeAct, dt, pe.nodeWeight[n], pe.nodePhase[n])) needHighPace = true;
           float nodePivot[3] = {0.0f, 0.0f, 0.0f};
-          if (node.hasBounds) {
-            computePivot(node.min, node.max, node.anim.motion, node.anim.axis, node.pivot, nodePivot);
+          if (model) {
+            computePivot(model->min, model->max, node.anim.motion, node.anim.axis, node.pivot, nodePivot);
           }
           buildAnimMatrix(node.anim, nodePivot, pe.nodeWeight[n], pe.nodePhase[n], localAnim);
         }
@@ -1573,7 +2162,17 @@ void osm_ship_draw(OsmShip ship, double seconds) {
           matMul(rootT, localMat, worldMats[n]);
         }
 
-        if (m) osm_draw_mesh(ship, m, worldMats[n], 0xFFFFFFFFu, node.emissive);
+        if (model && model->kind == MODEL_STATIC) {
+          osm_draw_mesh(ship, model->staticMesh, worldMats[n], 0xFFFFFFFFu, node.emissive);
+          isDrawn = true;
+        } else if (model && isLoaded && model->kind == MODEL_RIG) {
+          if (archetypeReady(*model)) {
+            addActor(rig, n, *model, pe.track, worldMats[n]);
+            isDrawn = true;
+          } else if (!model->slowTold) {
+            needHighPace = true;
+          }
+        }
 
         if (node.light.valid) {
           const float origin[3] = {0.0f, 0.0f, 0.0f};
@@ -1581,7 +2180,16 @@ void osm_ship_draw(OsmShip ship, double seconds) {
                         static_cast<uint32_t>(pe.partId * 64 + n));
         }
       }
+      if (isDrawn && !pe.hidden) {
+        osm_part_hide(ship, pe.partId, 1);
+        pe.hidden = true;
+      }
     }
+  }
+
+  if (gActorCount > 0 || st->hasActors) {
+    osm_actors_submit(OSM_FRAME_SHIP, ship, gActors, sizeof(OsmActorInstance), static_cast<uint32_t>(gActorCount));
+    st->hasActors = gActorCount > 0;
   }
 
   // Clear light slots that were active last frame but are no longer used.

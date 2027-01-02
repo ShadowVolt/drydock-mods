@@ -330,7 +330,7 @@ const Row kRows[] = {
     F32(OsmCityInfo, wind_fps, 184),
     U32(OsmCityInfo, flags, 196),
 
-    SIZE(OsmBuildingInfo, 196),
+    SIZE(OsmBuildingInfo, 340),
     U32(OsmBuildingInfo, handle, 0),
     U32(OsmBuildingInfo, industry_type, 4),
     U32(OsmBuildingInfo, capitol_id, 8),

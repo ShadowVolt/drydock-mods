@@ -31,13 +31,19 @@ Drydock mods: license notices
    - dr_flac.h v0.13.5 (Public Domain / MIT-0) by David Reid (https://github.com/mackron/dr_libs) — FLAC decoding.
    - dr_wav.h (MIT, clean-room single-header PCM/float WAV decoder in this repository) — WAV decoding.
 
-5. Interoperability Attribution
+5. Apache-2.0 with LLVM Exception: Wasmtime v52.0.1 C API (fetched at build time)
+
+   By Bytecode Alliance and contributors (https://github.com/bytecodealliance/wasmtime, release v52.0.1).
+   The official x86_64 C API static library (libwasmtime.a) and headers are downloaded and SHA-256 verified during build,
+   not vendored in this repository, and linked statically into the hook. See the LICENSE file included in the release archive.
+
+6. Interoperability Attribution
 
    Shared display tag conventions (`#osd2-` / `-f<height>` / `-holo`), Linux hook coexistence
    markers, and multi-key signing interoperability were coordinated with crazykristi
    (https://github.com/crazykristi/openshores-hooks-linux).
 
-6. Synthesized audio: Default Ship Computer Voice & SFX (kit/voice-default/*.ogg, kit/announcer/*.ogg, kit/immersion/*.ogg)
+7. Synthesized audio: Default Ship Computer Voice & SFX (kit/voice-default/*.ogg, kit/announcer/*.ogg, kit/immersion/*.ogg)
 
    The 19 Ogg Vorbis callout clips in kit/voice-default were synthesized with Google
    Gemini 3.8 Flash TTS and mastered with ffmpeg at 24 kHz mono Vorbis.

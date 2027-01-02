@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "models.json",
-  "description": "Defines static or skeletal (.osmm v2) multi-piece 3D rigs inside a models or npc asset pack (max 200,000 triangles and 32 MB unpacked bytes per pack; <= 64 joints and <= 50,000 triangles per skeletal rig).",
+  "description": "The models of a models pack: pieces that stand still, move by themselves (motion) or have bones and play clips (.osmm version 2 with .osma files). Up to 200,000 triangles and 32 MB unpacked per pack, 64 bones and 50,000 triangles per model with bones.",
   "type": "object",
   "additionalProperties": false,
   "required": ["rigs"],
   "properties": {
-    "rig_version": { "enum": [1, 2] },
-    "joints_max": { "type": "integer", "minimum": 1, "maximum": 64 },
+    "rig_version": { "enum": [1, 2], "description": "Not needed: each .osmm says its own version." },
+    "joints_max": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Not needed: each .osmm says its own number of bones." },
     "rigs": {
       "type": "array",
       "minItems": 1,
@@ -19,11 +19,27 @@
         "properties": {
           "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
           "name": { "type": "string", "minLength": 1, "maxLength": 60 },
-          "rig_version": { "enum": [1, 2] },
+          "rig_version": { "enum": [1, 2], "description": "Not needed: each .osmm says its own version." },
           "clips": {
+            "description": "What the models with bones play. Of the clips whose trigger is on, the last in the list plays; with none on, the model stands as the first one starts. Left out: each model plays the first clip of its own, all the time. Empty: it rests.",
             "type": "array",
             "maxItems": 64,
-            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" }
+            "items": {
+              "anyOf": [
+                { "$ref": "#/$defs/clip_name" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name"],
+                  "properties": {
+                    "name": { "$ref": "#/$defs/clip_name" },
+                    "trigger": { "enum": ["always", "pwr", "ftl", "alert", "gear", "seat", "dmg"] },
+                    "speed": { "type": "number", "exclusiveMinimum": 0, "maximum": 100 },
+                    "loop": { "type": "boolean", "description": "false: plays once, holds its end, and runs back when the trigger goes off. Left out: as the .osma says." }
+                  }
+                }
+              ]
+            }
           },
           "nodes": {
             "type": "array",
@@ -73,6 +89,7 @@
     }
   },
   "$defs": {
+    "clip_name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$", "description": "The name of an .osma file of the pack, without .osma." },
     "file": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$" },
     "vec3": {
       "type": "array",

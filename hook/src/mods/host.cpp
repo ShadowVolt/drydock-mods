@@ -3,6 +3,7 @@
 
 #include "core/mixins.h"
 #include "files.h"
+#include "game/calls.h"
 #include "modlimits.h"
 #include "os/os.h"
 
@@ -158,8 +159,15 @@ struct Host::Calls
         const uint32_t size = std::min(out->size, uint32_t(sizeof(OsmShipState)));
         OsmShipState state = {};
         const bool known = h->may(UseShip, "osm_ship_state") && h->m_needs.ships && h->m_needs.ships->state(ship, &state);
-        if (!known)
+        if (!known) {
             state = {};
+        } else if (state.dominant_species[0] == '\0' && h->m_needs.worldNav) {
+            const QString sp = h->m_needs.worldNav->shipDominantSpecies(ship);
+            if (!sp.isEmpty()) {
+                ship::putText(state.dominant_species, sp);
+                state.has |= OSM_HAS_CREW_META;
+            }
+        }
         state.size = size;
         std::memcpy(out, &state, size);
         return known;
@@ -946,17 +954,38 @@ struct Host::Calls
     static uint32_t actorsSubmit(void* self, uint32_t frameKind, uint32_t frameHandle, const OsmActorInstance* list, uint32_t stride, uint32_t count)
     {
         Host* h = of(self);
-        if (!h->may(UseActors, "osm_actors_submit") || !h->m_needs.actors || !list || !count ||
-            stride < sizeof(uint32_t) || count > std::numeric_limits<uint32_t>::max() / stride)
+        if (!h->may(UseActors, "osm_actors_submit") || !h->m_needs.actors)
             return 0;
+        // Nobody: the batch of this frame is taken away.
+        if (!list || !count) {
+            list = nullptr;
+            count = 0;
+        } else if (stride < sizeof(uint32_t) || count > std::numeric_limits<uint32_t>::max() / stride) {
+            return 0;
+        }
         const bool syncAnchors = h->m_needs.npcHud && (h->m_mod.uses & UseUi);
         QVector<draw::Actors::AcceptedAnchor> acceptedAnchors;
         const uint32_t accepted = h->m_needs.actors->submit(h->m_mod.id, frameKind, frameHandle, list, stride, count,
                                                             syncAnchors ? &acceptedAnchors : nullptr);
-        if (syncAnchors && !acceptedAnchors.isEmpty()) {
+        if (syncAnchors && (count == 0u || accepted > 0u)) {
             const QString roomKey = QStringLiteral("%1:%2").arg(frameKind).arg(frameHandle);
-            for (const draw::Actors::AcceptedAnchor& a : qAsConst(acceptedAnchors))
-                h->m_needs.npcHud->setActorAnchorForMod(h->m_mod.id, a.actorId, a.pos, roomKey);
+            QVector<draw::NpcHud::AnchorUpdate> updates;
+            updates.reserve(acceptedAnchors.size());
+            for (const draw::Actors::AcceptedAnchor& a : qAsConst(acceptedAnchors)) {
+                draw::NpcHud::AnchorUpdate u;
+                u.actorId = a.actorId;
+                std::copy_n(a.pos, 3, u.pos);
+                updates.append(u);
+            }
+            h->m_needs.npcHud->syncAnchorsForMod(h->m_mod.id, roomKey, updates.constData(), size_t(updates.size()));
+        }
+        if (count == 0u || accepted > 0u) {
+            const uint64_t frame = (uint64_t(frameKind) << 32) | frameHandle;
+            QMutexLocker locked(&h->m_lock);
+            if (accepted)
+                h->m_submitted.insert(frame, accepted);
+            else
+                h->m_submitted.remove(frame);
         }
         return accepted;
     }
@@ -1216,6 +1245,22 @@ struct Host::Calls
     }
 };
 
+uint32_t Host::submittedTo(uint32_t frameKind, uint32_t frameHandle) const
+{
+    QMutexLocker locked(&m_lock);
+    return m_submitted.value((uint64_t(frameKind) << 32) | frameHandle, 0u);
+}
+
+void Host::forgetFrame(uint32_t frameKind, uint32_t frameHandle)
+{
+    if (m_needs.actors && (m_mod.uses & UseActors))
+        m_needs.actors->submit(m_mod.id, frameKind, frameHandle, nullptr, 0, 0, nullptr);
+    if (m_needs.npcHud && (m_mod.uses & UseUi))
+        m_needs.npcHud->keepAnchorsForMod(m_mod.id, QStringLiteral("%1:%2").arg(frameKind).arg(frameHandle), {});
+    QMutexLocker locked(&m_lock);
+    m_submitted.remove((uint64_t(frameKind) << 32) | frameHandle);
+}
+
 Host::Host(const Manifest& mod, Needs needs) : m_mod(mod), m_needs(std::move(needs))
 {
     m_table = {
@@ -1363,6 +1408,22 @@ bool Host::may(Use use, const char* call)
 void Host::over(const char* limit)
 {
     once(QLatin1String(limit) + QStringLiteral("; the rest is left out"));
+}
+
+void Host::reportWasmOver(void* hostSelf, uint32_t kind, const char* call, const char* limit)
+{
+    Host* h = static_cast<Host*>(hostSelf);
+    if (!h || !call || !limit)
+        return;
+    bool allowed = false;
+    if (kind == 0u)
+        allowed = h->inPanel(call);
+    else if (kind == 1u)
+        allowed = h->inScene(call);
+    else if (kind == 2u)
+        allowed = h->inShipScene(call);
+    if (allowed)
+        h->over(limit);
 }
 
 void Host::once(const QString& what)

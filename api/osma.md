@@ -30,7 +30,10 @@ Immediately after the joint table, stored frame-major then joint-major:
 float32 poses[frames][joint_count][12]
 ```
 
-Each pose is a finite row-major `3 x 4` affine transform `[m00, m01, m02, tx, m10, m11, m12, ty, m20, m21, m22, tz]` in the target joint's local space.
+Each pose is a finite row-major 3x4 affine transform `[m00, m01, m02, tx, m10, m11, m12, ty, m20, m21, m22, tz]`:
+
+- `joint_mode == 0`: the change from the standing pose, in the axes of the body (X right, Y forward, Z up), turning about the slot's own joint; what hangs on it follows. Identity means standing. The translation of slot `0` is in feet for hips 2.86 ft up and is scaled to each figure's hips; that of slots `1` and `2` is ignored.
+- `joint_mode == 1`: the joint in its parent joint, its whole place.
 
 Total file size must equal:
 

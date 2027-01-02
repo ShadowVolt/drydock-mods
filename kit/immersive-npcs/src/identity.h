@@ -41,6 +41,22 @@ struct NpcIdentity {
     bool has_roster_name = false;
 };
 
+struct WeightedSpecies {
+    std::string name;
+    uint32_t weight = 1u;
+};
+
+// Parses a city resident_species list:
+//   "SpeciesA"               -> [{ "SpeciesA", 1 }]
+//   "SpeciesA=60;SpeciesB=40" -> [{ "SpeciesA", 60 }, { "SpeciesB", 40 }]
+//   "SpeciesA;SpeciesB"       -> [{ "SpeciesA", 1 }, { "SpeciesB", 1 }]
+// Splits on ';', trims ASCII whitespace, splits at the last '=' when the suffix
+// is a positive integer in [1..10000], and skips empty names.
+std::vector<WeightedSpecies> parseWeightedSpecies(const std::string& raw);
+
+// Deterministically selects one species proportional to weight using a splitmix hash of seed.
+std::string pickWeightedSpecies(const std::vector<WeightedSpecies>& list, uint64_t seed);
+
 struct NpcMemory {
     uint32_t slot_idx = 0;
     bool met = false;

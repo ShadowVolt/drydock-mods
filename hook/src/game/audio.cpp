@@ -30,6 +30,9 @@ constexpr int kAlPosition = 0x1004;
 constexpr int kAlSourceRelative = 0x202;
 constexpr int kAlSourceState = 0x1010;
 constexpr int kAlPlaying = 0x1012;
+constexpr int kAlReferenceDistance = 0x1020;
+constexpr int kAlRolloffFactor = 0x1021;
+constexpr int kAlMaxDistance = 0x1023;
 
 using AlcGetCurrentContextFn = void* (*)();
 using AlGenFn = void (*)(int, uint32_t*);
@@ -94,6 +97,15 @@ void Audio::setFrameMatrix(uint32_t frameKind, uint32_t frameHandle, const doubl
     FrameMatrix fm;
     std::memcpy(fm.m, model, sizeof(fm.m));
     m_frameMatrices.insert(key, fm);
+
+    const bool hasOpenAl = m_fnSource3f && m_fnGetCtx && reinterpret_cast<AlcGetCurrentContextFn>(m_fnGetCtx)();
+    for (VoiceRecord& v : m_voices) {
+        if (!v.trackFrame || !v.hasLocalPos || v.frameKind != frameKind || v.frameHandle != frameHandle)
+            continue;
+        transformToListenerSpace(fm.m, v.localPos, v.listenerPos);
+        if (v.alSource && hasOpenAl)
+            reinterpret_cast<AlSource3fFn>(m_fnSource3f)(v.alSource, kAlPosition, v.listenerPos[0], v.listenerPos[1], v.listenerPos[2]);
+    }
 }
 
 void Audio::transformToListenerSpace(const double model[16], const float local[3], float out[3])
@@ -296,14 +308,18 @@ uint32_t Audio::playInternal(const QString& modId, OsmSound sound, OsmShip ship,
         }
     }
 
+    float localPos[3] = {0.f, 0.f, 0.f};
     float finalPos[3] = {0.f, 0.f, 0.f};
     const bool hasPos = (at != nullptr);
     if (hasPos) {
+        localPos[0] = std::isfinite(at[0]) ? at[0] : 0.f;
+        localPos[1] = std::isfinite(at[1]) ? at[1] : 0.f;
+        localPos[2] = std::isfinite(at[2]) ? at[2] : 0.f;
         if (transformFrame && frameKind != 0 && (frameHandle != 0 || frameKind == OSM_FRAME_WORLD)) {
             const auto mit = m_frameMatrices.constFind(frameKey(frameKind, frameHandle));
-            transformToListenerSpace((mit != m_frameMatrices.constEnd()) ? mit->m : nullptr, at, finalPos);
+            transformToListenerSpace((mit != m_frameMatrices.constEnd()) ? mit->m : nullptr, localPos, finalPos);
         } else {
-            transformToListenerSpace(nullptr, at, finalPos);
+            transformToListenerSpace(nullptr, localPos, finalPos);
         }
     }
 
@@ -321,6 +337,9 @@ uint32_t Audio::playInternal(const QString& modId, OsmSound sound, OsmShip ship,
             reinterpret_cast<AlSourcefFn>(m_fnSourcef)(alSrc, kAlPitch, clampedPitch);
             if (hasPos) {
                 reinterpret_cast<AlSourceiFn>(m_fnSourcei)(alSrc, kAlSourceRelative, 0);
+                reinterpret_cast<AlSourcefFn>(m_fnSourcef)(alSrc, kAlReferenceDistance, kRefDistanceFt);
+                reinterpret_cast<AlSourcefFn>(m_fnSourcef)(alSrc, kAlMaxDistance, kMaxDistanceFt);
+                reinterpret_cast<AlSourcefFn>(m_fnSourcef)(alSrc, kAlRolloffFactor, kRolloffFactor);
                 if (m_fnSource3f)
                     reinterpret_cast<AlSource3fFn>(m_fnSource3f)(alSrc, kAlPosition, finalPos[0], finalPos[1], finalPos[2]);
             } else {
@@ -339,6 +358,11 @@ uint32_t Audio::playInternal(const QString& modId, OsmSound sound, OsmShip ship,
     vr.ship = ship;
     vr.frameKind = frameKind;
     vr.frameHandle = frameHandle;
+    vr.hasLocalPos = hasPos;
+    vr.trackFrame = transformFrame && hasPos && frameKind != 0 && (frameHandle != 0 || frameKind == OSM_FRAME_WORLD);
+    vr.localPos[0] = localPos[0];
+    vr.localPos[1] = localPos[1];
+    vr.localPos[2] = localPos[2];
     vr.listenerPos[0] = finalPos[0];
     vr.listenerPos[1] = finalPos[1];
     vr.listenerPos[2] = finalPos[2];
@@ -355,7 +379,7 @@ uint32_t Audio::playInternal(const QString& modId, OsmSound sound, OsmShip ship,
 
 uint32_t Audio::play(const QString& modId, OsmSound sound, OsmShip ship, const float at[3], float gain, float pitch, uint32_t loop)
 {
-    return playInternal(modId, sound, ship, OSM_FRAME_SHIP, ship, at, false, gain, pitch, loop);
+    return playInternal(modId, sound, ship, OSM_FRAME_SHIP, ship, at, ship != 0, gain, pitch, loop);
 }
 
 uint32_t Audio::playIn(const QString& modId, OsmSound sound, uint32_t frameKind, uint32_t frameHandle, const float at[3], float gain, float pitch, uint32_t flags)

@@ -97,7 +97,7 @@ bool parseUintPrefix(const char* s, uint32_t& out) {
 }
 
 struct ParsedMarker {
-    enum Kind : uint8_t { None = 0, Seat, Work, Waypoint, Zone } kind = None;
+    enum Kind : uint8_t { None = 0, Seat, Work, Waypoint, Zone, CrewCount } kind = None;
     float facing_deg = 0.0f;
     std::string posture = "sit";
     uint32_t priority = 5u;
@@ -107,6 +107,8 @@ struct ParsedMarker {
     float dwell_s = 15.0f;
     ZoneRule zone_rule = ZoneRule::Private;
     float radius_ft = 12.0f;
+    uint32_t crew_count = 0u;
+    bool has_crew_count = false;
 };
 
 bool parseMarkerGroup(const char* group, ParsedMarker& out) {
@@ -139,6 +141,9 @@ bool parseMarkerGroup(const char* group, ParsedMarker& out) {
     } else if (startsWith("zone")) {
         out.kind = ParsedMarker::Zone;
         rest = token.substr(4);
+    } else if (startsWith("crew")) {
+        out.kind = ParsedMarker::CrewCount;
+        rest = token.substr(4);
     } else {
         return false;
     }
@@ -153,11 +158,24 @@ bool parseMarkerGroup(const char* group, ParsedMarker& out) {
         const size_t next = rest.find('-', i);
         const std::string seg = rest.substr(i, next == std::string::npos ? std::string::npos : next - i);
         i = (next == std::string::npos) ? rest.size() : next + 1;
+        if (seg.empty()) continue;
+
+        uint32_t num = 0;
+        if (out.kind == ParsedMarker::CrewCount) {
+            // Canonical "#osm1-x-immersive-npcs-crew-n{count}", also accepts hand-typed "-crew-{count}".
+            if (seg.size() >= 2 && seg[0] == 'n' && parseUintPrefix(seg.c_str() + 1, num)) {
+                out.crew_count = std::min<uint32_t>(num, 120u);
+                out.has_crew_count = true;
+            } else if (parseUintPrefix(seg.c_str(), num)) {
+                out.crew_count = std::min<uint32_t>(num, 120u);
+                out.has_crew_count = true;
+            }
+            continue;
+        }
         if (seg.size() < 2) continue;
 
         const char key = seg[0];
         const std::string val = seg.substr(1);
-        uint32_t num = 0;
         switch (out.kind) {
             case ParsedMarker::Seat:
                 if (key == 'f' && parseUintPrefix(val.c_str(), num)) {
@@ -623,139 +641,196 @@ bool gridLineClear(const ShipRoomGrid& g, int32_t ax, int32_t ay, int32_t bx, in
 
 } // namespace
 
-const ShipRoomGrid* ShipNav::ensureRoomGrid(const ShipNavData& nav, uint32_t room_idx) {
+const ShipRoomGrid* ShipNav::stepRoomGrid(const ShipNavData& nav, uint32_t room_idx, WorkBudget* budget) {
     if (!nav.room_grids || room_idx >= nav.room_grids->size() || room_idx >= nav.rooms.size()) {
         return nullptr;
     }
     ShipRoomGrid& g = (*nav.room_grids)[room_idx];
-    if (g.built) return &g;
-    g.built = true;
-    g.has_floor_data = false;
+    if (g.stage == ShipRoomGrid::GridStage::Ready) {
+        g.built = true;
+        return &g;
+    }
 
     const ShipRoomNode& r = nav.rooms[room_idx];
-    if (r.is_lift_room || nav.ship == 0u) return &g;
+    auto finishEmpty = [&]() -> const ShipRoomGrid* {
+        g.built = true;
+        g.has_floor_data = false;
+        g.stage = ShipRoomGrid::GridStage::Ready;
+        std::vector<std::pair<int32_t, int32_t>>().swap(g.bfs_queue);
+        g.bfs_head = 0;
+        g.bfs_dir = 0;
+        return &g;
+    };
+
+    if (r.is_lift_room || nav.ship == 0u) return finishEmpty();
 #if !defined(__wasm__)
-    if (!osm_host || !osm_host->ship_floor_sample) return &g;
+    if (!osm_host || !osm_host->ship_floor_sample) return finishEmpty();
 #endif
 
-    buildTangentBasis(r.gravity_up, nullptr, g.right, g.forward, g.up);
-    float u_min = std::numeric_limits<float>::infinity();
-    float u_max = -std::numeric_limits<float>::infinity();
-    float v_min = std::numeric_limits<float>::infinity();
-    float v_max = -std::numeric_limits<float>::infinity();
-    float h_min = std::numeric_limits<float>::infinity();
-    float h_max = -std::numeric_limits<float>::infinity();
-    for (int ix = 0; ix < 2; ++ix) {
-        for (int iy = 0; iy < 2; ++iy) {
-            for (int iz = 0; iz < 2; ++iz) {
-                const float c[3] = {
-                    ix ? r.bbox_max[0] : r.bbox_min[0],
-                    iy ? r.bbox_max[1] : r.bbox_min[1],
-                    iz ? r.bbox_max[2] : r.bbox_min[2]
-                };
-                u_min = std::min(u_min, dotVec(c, g.right));
-                u_max = std::max(u_max, dotVec(c, g.right));
-                v_min = std::min(v_min, dotVec(c, g.forward));
-                v_max = std::max(v_max, dotVec(c, g.forward));
-                h_min = std::min(h_min, dotVec(c, g.up));
-                h_max = std::max(h_max, dotVec(c, g.up));
+    if (g.stage == ShipRoomGrid::GridStage::Unstarted) {
+        buildTangentBasis(r.gravity_up, nullptr, g.right, g.forward, g.up);
+        float u_min = std::numeric_limits<float>::infinity();
+        float u_max = -std::numeric_limits<float>::infinity();
+        float v_min = std::numeric_limits<float>::infinity();
+        float v_max = -std::numeric_limits<float>::infinity();
+        float h_min = std::numeric_limits<float>::infinity();
+        float h_max = -std::numeric_limits<float>::infinity();
+        for (int ix = 0; ix < 2; ++ix) {
+            for (int iy = 0; iy < 2; ++iy) {
+                for (int iz = 0; iz < 2; ++iz) {
+                    const float c[3] = {
+                        ix ? r.bbox_max[0] : r.bbox_min[0],
+                        iy ? r.bbox_max[1] : r.bbox_min[1],
+                        iz ? r.bbox_max[2] : r.bbox_min[2]
+                    };
+                    u_min = std::min(u_min, dotVec(c, g.right));
+                    u_max = std::max(u_max, dotVec(c, g.right));
+                    v_min = std::min(v_min, dotVec(c, g.forward));
+                    v_max = std::max(v_max, dotVec(c, g.forward));
+                    h_min = std::min(h_min, dotVec(c, g.up));
+                    h_max = std::max(h_max, dotVec(c, g.up));
+                }
             }
         }
+        if (!std::isfinite(u_min) || !std::isfinite(v_min) || !std::isfinite(h_min)) return finishEmpty();
+
+        const float span_u = std::max(1.0f, u_max - u_min);
+        const float span_v = std::max(1.0f, v_max - v_min);
+        g.cell_size = std::max(2.5f, std::max(span_u, span_v) / 64.0f);
+        g.width = std::max<int32_t>(1, std::min<int32_t>(64, static_cast<int32_t>(std::ceil(span_u / g.cell_size))));
+        g.height = std::max<int32_t>(1, std::min<int32_t>(64, static_cast<int32_t>(std::ceil(span_v / g.cell_size))));
+        g.origin_u = u_min;
+        g.origin_v = v_min;
+        g.max_step_dh = std::max(2.2f, std::min(4.0f, g.cell_size * 1.05f));
+        g.h_min = h_min;
+        g.h_max = h_max;
+
+        const size_t total = static_cast<size_t>(g.width * g.height);
+        g.walkable.assign(total, 0u);
+        g.floor_h.assign(total, 0.0f);
+        g.bfs_queue.clear();
+        g.bfs_head = 0;
+        g.bfs_dir = 0;
+        g.seed_phase = 0;
+        g.seed_cursor = 0;
+        g.fallback_has_best = false;
+        g.fallback_bx = 0;
+        g.fallback_by = 0;
+        g.fallback_bh = 0.0f;
+        g.stage = ShipRoomGrid::GridStage::Seeding;
     }
-    if (!std::isfinite(u_min) || !std::isfinite(v_min) || !std::isfinite(h_min)) return &g;
 
-    const float span_u = std::max(1.0f, u_max - u_min);
-    const float span_v = std::max(1.0f, v_max - v_min);
-    g.cell_size = std::max(2.5f, std::max(span_u, span_v) / 64.0f);
-    g.width = std::max<int32_t>(1, std::min<int32_t>(64, static_cast<int32_t>(std::ceil(span_u / g.cell_size))));
-    g.height = std::max<int32_t>(1, std::min<int32_t>(64, static_cast<int32_t>(std::ceil(span_v / g.cell_size))));
-    g.origin_u = u_min;
-    g.origin_v = v_min;
-    g.max_step_dh = std::max(2.2f, std::min(4.0f, g.cell_size * 1.05f));
-
-    const size_t total = static_cast<size_t>(g.width * g.height);
-    g.walkable.assign(total, 0u);
-    g.floor_h.assign(total, 0.0f);
-
-    std::queue<std::pair<int32_t, int32_t>> q;
-    auto trySeed = [&](const float pt[3], float max_delta) {
+    auto trySeed = [&](const float pt[3], float max_delta) -> bool {
         const int32_t gx = gridWorldToX(g, pt);
         const int32_t gy = gridWorldToY(g, pt);
-        if (!gridInBounds(g, gx, gy)) return;
+        if (!gridInBounds(g, gx, gy)) return true;
         const size_t idx = static_cast<size_t>(gy * g.width + gx);
-        if (g.walkable[idx] != 0u) return;
+        if (g.walkable[idx] != 0u) return true;
+        if (budget && !budget->spend(60u)) return false;
         float cu, cv, fh = 0.0f;
         gridCellCenter(g, gx, gy, cu, cv);
         const float h = dotVec(pt, g.up);
         if (gridSampleFloorForRoom(nav.ship, r.room_id, g, cu, cv, h, max_delta, fh)) {
             g.walkable[idx] = 1u;
             g.floor_h[idx] = fh;
-            q.push({ gx, gy });
+            g.bfs_queue.push_back({ gx, gy });
         }
+        return true;
     };
 
-    for (const auto& sp : nav.spots) {
-        if (sp.room_id == r.room_id) trySeed(sp.pos, 8.0f);
-    }
-    for (const auto& e : nav.edges) {
-        if (e.from_room == r.room_id) trySeed(e.p0, 8.0f);
-        if (e.to_room == r.room_id) trySeed(e.p1, 8.0f);
-    }
-
-    if (q.empty()) {
-        bool has_best = false;
-        int32_t bx = 0, by = 0;
-        float bh = 0.0f;
-        const float span_h = std::max(1.0f, h_max - h_min);
-        const float bands[2] = { h_min + span_h * 0.15f, h_min + span_h * 0.5f };
-        for (float ref_h : bands) {
-            for (int iy = 0; iy < 9; ++iy) {
+    if (g.stage == ShipRoomGrid::GridStage::Seeding) {
+        if (g.seed_phase == 0u) {
+            while (g.seed_cursor < nav.spots.size()) {
+                const auto& sp = nav.spots[g.seed_cursor];
+                if (sp.room_id == r.room_id) {
+                    if (!trySeed(sp.pos, 8.0f)) return nullptr;
+                }
+                ++g.seed_cursor;
+            }
+            g.seed_phase = 1u;
+            g.seed_cursor = 0u;
+        }
+        if (g.seed_phase == 1u) {
+            while (g.seed_cursor < nav.edges.size() * 2u) {
+                const auto& e = nav.edges[g.seed_cursor / 2u];
+                const bool is_from = ((g.seed_cursor & 1u) == 0u);
+                if (is_from && e.from_room == r.room_id) {
+                    if (!trySeed(e.p0, 8.0f)) return nullptr;
+                } else if (!is_from && e.to_room == r.room_id) {
+                    if (!trySeed(e.p1, 8.0f)) return nullptr;
+                }
+                ++g.seed_cursor;
+            }
+            if (!g.bfs_queue.empty()) {
+                g.stage = ShipRoomGrid::GridStage::Flooding;
+            } else {
+                g.seed_phase = 2u;
+                g.seed_cursor = 0u;
+            }
+        }
+        if (g.stage == ShipRoomGrid::GridStage::Seeding && g.seed_phase == 2u) {
+            const float span_h = std::max(1.0f, g.h_max - g.h_min);
+            const float bands[2] = { g.h_min + span_h * 0.15f, g.h_min + span_h * 0.5f };
+            while (g.seed_cursor < 162u) {
+                if (budget && !budget->spend(60u)) return nullptr;
+                const uint32_t band = g.seed_cursor / 81u;
+                const uint32_t rem = g.seed_cursor % 81u;
+                const int iy = static_cast<int>(rem / 9u);
+                const int ix = static_cast<int>(rem % 9u);
                 const int32_t gy = (iy * std::max(0, g.height - 1)) / 8;
-                for (int ix = 0; ix < 9; ++ix) {
-                    const int32_t gx = (ix * std::max(0, g.width - 1)) / 8;
-                    float cu, cv, fh = 0.0f;
-                    gridCellCenter(g, gx, gy, cu, cv);
-                    if (gridSampleFloorForRoom(nav.ship, r.room_id, g, cu, cv, ref_h, span_h, fh)) {
-                        if (!has_best || fh < bh) {
-                            has_best = true;
-                            bx = gx; by = gy; bh = fh;
-                        }
+                const int32_t gx = (ix * std::max(0, g.width - 1)) / 8;
+                float cu, cv, fh = 0.0f;
+                gridCellCenter(g, gx, gy, cu, cv);
+                if (gridSampleFloorForRoom(nav.ship, r.room_id, g, cu, cv, bands[band], span_h, fh)) {
+                    if (!g.fallback_has_best || fh < g.fallback_bh) {
+                        g.fallback_has_best = true;
+                        g.fallback_bx = gx;
+                        g.fallback_by = gy;
+                        g.fallback_bh = fh;
                     }
                 }
+                ++g.seed_cursor;
             }
-        }
-        if (has_best) {
-            const size_t idx = static_cast<size_t>(by * g.width + bx);
-            g.walkable[idx] = 1u;
-            g.floor_h[idx] = bh;
-            q.push({ bx, by });
-        }
-    }
-
-    if (q.empty()) return &g;
-
-    static constexpr int32_t kDx[4] = { 1, -1, 0, 0 };
-    static constexpr int32_t kDy[4] = { 0, 0, 1, -1 };
-    while (!q.empty()) {
-        const auto [cx, cy] = q.front();
-        q.pop();
-        const float cur_h = g.floor_h[static_cast<size_t>(cy * g.width + cx)];
-        for (int d = 0; d < 4; ++d) {
-            const int32_t nx = cx + kDx[d];
-            const int32_t ny = cy + kDy[d];
-            if (!gridInBounds(g, nx, ny)) continue;
-            const size_t nidx = static_cast<size_t>(ny * g.width + nx);
-            if (g.walkable[nidx] != 0u) continue;
-            float nu, nv, nh = 0.0f;
-            gridCellCenter(g, nx, ny, nu, nv);
-            if (gridSampleFloorForRoom(nav.ship, r.room_id, g, nu, nv, cur_h, g.max_step_dh, nh)) {
-                g.walkable[nidx] = 1u;
-                g.floor_h[nidx] = nh;
-                q.push({ nx, ny });
+            if (g.fallback_has_best) {
+                const size_t idx = static_cast<size_t>(g.fallback_by * g.width + g.fallback_bx);
+                g.walkable[idx] = 1u;
+                g.floor_h[idx] = g.fallback_bh;
+                g.bfs_queue.push_back({ g.fallback_bx, g.fallback_by });
+                g.stage = ShipRoomGrid::GridStage::Flooding;
+            } else {
+                return finishEmpty();
             }
         }
     }
 
+    if (g.stage == ShipRoomGrid::GridStage::Flooding) {
+        static constexpr int32_t kDx[4] = { 1, -1, 0, 0 };
+        static constexpr int32_t kDy[4] = { 0, 0, 1, -1 };
+        while (g.bfs_head < g.bfs_queue.size()) {
+            const int32_t cx = g.bfs_queue[g.bfs_head].first;
+            const int32_t cy = g.bfs_queue[g.bfs_head].second;
+            const float cur_h = g.floor_h[static_cast<size_t>(cy * g.width + cx)];
+            for (; g.bfs_dir < 4u; ++g.bfs_dir) {
+                const int32_t nx = cx + kDx[g.bfs_dir];
+                const int32_t ny = cy + kDy[g.bfs_dir];
+                if (!gridInBounds(g, nx, ny)) continue;
+                const size_t nidx = static_cast<size_t>(ny * g.width + nx);
+                if (g.walkable[nidx] != 0u) continue;
+                if (budget && !budget->spend(60u)) return nullptr;
+                float nu, nv, nh = 0.0f;
+                gridCellCenter(g, nx, ny, nu, nv);
+                if (gridSampleFloorForRoom(nav.ship, r.room_id, g, nu, nv, cur_h, g.max_step_dh, nh)) {
+                    g.walkable[nidx] = 1u;
+                    g.floor_h[nidx] = nh;
+                    g.bfs_queue.push_back({ nx, ny });
+                }
+            }
+            g.bfs_dir = 0u;
+            ++g.bfs_head;
+        }
+    }
+
+    const size_t total = static_cast<size_t>(g.width * g.height);
     // Compute 8-neighbor wall clearance bands:
     // 0 = blocked/OOB, 1 = 8-adj to blocked/OOB, 2 = 8-adj to 1, 3 = deep interior (>= 2 cells from walls).
     static constexpr int32_t kDx8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
@@ -849,8 +924,75 @@ const ShipRoomGrid* ShipNav::ensureRoomGrid(const ShipNavData& nav, uint32_t roo
         }
     }
 
+    std::vector<std::pair<int32_t, int32_t>>().swap(g.bfs_queue);
+    g.bfs_head = 0;
+    g.bfs_dir = 0;
     g.has_floor_data = true;
+    g.built = true;
+    g.stage = ShipRoomGrid::GridStage::Ready;
     return &g;
+}
+
+const ShipRoomGrid* ShipNav::ensureRoomGrid(const ShipNavData& nav, uint32_t room_idx) {
+    if (!nav.room_grids || room_idx >= nav.room_grids->size() || room_idx >= nav.rooms.size()) {
+        return nullptr;
+    }
+    const ShipRoomGrid& g = (*nav.room_grids)[room_idx];
+    if (g.built || g.stage == ShipRoomGrid::GridStage::Ready) return &g;
+    if (nav.budgeted_grids) return nullptr;
+    return stepRoomGrid(nav, room_idx, nullptr);
+}
+
+bool ShipNav::advanceRoomGrids(const ShipNavData& nav, const float* focus_pos, WorkBudget& budget) {
+    if (!nav.room_grids || nav.room_grids->size() != nav.rooms.size()) return true;
+    std::vector<std::pair<float, uint32_t>> pending;
+    pending.reserve(nav.rooms.size());
+    for (uint32_t i = 0; i < nav.rooms.size(); ++i) {
+        const ShipRoomGrid& g = (*nav.room_grids)[i];
+        if (g.built || g.stage == ShipRoomGrid::GridStage::Ready) continue;
+        float d2 = static_cast<float>(i);
+        if (focus_pos) {
+            const ShipRoomNode& r = nav.rooms[i];
+            d2 = 0.0f;
+            for (int a = 0; a < 3; ++a) {
+                if (focus_pos[a] < r.bbox_min[a]) {
+                    const float d = r.bbox_min[a] - focus_pos[a];
+                    d2 += d * d;
+                } else if (focus_pos[a] > r.bbox_max[a]) {
+                    const float d = focus_pos[a] - r.bbox_max[a];
+                    d2 += d * d;
+                }
+            }
+        }
+        pending.push_back({ d2, i });
+    }
+    if (pending.empty()) return true;
+    if (focus_pos) {
+        std::sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        });
+    }
+    bool all_done = true;
+    for (const auto& item : pending) {
+        if (budget.exhausted()) {
+            all_done = false;
+            break;
+        }
+        if (stepRoomGrid(nav, item.second, &budget) == nullptr) {
+            all_done = false;
+            break;
+        }
+    }
+    return all_done;
+}
+
+bool ShipNav::isRoomGridReady(const ShipNavData& nav, uint32_t room_id) {
+    const auto it = nav.room_index_by_id.find(room_id);
+    if (it == nav.room_index_by_id.end()) return false;
+    if (!nav.room_grids || it->second >= nav.room_grids->size()) return true;
+    const ShipRoomGrid& g = (*nav.room_grids)[it->second];
+    return g.built || g.stage == ShipRoomGrid::GridStage::Ready;
 }
 
 bool ShipNav::roomHasFloorGrid(const ShipNavData& nav, uint32_t room_id) {
@@ -1163,6 +1305,14 @@ void ShipNav::applyTaggedMarkers(ShipNavData& data, const std::vector<OsmTaggedP
     for (const auto& tp : tagged) {
         ParsedMarker pm;
         if (!parseMarkerGroup(tp.group, pm)) continue;
+
+        if (pm.kind == ParsedMarker::CrewCount) {
+            if (pm.has_crew_count && !data.has_crew_count_tag) {
+                data.has_crew_count_tag = true;
+                data.crew_count_tag = pm.crew_count;
+            }
+            continue;
+        }
 
         const float mid[3] = {
             0.5f * (tp.min[0] + tp.max[0]),
@@ -1511,10 +1661,37 @@ uint32_t getRoomAirRevision(uint64_t design_id, uint32_t room_id) {
 }
 
 const ShipNavData* ShipNav::getOrBuild(OsmShip ship, uint64_t design_id,
-                                       bool force_rebuild, const float bounds_hint[6]) {
+                                       bool force_rebuild, const float bounds_hint[6],
+                                       double now_s) {
     if (design_id != 0 && !force_rebuild) {
         const auto it = m_cache.find(design_id);
-        if (it != m_cache.end()) return &it->second;
+        if (it != m_cache.end()) {
+            const bool empty_or_old = it->second.rooms.empty() || it->second.is_old_plan;
+            CacheMeta& meta = m_cacheMeta[design_id];
+            const bool time_due = (now_s >= 0.0)
+                                      ? (now_s < meta.last_probe_s || (now_s - meta.last_probe_s) >= 1.0)
+                                      : empty_or_old;
+            if (!time_due || ship == 0u) {
+                return &it->second;
+            }
+            if (now_s >= 0.0) meta.last_probe_s = now_s;
+            const uint32_t rc = std::min<uint32_t>(osm_ship_walk_rooms(ship, nullptr, sizeof(OsmWalkRoom), 0), kMaxRooms);
+            const uint32_t ec = std::min<uint32_t>(osm_ship_walk_edges(ship, nullptr, sizeof(OsmWalkEdge), 0), kMaxEdges);
+            const uint32_t sc = std::min<uint32_t>(osm_ship_walk_spots(ship, nullptr, sizeof(OsmWalkSpot), 0), kMaxSpots);
+            const uint32_t tc = std::min<uint32_t>(osm_parts_tagged(ship, kNpcMarkerPrefix, nullptr, sizeof(OsmTaggedPart), 0), kMaxTagged);
+            if (rc == meta.raw_rooms && ec == meta.raw_edges && sc == meta.raw_spots && tc == meta.raw_tagged) {
+                if (!it->second.rooms.empty()) {
+                    return &it->second;
+                }
+                // Still empty from walk rooms: re-try OldPlan synthesis only if floor sampler exists.
+                std::vector<OsmWalkRoom> synth_rooms;
+                std::vector<OsmWalkEdge> synth_edges;
+                std::vector<OsmWalkSpot> synth_spots;
+                if (!synthesizeOldPlan(ship, bounds_hint, synth_rooms, synth_edges, synth_spots)) {
+                    return &it->second;
+                }
+            }
+        }
     }
 
     std::vector<OsmWalkRoom> raw_rooms;
@@ -1527,6 +1704,11 @@ const ShipNavData* ShipNav::getOrBuild(OsmShip ship, uint64_t design_id,
     boundedWalkSpots(ship, raw_spots);
     boundedTaggedParts(ship, raw_tagged);
 
+    const uint32_t host_room_count = static_cast<uint32_t>(raw_rooms.size());
+    const uint32_t host_edge_count = static_cast<uint32_t>(raw_edges.size());
+    const uint32_t host_spot_count = static_cast<uint32_t>(raw_spots.size());
+    const uint32_t host_tag_count = static_cast<uint32_t>(raw_tagged.size());
+
     bool synthesized = false;
     if (raw_rooms.empty()) {
         synthesized = synthesizeOldPlan(ship, bounds_hint, raw_rooms, raw_edges, raw_spots);
@@ -1534,6 +1716,7 @@ const ShipNavData* ShipNav::getOrBuild(OsmShip ship, uint64_t design_id,
 
     ShipNavData built = buildFromRaw(design_id, ship, raw_rooms, raw_edges, raw_spots, raw_tagged);
     if (synthesized) built.is_old_plan = true;
+    built.budgeted_grids = m_budgetedGrids;
 
     if (ship != 0u) {
         uint32_t ship_flags = 0u;
@@ -1590,8 +1773,15 @@ const ShipNavData* ShipNav::getOrBuild(OsmShip ship, uint64_t design_id,
     if (old_it != m_cache.end()) {
         built.revision = old_it->second.revision + 1u;
         built.air_revision = old_it->second.air_revision + 1u;
+        built.budgeted_grids = old_it->second.budgeted_grids;
         recordRoomAirDiffs(design_id, old_it->second, built);
     }
+    CacheMeta& meta = m_cacheMeta[design_id];
+    meta.last_probe_s = (now_s >= 0.0) ? now_s : 0.0;
+    meta.raw_rooms = host_room_count;
+    meta.raw_edges = host_edge_count;
+    meta.raw_spots = host_spot_count;
+    meta.raw_tagged = host_tag_count;
     auto res = m_cache.insert_or_assign(design_id, std::move(built));
     return &res.first->second;
 }
@@ -1680,11 +1870,13 @@ bool ShipNav::updateEdgeState(uint64_t design_id, uint32_t edge_id, bool open, b
 
 void ShipNav::invalidate(uint64_t design_id) {
     m_cache.erase(design_id);
+    m_cacheMeta.erase(design_id);
     roomAirRevTable().erase(design_id);
 }
 
 void ShipNav::clear() {
     m_cache.clear();
+    m_cacheMeta.clear();
     roomAirRevTable().clear();
 }
 

@@ -98,8 +98,11 @@ public:
                                float emissive = 0.f, bool doubleSided = false);
     bool copyMeshGeometry(OsmMesh mesh, PartGeomData* out) const;
     bool copyMeshGeometryForMod(const QString& modId, OsmMesh mesh, PartGeomData* out) const;
+    bool copyMeshTextureForMod(const QString& modId, OsmMesh mesh, QByteArray* outRgba, uint32_t* outW, uint32_t* outH,
+                               float* outEmissive = nullptr, bool* outDoubleSided = nullptr) const;
     bool meshOwnedByMod(const QString& modId, OsmMesh mesh) const;
     void meshFree(const QString& modId, OsmMesh mesh);
+    void beginDraw(const QString& modId, OsmShip ship);
     void drawMesh(const QString& modId, OsmShip ship, OsmMesh mesh, const float mat4[16], uint32_t tintRgba, float emissive);
     bool partTransform(OsmShip ship, uint16_t partId, float outMat4[16]) const;
     bool hasQueuedDraws(OsmShip ship) const;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Host C++17 unit test runner for kit/immersive-npcs.
-# Usage: bash kit/immersive-npcs/tests/run.sh [identity|nav|dialogue|routine|all]
+# Usage: bash kit/immersive-npcs/tests/run.sh [identity|nav|dialogue|routine|live|all]
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -11,9 +11,9 @@ root="$(dirname "$kit_dir")"
 
 target="${1:-all}"
 case "$target" in
-  identity|nav|dialogue|routine|all) ;;
+  identity|nav|dialogue|routine|live|all) ;;
   *)
-    echo "Usage: $0 [identity|nav|dialogue|routine|all]" >&2
+    echo "Usage: $0 [identity|nav|dialogue|routine|live|all]" >&2
     exit 2
     ;;
 esac
@@ -102,7 +102,7 @@ for (const u of expectedUses) {
 }
 assert.equal(manifest.uses.length, expectedUses.length, `unexpected extra uses: ${manifest.uses.join(', ')}`);
 
-// All 9 mod options.
+// All 11 mod options.
 const expectedOptions = {
   'density': { default: 'medium', values: ['low', 'medium', 'high', 'crowded'] },
   'ship-npcs': { default: 'on', values: ['on', 'off'] },
@@ -113,8 +113,10 @@ const expectedOptions = {
   'interact-key': { default: 'auto-e', values: ['auto-e', 'b', 'k', 'l', 'f6'] },
   'server-city-walkers': { default: 'off', values: ['off', 'takeover', 'hide'] },
   'day-cycle': { default: '36m', values: ['24m', '36m', '60m', 'realtime'] },
+  'night-crowd': { default: 'normal', values: ['off', 'low', 'normal', 'high'] },
+  'ship-crew': { default: 'auto', values: ['auto', '0', '1', '2', '4', '8', '12', '16', '24', '32', '48', '64', '96', '120'] },
 };
-assert.equal(manifest.options.length, 9, 'expected exactly 9 options');
+assert.equal(manifest.options.length, 11, 'expected exactly 11 options');
 for (const [optId, spec] of Object.entries(expectedOptions)) {
   const opt = manifest.options.find((o) => o.id === optId);
   assert.ok(opt, `missing option "${optId}"`);
@@ -166,7 +168,7 @@ const worstCaseGroupBytes = (item) => {
   return Buffer.byteLength(maxRoomPrefix + expanded, 'utf8');
 };
 
-assert.ok(Array.isArray(manifest.objects) && manifest.objects.length === 4, 'expected 4 objects[] markers');
+assert.ok(Array.isArray(manifest.objects) && manifest.objects.length === 5, 'expected 5 objects[] markers');
 assert.ok(Array.isArray(manifest.behaviors) && manifest.behaviors.length >= 2, 'expected >= 2 behaviors[] markers');
 
 const seenIds = new Set();
@@ -182,7 +184,7 @@ for (const obj of manifest.objects) {
   const bytes = worstCaseGroupBytes(obj);
   assert.ok(bytes <= 127, `object "${obj.id}" worst-case group is ${bytes} bytes (> 127)`);
 }
-for (const suffix of ['seat', 'work', 'wp', 'zone']) {
+for (const suffix of ['seat', 'work', 'wp', 'zone', 'crew']) {
   const want = `${customBase}${suffix}`;
   assert.ok(objectPrefixes.has(want), `missing object marker with prefix ${want}`);
   const obj = manifest.objects.find((o) => o.tag.prefix === want);
@@ -281,7 +283,9 @@ if [ "$target" = "dialogue" ] || [ "$target" = "all" ]; then
       "$mod_dir/src/routine.cpp" \
       "$mod_dir/src/social.cpp" \
       "$mod_dir/src/prop_cache.cpp" \
-      "$mod_dir/src/sim_crowd.cpp"
+      "$mod_dir/src/sim_crowd.cpp" \
+      "$mod_dir/src/live_crowd.cpp" \
+      "$mod_dir/src/street_net.cpp"
   elif [ -f "$here/dialogue_test.cpp" ]; then
     run_cpp_suite dialogue "$here/dialogue_test.cpp" "$mod_dir/src/dialogue.cpp"
   elif [ "$target" = "dialogue" ]; then
@@ -306,6 +310,27 @@ if [ "$target" = "routine" ] || [ "$target" = "all" ]; then
       "$mod_dir/src/pack_loader.cpp"
   elif [ "$target" = "routine" ]; then
     echo "[run.sh] routine_test.cpp not found" >&2
+    exit 1
+  fi
+fi
+
+if [ "$target" = "live" ] || [ "$target" = "all" ]; then
+  if [ -f "$here/live_city_test.cpp" ]; then
+    run_cpp_suite live \
+      "$here/live_city_test.cpp" \
+      "$mod_dir/src/live_crowd.cpp" \
+      "$mod_dir/src/street_net.cpp" \
+      "$mod_dir/src/nav_city.cpp" \
+      "$mod_dir/src/nav_ship.cpp" \
+      "$mod_dir/src/sim_clock.cpp" \
+      "$mod_dir/src/routine.cpp" \
+      "$mod_dir/src/social.cpp" \
+      "$mod_dir/src/prop_cache.cpp" \
+      "$mod_dir/src/sim_crowd.cpp" \
+      "$mod_dir/src/identity.cpp" \
+      "$mod_dir/src/pack_loader.cpp"
+  elif [ "$target" = "live" ]; then
+    echo "[run.sh] live_city_test.cpp not found" >&2
     exit 1
   fi
 fi

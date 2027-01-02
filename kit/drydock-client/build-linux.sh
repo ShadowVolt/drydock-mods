@@ -62,6 +62,7 @@ common=(
   "$here/src/perfreport.cpp"
   "$here/src/stacksampler.cpp"
   "$here/src/trashall.cpp"
+  "$here/src/wayland_mouse.cpp"
   "$build/gen/moc_libraryrefresh.cpp"
   "$build/gen/moc_chatreply.cpp"
 )

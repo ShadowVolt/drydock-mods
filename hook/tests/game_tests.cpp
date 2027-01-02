@@ -414,6 +414,10 @@ TEST(events_as_in_cases)
 #ifdef _WIN32
 TEST(every_function_is_in_both_clients)
 {
+    if (qgetenv("CLIENT_COPIES").trimmed().isEmpty()) {
+        std::printf("SKIP every_function_is_in_both_clients: CLIENT_COPIES unset\n");
+        return;
+    }
     for (const char* version : {"2.0.9", "2.0.9.1"}) {
         const QByteArray exe = readClientFile(version);
         const QByteArray image = mapPe(exe);
@@ -455,6 +459,10 @@ TEST(every_function_is_in_both_clients)
 
 TEST(a_wrong_byte_makes_one_field_unknown)
 {
+    if (qgetenv("CLIENT_COPIES").trimmed().isEmpty()) {
+        std::printf("SKIP a_wrong_byte_makes_one_field_unknown: CLIENT_COPIES unset\n");
+        return;
+    }
     const QByteArray exe = readClientFile("2.0.9.1");
     QByteArray image = mapPe(exe);
     CoffSymbols syms;
@@ -473,6 +481,10 @@ TEST(a_wrong_byte_makes_one_field_unknown)
 
 TEST(a_ship_not_drawn_for_two_seconds_is_gone)
 {
+    if (qgetenv("CLIENT_COPIES").trimmed().isEmpty()) {
+        std::printf("SKIP a_ship_not_drawn_for_two_seconds_is_gone: CLIENT_COPIES unset\n");
+        return;
+    }
     const QByteArray exe = readClientFile("2.0.9.1");
     const QByteArray image = mapPe(exe);
     Binding b;

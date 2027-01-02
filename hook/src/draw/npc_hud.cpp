@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 
 #ifndef GL_VERTEX_ARRAY_BINDING
 #define GL_VERTEX_ARRAY_BINDING 0x85B5
@@ -903,6 +904,128 @@ void NpcHud::clearActorAnchorForMod(const QString& modId, uint32_t actorId)
         m_anchors.erase(it);
 }
 
+void NpcHud::keepAnchorsForMod(const QString& modId, const QString& roomKey, const QSet<uint32_t>& actorIds)
+{
+    QMutexLocker locker(&m_lock);
+    const auto mine = m_anchors.find(modId);
+    if (mine == m_anchors.end())
+        return;
+    QSet<uint32_t> gone;
+    for (auto it = mine->begin(); it != mine->end();) {
+        if (it->roomKey == roomKey && !actorIds.contains(it.key())) {
+            gone.insert(it.key());
+            it = mine->erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (mine->isEmpty())
+        m_anchors.erase(mine);
+    if (gone.isEmpty())
+        return;
+    m_bubbles.erase(std::remove_if(m_bubbles.begin(), m_bubbles.end(), [&](const BubbleEntry& b) {
+        return b.modId == modId && gone.contains(b.actorId);
+    }), m_bubbles.end());
+    if (m_hasPrompt && m_prompt.modId == modId && gone.contains(m_prompt.actorId)) {
+        m_hasPrompt = false;
+        m_prompt = {};
+    }
+}
+
+void NpcHud::syncAnchorsForMod(const QString& modId, const QString& roomKey, const AnchorUpdate* list, size_t count)
+{
+    QMutexLocker locker(&m_lock);
+    QSet<uint32_t> seen;
+    if (list && count > 0u) {
+        auto& mine = m_anchors[modId];
+        const int cap = count > size_t(std::numeric_limits<int>::max())
+                            ? std::numeric_limits<int>::max()
+                            : int(count);
+        seen.reserve(cap);
+        for (size_t i = 0; i < count; ++i) {
+            const AnchorUpdate& u = list[i];
+            Anchor a;
+            if (finiteVec3(u.pos)) {
+                a.hasPos = true;
+                std::copy_n(u.pos, 3, a.pos);
+            }
+            a.roomKey = roomKey;
+            mine.insert(u.actorId, a);
+            seen.insert(u.actorId);
+        }
+    }
+
+    auto mine = m_anchors.find(modId);
+    if (mine == m_anchors.end())
+        return;
+
+    QSet<uint32_t> gone;
+    for (auto it = mine->begin(); it != mine->end();) {
+        if (it->roomKey == roomKey && !seen.contains(it.key())) {
+            gone.insert(it.key());
+            it = mine->erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (mine->isEmpty()) {
+        m_anchors.erase(mine);
+        mine = m_anchors.end();
+    }
+
+    const auto ownerMatches = [&](const QString& owner, uint32_t actorId) {
+        if (owner == modId)
+            return true;
+        if (!modId.isEmpty())
+            return false;
+        const auto scoped = m_anchors.constFind(owner);
+        return scoped == m_anchors.constEnd() || !scoped->contains(actorId);
+    };
+
+    if (!seen.isEmpty() && mine != m_anchors.end()) {
+        if (m_hasCard && seen.contains(m_card.actorId) && ownerMatches(m_card.modId, m_card.actorId)) {
+            const auto it = mine->constFind(m_card.actorId);
+            if (it != mine->constEnd() && it->hasPos) {
+                m_card.hasAnchor = true;
+                std::copy_n(it->pos, 3, m_card.anchorPos);
+            }
+        }
+    }
+
+    if (!m_bubbles.isEmpty()) {
+        if (!gone.isEmpty()) {
+            m_bubbles.erase(std::remove_if(m_bubbles.begin(), m_bubbles.end(), [&](const BubbleEntry& b) {
+                return b.modId == modId && gone.contains(b.actorId);
+            }), m_bubbles.end());
+        }
+        if (!seen.isEmpty() && mine != m_anchors.end()) {
+            for (BubbleEntry& b : m_bubbles) {
+                if (seen.contains(b.actorId) && ownerMatches(b.modId, b.actorId)) {
+                    const auto it = mine->constFind(b.actorId);
+                    if (it != mine->constEnd()) {
+                        if (it->hasPos) {
+                            b.hasPos = true;
+                            std::copy_n(it->pos, 3, b.pos);
+                        }
+                        if (!roomKey.isEmpty())
+                            b.roomKey = roomKey;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!gone.isEmpty() && m_hasPrompt && m_prompt.modId == modId && gone.contains(m_prompt.actorId)) {
+        m_hasPrompt = false;
+        m_prompt = {};
+    }
+}
+
+bool NpcHud::showsInFrame(const QString& roomKey, const QString& cameraKey)
+{
+    return roomKey.isEmpty() || cameraKey.isEmpty() || roomKey == cameraKey;
+}
+
 void NpcHud::setCameraFrame(const double vpColMajor[16], const float eye[3], const QString& roomKey)
 {
     QMutexLocker locker(&m_lock);
@@ -1017,9 +1140,14 @@ void NpcHud::renderOverlay(const void* /*designerView*/, bool showHud)
         QMutexLocker locker(&m_lock);
         now = nowLocked();
         pruneExpiredLocked(now);
-        bubbles = m_bubbles;
-        hasPrompt = m_hasPrompt;
+        for (const BubbleEntry& b : qAsConst(m_bubbles)) {
+            if (showsInFrame(b.roomKey, m_currentRoomKey))
+                bubbles.append(b);
+        }
         prompt = m_prompt;
+        const auto promptAnchors = m_anchors.constFind(prompt.modId);
+        const QString promptFrame = promptAnchors != m_anchors.constEnd() ? promptAnchors->value(prompt.actorId).roomKey : QString();
+        hasPrompt = m_hasPrompt && showsInFrame(promptFrame, m_currentRoomKey);
         hasCard = m_hasCard;
         card = m_card;
         hasCamera = m_hasCamera;
@@ -1028,6 +1156,13 @@ void NpcHud::renderOverlay(const void* /*designerView*/, bool showHud)
             std::copy_n(m_cameraEye, 3, cameraEye);
         }
     }
+    // Places from here on are from the eye: on a world they are too large for the graphics card's floats.
+    for (BubbleEntry& b : bubbles) {
+        for (int k = 0; k < 3; ++k)
+            b.pos[k] = float(double(b.pos[k]) - double(cameraEye[k]));
+    }
+    for (int row = 0; row < 4; ++row)
+        cameraVp[12 + row] += cameraVp[row] * double(cameraEye[0]) + cameraVp[4 + row] * double(cameraEye[1]) + cameraVp[8 + row] * double(cameraEye[2]);
 
     const bool drawBubbles = hasCamera && !bubbles.isEmpty();
     const bool drawPrompt = !hasCard && hasPrompt;
@@ -1116,10 +1251,7 @@ void NpcHud::renderOverlay(const void* /*designerView*/, bool showHud)
         for (const BubbleEntry& b : qAsConst(bubbles)) {
             if (!b.hasPos)
                 continue;
-            const float dx = b.pos[0] - cameraEye[0];
-            const float dy = b.pos[1] - cameraEye[1];
-            const float dz = b.pos[2] - cameraEye[2];
-            const float distSq = dx * dx + dy * dy + dz * dz;
+            const float distSq = b.pos[0] * b.pos[0] + b.pos[1] * b.pos[1] + b.pos[2] * b.pos[2];
             const float alpha = distanceFade(std::sqrt(distSq)) * timeFade(now, b.expiresAt);
             if (alpha <= 0.01f)
                 continue;

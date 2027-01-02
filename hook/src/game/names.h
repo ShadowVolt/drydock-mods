@@ -83,6 +83,8 @@ constexpr const char* kMeshExtents = "_ZNK12AuScMeshBase12ModelExtentsER7AuPoint
 constexpr const char* kMeshSystem = "_ZNK12AuScMeshBase13SightedSystemEt";
 
 // API 1.3 verified out-of-line & weak symbols (present in Win 2.0.9, Win 2.0.9.1, Win 2.0.9.6, Linux 2.0.9.6).
+constexpr const char* kSetRenderLights =
+    "_ZN6DaAtom15SetRenderLightsER11AuGLEffectsRK5QListI7AuGLSunERKS2_I9AuGLLightEf";
 constexpr const char* kAtomRenderSc =
     "_ZN6DaAtom8RenderScERK11AuMatrix4x4R16AuAtomRenderInfoR17AuModelMatrixHashPK8DaPersonR10DaAtomListSB_SB_SB_SB_SB_10RENDERPASS";
 constexpr const char* kEndSunShadowMap = "_ZN6AuGLSL15EndSunShadowMapERK19AuSunShadowCascadesS2_";
@@ -108,8 +110,6 @@ constexpr const char* kAtomIsInSpacecraft = "_ZNK6DaAtom14IsInSpacecraftEv";
 constexpr const char* kAtomParent = "_ZNK6DaAtom6ParentEv";
 constexpr const char* kAtomLocation = "_ZNK6DaAtom8LocationEv";
 constexpr const char* kAtomRotation = "_ZNK6DaAtom8RotationEv";
-constexpr const char* kClientLockEtheriumDelete = "_ZN14AuClientGlobal18LockEtheriumDeleteEv";
-constexpr const char* kClientUnlockEtheriumDelete = "_ZN14AuClientGlobal20UnlockEtheriumDeleteEv";
 constexpr const char* kEmpireCapitolSpecies = "_ZNK8DgEmpire14CapitolSpeciesEv";
 constexpr const char* kGlobeQuerySunlight = "_ZNK12DaWorldGlobe13QuerySunlightERK7AuPoint";
 constexpr const char* kGlobeCompassVectors = "_ZNK12DaWorldGlobe14CompassVectorsERK7AuPointRS0_S3_S3_";
@@ -188,12 +188,26 @@ constexpr const char* kSentientIsAlert = "_ZNK10DaSentient7IsAlertEv";
 constexpr const char* kSentientSpokeRecently = "_ZNK10DaSentient13SpokeRecentlyEi";
 constexpr const char* kPersonIsInvisibleOffLine = "_ZNK8DaPerson18IsInvisibleOffLineEv";
 constexpr const char* kSpeciesName = "_ZNK9AuSpecies4NameEv";
+constexpr const char* kSpeciesNameOrDesc = "_ZNK9AuSpecies10NameOrDescEv";
 constexpr const char* kSpeciesDestroy = "_ZN9AuSpeciesD1Ev";
 constexpr const char* kBdCityName = "_ZNK4DaBd8CityNameEv";
-constexpr const char* kBdReportLast = "_ZNK4DaBd10ReportLastER12AuCityReport";
-constexpr const char* kCityReportCtor = "_ZN12AuCityReportC1Ev";
-constexpr const char* kCityReportDtor = "_ZN12AuCityReportD1Ev";
-constexpr const char* kCityReportMorale = "_ZNK12AuCityReport6MoraleEv";
+constexpr const char* kBdPopulation = "_ZNK4DaBd10PopulationEv";
+constexpr const char* kGasGiantQuerySunlight = "_ZNK15DaWorldGasGiant13QuerySunlightERK7AuPoint";
+constexpr const char* kGlobeBreathable = "_ZNK12DaWorldGlobe23HasBreathableAtmosphereEv";
+constexpr const char* kRingBreathable = "_ZNK18DaWorldRingSection23HasBreathableAtmosphereEv";
+constexpr const char* kGlobeHydrographics = "_ZNK12DaWorldGlobe13HydrographicsEv";
+constexpr const char* kRingHydrographics = "_ZNK18DaWorldRingSection13HydrographicsEv";
+constexpr const char* kWorldSetRoadRef = "_ZN9DaWorldLL10SetRoadRefEbd"; // static, as the next
+constexpr const char* kWorldRoadRef = "_ZN9DaWorldLL7RoadRefERd";
+constexpr const char* kWorldSceneRenderParameters =
+    "_ZNK9DaWorldLL21SceneRenderParametersEPK6DaAtomRfS3_S3_S3_S3_S3_S3_bRb";
+constexpr const char* kAtomFindStar = "_ZNK6DaAtom8FindStarEv";
+constexpr const char* kStarFindRingRefSection = "_ZNK6DaStar29FindRingworldReferenceSectionEv";
+constexpr const char* kSphereCalcAngleOfRotation = "_ZNK13DaWorldSphere19CalcAngleOfRotationEv";
+constexpr const char* kRingCalcAngleOfRotation = "_ZNK18DaWorldRingSection19CalcAngleOfRotationEv";
+constexpr const char* kAuGlobalPtr = "gp_AuGlobal";
+constexpr const char* kGeoRoadTable = "_ZTV16AuGeoRoadAsphalt";
+constexpr const char* kGeoRoadType = "_ZNK16AuGeoRoadAsphalt4TypeEv";
 constexpr const char* kOldPlanRoomName = "_ZNK11AuScOldPlan8RoomNameEi";
 constexpr const char* kOldPlanRoomAccess = "_ZNK11AuScOldPlan10RoomAccessEi";
 constexpr const char* kOldPlanHullExtents = "_ZNK11AuScOldPlan11HullExtentsER7AuPointS1_";
@@ -225,9 +239,11 @@ constexpr const char* kNpcTable = "_ZTV5DaNpc";
 constexpr const char* kCreatureTable = "_ZTV10DaCreature";
 constexpr const char* kWorldGlobeTable = "_ZTV12DaWorldGlobe";
 constexpr const char* kWorldRingSectionTable = "_ZTV18DaWorldRingSection";
-constexpr const char* kWorldSphereTable = "_ZTV13DaWorldSphere";
+// The third kind of world. DaWorldSphere, the base of the globe and of this one, is abstract (daworldsphere.h:45), so its table is
+// never an object's.
+constexpr const char* kWorldGasGiantTable = "_ZTV15DaWorldGasGiant";
+constexpr const char* kWorldSphereTable = kWorldGasGiantTable;
 constexpr const char* kBdTable = "_ZTV4DaBd";
-constexpr const char* kClientGlobalTable = "_ZTV14AuClientGlobal";
 
 // All of the above.
 constexpr const char* const kAll[] = {

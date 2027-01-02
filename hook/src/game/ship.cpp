@@ -6,6 +6,7 @@
 #include "calls.h"
 #include "modlimits.h"
 #include "privacy.h"
+#include "scene_place.h"
 
 #include <QMutexLocker>
 #include <QReadLocker>
@@ -105,6 +106,49 @@ template <class T> uint32_t copyOut(const QVector<T>& items, uint32_t cap, T* ou
 
 } // namespace
 
+bool readCrewCapacity(const void* ship, unsigned (*const crewBerths[4])(const void*), uint32_t* outCapacity)
+{
+    uint32_t total = 0;
+    bool any = false;
+    for (int i = 0; i < 4; ++i) {
+        if (crewBerths && crewBerths[i]) {
+            total += crewBerths[i](ship);
+            any = true;
+        }
+    }
+    if (outCapacity)
+        *outCapacity = total;
+    return any;
+}
+
+bool readShipToParent(const void* ship, bool inSpacecraft, const game::AtomTypes& types,
+                      const void* (*parentFn)(const void*), int atomIdOffset, int posLockOffset, int posMatrixOffset,
+                      float outToParent[12], uint32_t* outParentAtom)
+{
+    if (outParentAtom)
+        *outParentAtom = 0;
+    const void* const parentAtom = parentFn ? parentFn(ship) : nullptr;
+    if (!inSpacecraft && !types.isWorld(parentAtom))
+        return false;
+    if (inSpacecraft && parentAtom && atomIdOffset && outParentAtom)
+        *outParentAtom = readAt<uint32_t>(parentAtom, atomIdOffset);
+    if (posLockOffset && posMatrixOffset) {
+        auto* lock = reinterpret_cast<QReadWriteLock*>(const_cast<char*>(reinterpret_cast<const char*>(ship) + posLockOffset));
+        double c16[16] = {};
+        {
+            QReadLocker locker(lock);
+            std::memcpy(c16, reinterpret_cast<const char*>(ship) + posMatrixOffset, sizeof(c16));
+        }
+        if (std::all_of(c16, c16 + 16, [](double v) { return std::isfinite(v); })) {
+            // Column by column to three rows of four.
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 4; ++col)
+                    outToParent[row * 4 + col] = float(c16[col * 4 + row]);
+        }
+    }
+    return true;
+}
+
 void maskShotFromIfHidden(OsmShot* shot, bool attackerVisibleNonHiding)
 {
     if (!shot || attackerVisibleNonHiding)
@@ -183,7 +227,7 @@ struct Ships::Calls
     // API 1.2 optional getters (null-checked; safe when absent in older/unmatched builds).
     double (*shieldUnitsMax)(const void*) = nullptr;
     bool (*isBurning)(const void*) = nullptr;
-    int (*throttle)(const void*) = nullptr;
+    qint8 (*throttle)(const void*) = nullptr;
     int (*warpSetting)(const void*) = nullptr;
     bool (*hasLifeSupport)(const void*) = nullptr;
     bool (*lifeSupportWorking)(const void*) = nullptr;
@@ -202,7 +246,8 @@ struct Ships::Calls
     unsigned int (*cargoUsedVol)(const void*) = nullptr;
     float (*stationTradeRange)(const void*) = nullptr;
     uint32_t (*empireId)(const void*) = nullptr;
-    uint32_t (*cryoBerths)(const void*) = nullptr;
+    unsigned (*crewBerths[4])(const void*) = {}; // captain, officers, crew, troops
+    game::AtomTypes types;
     const void* (*lockDesign)(const void*) = nullptr;
     void (*unlockDesign)(const void*) = nullptr;
     const void* (*designParts)(const void*) = nullptr;
@@ -265,7 +310,11 @@ struct Ships::Calls
         take(game, cargoUsedVol, names::kVesselCargoTotalVolume);
         take(game, stationTradeRange, names::kVesselStationTradeRange);
         take(game, empireId, names::kEmpireId);
-        take(game, cryoBerths, names::kScCryoBerths);
+        take(game, crewBerths[0], "_ZNK4DaSc14CaptainsBerthsEv");
+        take(game, crewBerths[1], "_ZNK4DaSc13OfficerBerthsEv");
+        take(game, crewBerths[2], "_ZNK4DaSc10CrewBerthsEv");
+        take(game, crewBerths[3], "_ZNK4DaSc11TroopBerthsEv");
+        types.bind(game);
         take(game, lockDesign, game::kLockDesign);
         take(game, unlockDesign, game::kUnlockDesign);
         take(game, designParts, game::kDesignParts);
@@ -1070,10 +1119,8 @@ ShipCopy Ships::copyOf(const DaSc* ship, const Design& design, double now, bool 
         s.empire_id = c.empireId(ship);
         hasCrewMeta = true;
     }
-    if (c.cryoBerths) {
-        s.crew_capacity = c.cryoBerths(ship);
+    if (readCrewCapacity(ship, c.crewBerths, &s.crew_capacity))
         hasCrewMeta = true;
-    }
     if (c.stationTradeRange) {
         const float tr = c.stationTradeRange(ship);
         if (std::isfinite(tr) && tr >= 0.f) {
@@ -1121,29 +1168,9 @@ ShipCopy Ships::copyOf(const DaSc* ship, const Design& design, double now, bool 
             fi.directlyAboard = (readAt<uint32_t>(p, at.atomParentId) == readAt<uint32_t>(ship, at.atomId));
         }
     }
-    if (inSc && c.parent && parentAtomOut) {
-        const void* parentAtom = c.parent(ship);
-        if (parentAtom && at.atomId)
-            *parentAtomOut = readAt<uint32_t>(parentAtom, at.atomId);
-        if (at.atomPosLock && at.atomPosMatrix) {
-            auto* lock = reinterpret_cast<QReadWriteLock*>(const_cast<char*>(reinterpret_cast<const char*>(ship) + at.atomPosLock));
-            double c16[16] = {};
-            {
-                QReadLocker locker(lock);
-                std::memcpy(c16, reinterpret_cast<const char*>(ship) + at.atomPosMatrix, sizeof(c16));
-            }
-            bool finite = true;
-            for (int i = 0; i < 16; ++i)
-                finite = finite && std::isfinite(c16[i]);
-            if (finite) {
-                // Convert column-major 4x4 transform into row-major 3x4 affine to_parent[12].
-                s.to_parent[0] = float(c16[0]);  s.to_parent[1] = float(c16[4]);  s.to_parent[2] = float(c16[8]);   s.to_parent[3] = float(c16[12]);
-                s.to_parent[4] = float(c16[1]);  s.to_parent[5] = float(c16[5]);  s.to_parent[6] = float(c16[9]);   s.to_parent[7] = float(c16[13]);
-                s.to_parent[8] = float(c16[2]);  s.to_parent[9] = float(c16[6]);  s.to_parent[10] = float(c16[10]); s.to_parent[11] = float(c16[14]);
-            }
-        }
+    // The ship's place in the ship that carries it, or on the world that it flies over or stands on; then parent_ship stays 0.
+    if (readShipToParent(ship, inSc, c.types, c.parent, at.atomId, at.atomPosLock, at.atomPosMatrix, s.to_parent, parentAtomOut))
         hasCrewMeta = true;
-    }
     s.ship_flags = resolveShipFlags(fi);
     if (hasCrewMeta || s.ship_flags != 0)
         s.has |= OSM_HAS_CREW_META;

@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { wrongIn } from '../tools/manifest.mjs';
-import { validateSchema } from '../tools/osm-sdk.mjs';
+import { buildMod, validateSchema } from '../tools/osm-sdk.mjs';
 import { checkMod, makeKey, signMod } from '../tools/sign.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -109,6 +109,9 @@ function validate(schema, value, rootSchema = schema, loc = '$') {
         }
       }
     }
+    if (schema.contains && !value.some((v) => validate(schema.contains, v, rootSchema, loc).length === 0)) {
+      errors.push(`${loc}: array did not contain matching item`);
+    }
     let prefixLen = 0;
     if (Array.isArray(schema.prefixItems)) {
       prefixLen = schema.prefixItems.length;
@@ -185,6 +188,9 @@ function validate(schema, value, rootSchema = schema, loc = '$') {
     } else if (!condOk && schema.else) {
       errors.push(...validate(schema.else, value, rootSchema, loc));
     }
+  }
+  if (Array.isArray(schema.allOf)) {
+    for (const sub of schema.allOf) errors.push(...validate(sub, value, rootSchema, loc));
   }
   return errors;
 }
@@ -700,4 +706,127 @@ test('API 1.3 ABI, 34 host calls, 17 new structs, osma spec, npc schema, default
   const osmaMd = readText('api/osma.md');
   assert.match(osmaMd, /OSMA/);
   assert.match(osmaMd, /joint_mode/);
+});
+
+test('manifest.schema.json, wrongIn, validateSchema, and signMod support wasm and WASM-only non-mixin mods while rejecting WASM-only mixins', () => {
+  const wasmOnly = baseManifest({
+    id: 'wasm-only',
+    api: [1, 3],
+    native: null,
+    native_linux: null,
+    preview: null,
+    wasm: 'wasm-only.wasm',
+    uses: ['ship', 'panels'],
+  });
+  assert.deepEqual(validate(manifestSchema, wasmOnly), []);
+  assert.deepEqual(wrongIn(wasmOnly), []);
+  assert.deepEqual(validateSchema(manifestSchema, wasmOnly), []);
+
+  const previewOnly = baseManifest({
+    id: 'preview-only',
+    api: [1, 3],
+    native: null,
+    native_linux: null,
+    preview: 'preview-only.wasm',
+    uses: ['ship', 'panels'],
+  });
+  assert.deepEqual(validate(manifestSchema, previewOnly), []);
+  assert.deepEqual(wrongIn(previewOnly), []);
+  assert.deepEqual(validateSchema(manifestSchema, previewOnly), []);
+
+  const wasmOnlyMixin = baseManifest({
+    id: 'bad-mixin',
+    api: [1, 3],
+    native: null,
+    native_linux: null,
+    preview: null,
+    wasm: 'bad-mixin.wasm',
+    uses: ['mixins'],
+  });
+  assert.ok(validate(manifestSchema, wasmOnlyMixin).length > 0, 'schema must reject WASM-only mixin');
+  assert.ok(wrongIn(wasmOnlyMixin).length > 0, 'wrongIn must reject WASM-only mixin');
+  assert.ok(validateSchema(manifestSchema, wasmOnlyMixin).length > 0, 'validateSchema must reject WASM-only mixin');
+
+  const noBinaries = baseManifest({
+    id: 'empty-mod',
+    api: [1, 3],
+    native: null,
+    native_linux: null,
+    preview: null,
+    wasm: null,
+  });
+  assert.ok(validate(manifestSchema, noBinaries).length > 0);
+  assert.ok(wrongIn(noBinaries).length > 0);
+  assert.ok(validateSchema(manifestSchema, noBinaries).length > 0);
+
+  const assetWithWasm = baseManifest({
+    id: 'badasset',
+    api: [1, 3],
+    kind: 'assets',
+    pack_type: 'voice',
+    native: null,
+    native_linux: null,
+    preview: null,
+    wasm: 'bad.wasm',
+    uses: [],
+  });
+  assert.ok(validate(manifestSchema, assetWithWasm).length > 0);
+  assert.ok(wrongIn(assetWithWasm).length > 0);
+  assert.ok(validateSchema(manifestSchema, assetWithWasm).length > 0);
+
+  const badWasmPath = baseManifest({ wasm: '../evil.wasm' });
+  assert.ok(validate(manifestSchema, badWasmPath).length > 0);
+  assert.ok(wrongIn(badWasmPath).length > 0);
+  assert.ok(validateSchema(manifestSchema, badWasmPath).length > 0);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'osm-wasm-sign-'));
+  try {
+    const folder = path.join(tmp, 'wasm-only');
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'mod.json'), JSON.stringify(wasmOnly, null, 2));
+    fs.writeFileSync(path.join(folder, 'wasm-only.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+    const { privateKey, publicHex } = makeKey();
+    signMod(folder, privateKey);
+    assert.deepEqual(checkMod(folder, publicHex), { is: 'signed', why: '' });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildMod skips Linux .so for WASM-only non-mixin mods whether native_linux is null or omitted', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'osm-wasm-only-build-'));
+  try {
+    for (const omitNativeLinux of [false, true]) {
+      const folder = path.join(tmp, omitNativeLinux ? 'omit-nl' : 'null-nl');
+      fs.mkdirSync(folder);
+      const manifest = baseManifest({
+        id: omitNativeLinux ? 'omit-nl' : 'null-nl',
+        api: [1, 3],
+        native: null,
+        preview: null,
+        wasm: 'mod.wasm',
+        uses: ['ship', 'panels'],
+      });
+      if (!omitNativeLinux) manifest.native_linux = null;
+      fs.writeFileSync(path.join(folder, 'mod.json'), JSON.stringify(manifest, null, 2));
+      fs.writeFileSync(
+        path.join(folder, 'mod.c'),
+        'int osm_mod_start(void) { return 1; }\nvoid osm_mod_stop(void) {}\n',
+      );
+      const prevWasi = process.env.WASI_SDK;
+      delete process.env.WASI_SDK;
+      let res;
+      try {
+        res = buildMod(folder);
+      } finally {
+        if (prevWasi !== undefined) process.env.WASI_SDK = prevWasi;
+      }
+      assert.equal(res.built.some((f) => f.endsWith('.so')), false, 'must not build .so');
+      assert.equal(res.skipped.some((f) => f.includes('.so')), false, 'must not attempt/skip .so');
+      assert.equal(res.skipped.some((f) => f.includes('mod.wasm')), true, 'should target mod.wasm');
+      assert.equal(fs.existsSync(path.join(folder, `${manifest.id}.so`)), false);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -27,6 +27,9 @@ public:
     static constexpr uint32_t kMaxClipBytes = 4u * 1024u * 1024u;
     static constexpr uint64_t kMaxPackBytes = 32ull * 1024ull * 1024ull;
     static constexpr double kMuteTimeoutSec = 1.0;
+    static constexpr float kRefDistanceFt = 10.f;
+    static constexpr float kMaxDistanceFt = 500.f;
+    static constexpr float kRolloffFactor = 1.f;
 
     explicit Audio(const mods::Packs* packs = nullptr);
     ~Audio();
@@ -75,6 +78,9 @@ private:
         OsmShip ship = 0;
         uint32_t frameKind = 0;
         uint32_t frameHandle = 0;
+        bool hasLocalPos = false;
+        bool trackFrame = false;
+        float localPos[3] = {};
         float listenerPos[3] = {};
         uint32_t channel = OSM_AUDIO_SFX;
         uint32_t alSource = 0;

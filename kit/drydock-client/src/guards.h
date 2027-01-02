@@ -17,13 +17,14 @@
 #include <QVector>
 
 class QImage;
+class QWidget;
 
 // --- options.json ---------------------------------------------------------------------------------------
 // {"floraGuard": true, "buildingScanFix": true, "memoryLogHitch": true, "skipCloudNoise": true,
 //  "smoothStarShafts": true, "starShaftPercent": 45, "starStreakPercent": 0,
 //  "starCrossPercent": 100, "starShaftSoftness": 35, "steadyStarHalo": true, "steadyDustWisps": true, "lateNebula": true, "keepDesignerOnline": true, "trashAll": true, "autosaveOnFocusLoss": false, "hullVolumeFix": true,
 //  "offlinePaletteFullSize": true, "paletteFullSizeServers": [], "paletteFullSizeLive": true,
-//  "cloakPanelFix": true, "longFrameSampler": false, "longFrameMs": 50}
+//  "cloakPanelFix": true, "longFrameSampler": false, "longFrameMs": 50, "waylandMouseLook": true}
 // A missing file or key keeps the default; anything that isn't a JSON object is ignored with a note.
 struct HookOptions
 {
@@ -50,6 +51,7 @@ struct HookOptions
     bool cloakPanelFix = true;       // DaVessel copy ctor keeps cloak state so the Shield Station panel updates
     bool longFrameSampler = false;   // stacksampler.h: sample the render thread while a frame runs long
     int longFrameMs = 50;            // how long a frame runs before it is sampled (10 to 10000)
+    bool waylandMouseLook = true;    // Linux Wayland: native pointer lock and relative motion in designer view
     QJsonObject toJson() const;
 };
 constexpr int kLongFrameMsMin = 10;
@@ -647,3 +649,65 @@ bool installPaletteGate(quintptr base, const PaletteRepairLayout& l, const int s
                         const QByteArray& text, quint32 textRva, const QVector<QByteArray>& data,
                         const volatile int* runState, GuardState* state,
                         PatchWriteFn write = codepatch::writeChecked);
+
+// --- Linux native Wayland mouse-look ---------------------------------------------------------------------
+// Patches AuRawMouse::{IsActive,Take}, AuDesignerView::{GrabMouse,ReleaseMouse,SetCursor(DaPerson*)}, and
+// AuDesignerView::ProcessControls() [clone .part.0] so native Wayland pointer locking and relative motion
+// drive mouse-look without off-thread QCursor::pos()/setPos()/rect()/mapToGlobal() calls.
+// All RVAs and offsets are measured on OpenShores 2.0.9.6 Linux x86_64 and checked byte-for-byte before writing.
+namespace wayland_mouse {
+class Controller;
+}
+
+struct WaylandMouseLayout
+{
+    quint32 rawIsActiveRva = 0;      // AuRawMouse::IsActive()
+    quint32 rawTakeRva = 0;          // AuRawMouse::Take()
+    quint32 rawActiveVarRva = 0;     // s_RawActive (int32)
+    quint32 rawXVarRva = 0;          // s_RawX (int32)
+    quint32 rawYVarRva = 0;          // s_RawY (int32)
+    quint32 grabMouseRva = 0;        // AuDesignerView::GrabMouse()
+    quint32 releaseMouseRva = 0;     // AuDesignerView::ReleaseMouse()
+    quint32 setCursorRva = 0;        // AuDesignerView::SetCursor(DaPerson*)
+    quint32 setCursorBlankRva = 0;   // `lea gp_AuGlobal(%rip),%rax` in SetCursor's blank-cursor branch
+    quint32 gpAuGlobalRva = 0;       // gp_AuGlobal
+    quint32 isSceneConnectedRva = 0; // AuApp::IsSceneConnected() const
+    quint32 isInTransitionRva = 0;   // DaAtom::IsInTransition() const
+    quint32 processPart0Rva = 0;     // AuDesignerView::ProcessControls() [clone .part.0]
+    quint32 processGrabRva = 0;      // `mov 0x28(%rdi),%rax; lea 0x18(%rsp),%rsi` in .part.0
+    quint32 processUiRva = 0;        // ProcessUIControls() call site right after m_ControlLock.unlock()
+    quint32 freeMouseOffset = 0;     // AuDesignerView::m_bFreeMouse (bool)
+    quint32 mouseGrabbedOffset = 0;  // AuDesignerView::m_MouseGrabbed (bool)
+    quint32 sceneRenderedOffset = 0; // AuDesignerView::m_SceneRendered (bool)
+    quint32 controlLockOffset = 0;   // AuDesignerView::m_ControlLock (QMutex)
+    quint32 mouseVecAtomOffset = 0;  // AuDesignerView::m_MouseVecAtom (QPoint)
+};
+
+namespace waylandMouseHook {
+struct StateOps
+{
+    bool (*isLocked)(wayland_mouse::Controller*) = nullptr;
+    void (*takeDelta)(wayland_mouse::Controller*, int*, int*) = nullptr;
+    bool (*lockForWidget)(wayland_mouse::Controller*, QWidget*) = nullptr;
+    void (*unlock)(wayland_mouse::Controller*) = nullptr;
+    bool (*hasFocus)(QWidget*) = nullptr;
+};
+// For tests: override how hooks query/control lock state (null restores Controller calls).
+void setStateOps(const StateOps* ops);
+void applyDeltaToView(void* view, int dx, int dy, const WaylandMouseLayout& l);
+bool onProcessControlsLocked(void* view);
+bool rawMouseIsActive();
+quint64 rawMouseTake();
+void onGrabMouse(void* view);
+void onReleaseMouse();
+void onSetCursorBlank(void* view, void* sceneAtom);
+volatile long* processControlsCounter();
+volatile long* rawTakeCounter();
+volatile long* lockRequestCounter();
+int inFlightCount();
+} // namespace waylandMouseHook
+
+bool checkWaylandMouseLayout(quintptr base, const WaylandMouseLayout& l, QString* why);
+bool installWaylandMouseLook(quintptr base, const WaylandMouseLayout& l, wayland_mouse::Controller* ctrl,
+                             GuardState* state, PatchWriteFn write = codepatch::writeChecked);
+void uninstallWaylandMouseLook(PatchWriteFn write = codepatch::writeChecked);

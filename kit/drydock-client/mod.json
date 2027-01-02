@@ -1,7 +1,7 @@
 {
   "id": "drydock-client",
   "name": "Drydock Client",
-  "description": "OpenShores client fixes and QoL: FloraGuard, Hull Volume Fix, offline/2048 px designer palette fixes, Trash All, library export, cloak panel fix, graphics fixes, and frame sampler.",
+  "description": "OpenShores client fixes and QoL (bundled and enabled by default in Drydock and the upcoming mod manager): native Linux Wayland mouse-look, FloraGuard, Hull Volume Fix, offline/2048 px designer palette fixes, Trash All, library export, cloak panel fix, graphics fixes, and frame sampler.",
   "version": "1.0.0",
   "api": [1, 2],
   "kind": "mod",
@@ -23,7 +23,8 @@
     { "id": "exp-graphics-fixes", "name": "Star & Cloud Graphics Fixes", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
     { "id": "memory-log-hitch", "name": "Off-Thread Memory Log", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
     { "id": "autosave-focus-loss", "name": "Autosave on Focus Loss", "default": "off", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
-    { "id": "long-frame-sampler", "name": "Long Frame Perf Sampler", "default": "off", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] }
+    { "id": "long-frame-sampler", "name": "Long Frame Perf Sampler", "default": "off", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] },
+    { "id": "wayland-mouse-look", "name": "Wayland Mouse Look", "default": "on", "choices": [{ "value": "on", "name": "On" }, { "value": "off", "name": "Off" }] }
   ],
   "mixins": [],
   "files": {}

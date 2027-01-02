@@ -3,6 +3,7 @@
 #pragma once
 
 #include "osm.h"
+#include "draw/parts.h"
 
 #include <QHash>
 #include <QMutex>
@@ -10,11 +11,15 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <QWaitCondition>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <list>
+#include <thread>
 #include <unordered_map>
 
 class Binding;
@@ -26,6 +31,7 @@ class Packs;
 namespace draw {
 
 class Parts;
+struct CollectedLight;
 
 enum class LodBucket : uint8_t
 {
@@ -131,6 +137,10 @@ public:
     static constexpr uint32_t kMaxInstancesPerFrame = 4096u;
     static constexpr uint32_t kMaxOsmaFileBytes = 4u * 1024u * 1024u;
     static constexpr uint32_t kMaxAssetBytes = 4u * 1024u * 1024u;
+    static constexpr uint32_t kMaxGameTexBytes = 16u * 1024u * 1024u;
+    static constexpr float kWorldDrawFt = 1500.f;
+    static constexpr float kOcclusionExemptFt = 60.f;
+    static constexpr int kMaxUploadsPerFrame = 2;
     static constexpr OsmClip kFirstCustomClipHandle = 1024u;
     static constexpr uint32_t kDefaultRightHandBone = 26u;
     static constexpr int kRenderPassNear = 3;
@@ -157,17 +167,52 @@ public:
     uint32_t submit(const QString& modId, uint32_t frameKind, uint32_t frameHandle, const OsmActorInstance* list, uint32_t stride, uint32_t count,
                     QVector<AcceptedAnchor>* outAcceptedAnchors = nullptr);
 
+    struct SceneSun
+    {
+        float dirEye[3] = {0.f, 0.f, 1.f};   // unit direction toward sun in eye space
+        float color[3] = {1.f, 1.f, 1.f};    // RGB 0..1 scaled by attenuation
+    };
+    struct SceneLight
+    {
+        float posEye[3] = {0.f, 0.f, 0.f};   // position in eye space
+        float color[3] = {1.f, 1.f, 1.f};    // RGB 0..1
+        float kL = 0.01f;                    // linear attenuation
+        float kQ = 0.001f;                   // quadratic attenuation
+        float dirEye[3] = {0.f, 1.f, 0.f};   // spot direction in eye space
+        float cosInner = -2.f;               // <= -1 means omnidirectional point light
+        float cosOuter = -2.f;
+    };
+    struct SceneLights
+    {
+        bool valid = false;
+        float ambient = 0.1f;                // scalar ambient from DaAtom::SetRenderLights
+        uint32_t sunCount = 0;               // 0..3
+        SceneSun suns[3];
+        uint32_t lightCount = 0;             // 0..8
+        SceneLight lights[8];
+    };
+    void setSceneLights(const SceneLights& lights);
+
+    using SpeciesDnaFn = std::function<bool(const QString& speciesName, QByteArray* outDnaBytes)>;
+    void setSpeciesDnaLookup(SpeciesDnaFn fn);
+
     void setFramePass(int pass, const double* projection);
+    void setFrameAtom(uint32_t frameKind, uint32_t frameHandle, uint32_t atomId);
+    void setWorldLight(float sunlight);
+    void setWorldAtmosphere(float sunlight, const float ambientRgb[3], const float fogRgb[3],
+                            float fogDensity, bool hasSceneAmbient);
     void captureSunShadows(const void* cascadesA, const void* cascadesB);
     void captureLightShadows(const void* lightShadows);
-    void renderShip(OsmShip ship, const void* shipPtr, const double* model, const double* projection);
+    void renderShip(OsmShip ship, const void* shipPtr, const double* model, const double* projection,
+                    const CollectedLight* lights = nullptr, uint32_t lightCount = 0u);
     void renderWorld(const void* worldAtom, const double* projection);
-    void renderShadowDepth(const void* worldAtom, const void* passData);
+    void renderShadowDepth(const void* worldAtom, const void* passData, const void* matrices = nullptr);
 
     void stopMod(const QString& modId);
 
     // Inspection & cascade-gating helpers (thread-safe, headless-testable).
     uint32_t queuedCount(uint32_t frameKind, uint32_t frameHandle) const;
+    uint32_t drawnLast(uint32_t frameKind, uint32_t frameHandle) const;
     uint32_t totalQueuedCount() const;
     uint32_t pendingFreeCount() const;
     uint32_t cachedOutfitCount() const;
@@ -176,12 +221,21 @@ public:
     uint32_t resolveClipRow(const QString& modId, OsmArchetype arch, uint32_t clipId) const;
     void setMatrixHooksForTest(const double* (*lookup)(const void*, const void*), const double* (*identity)(), int atomIdOffset);
     bool resolveAtomModelMatrixForTest(const void* atomPtr, double outModel[16]) const;
+    bool resolveBuildingModelMatrixForTest(uint32_t frameHandle, double outModel[16]) const;
+    void setBodyPiecesForTest(std::function<bool(const QString&, Mesh3dsData*)> loader);
+    void setGameTexDirForTest(const QString& dir);
+    void setAsyncBuildForTest(bool enabled);
+    void waitForBuildsForTest();
+    bool archetypeMeshCountsForTest(const QString& modId, OsmArchetype arch, uint32_t* nearTris,
+                                    uint32_t* midTris, uint32_t* farTris,
+                                    uint32_t* albedoW = nullptr, uint32_t* albedoH = nullptr) const;
     bool archetypePoseSnapshot(const QString& modId, OsmArchetype arch, QVector<float>* outPose,
                                uint32_t* outBoneCount = nullptr, uint32_t* outClipCount = nullptr,
                                uint32_t* outFramesPerClip = nullptr, uint32_t* outPoseVersion = nullptr) const;
     bool handBoneTransform(uint32_t frameKind, uint32_t frameHandle, uint32_t actorId, float outMat4[16]) const;
     bool shadowKeyClaim(uint64_t cascadeKey, uint64_t familyVariantKey);
     void resetShadowCascade(uint64_t cascadeKey);
+    static uint32_t occlusionQueryTargetForGlVersion(int major, int minor);
 
     struct MorphologyInfo
     {
@@ -214,8 +268,6 @@ public:
     static bool retargetPose(const float* srcBones12, uint32_t srcCount, const uint8_t* srcPresent,
                              uint32_t dstCount, const RetargetMap* map, float* outDstBones12);
     static int canonicalClipIndexForFile(const QString& file);
-    static QString dna3PieceRoleKey(const QString& fileName, const QString& skinType, bool isArmoredSuit);
-    static float dna3MatSlotForPiece(const QString& fileName, bool isArmoredSuit);
     static QString suitBaseTexFile(uint32_t outfitKind);
     static QString helmetTexFileForSkin(int skinIdx, uint32_t outfitKind = OSM_OUTFIT_VACSUIT);
     static bool resolveAlbedoRgba(const QByteArray& basePng, const OutfitSpec& outfit,
@@ -226,6 +278,9 @@ public:
     static SpeciesMapping resolveSpecies(const QString& speciesKey, uint32_t dnaHash = 0);
     static OutfitSpec resolveOutfit(uint32_t outfitKind, int skinFamily);
     static LodBucket classifyLod(float distanceFt, bool isShip);
+    static uint8_t selectMeshLod(float pxH, bool isShip, bool hasMid, bool hasFar);
+    static bool isSphereInFrustum(const float mvpCol[16], const float center[3], float radius);
+    static bool isPointInAabb(const float pt[3], const float lo[3], const float hi[3]);
 
     static const char* vertexShaderSource();
     static const char* fragmentShaderSource();
@@ -249,6 +304,7 @@ private:
     {
         OsmArchetype handle = 0;
         QString modId;
+        QString customPack;
         QString outfitPack;
         QString outfitTexOverride;
         SpeciesMapping species;
@@ -265,6 +321,8 @@ private:
         float headPivot[3] = {0.f, 0.f, 4.6f};
         float handRestPivot[3] = {0.f, 0.f, 0.f};
         bool hasStandRig = false;
+        bool croppedUvCell = false;
+        MorphologyInfo morph;
         float standBones[kCanonicalBoneCount * 12u] = {};
         float standPivots[kCanonicalBoneCount * 3u] = {};
         uint32_t readyState = 0; // 0=building, 1=ready, 2=fallback/evicted
@@ -273,20 +331,52 @@ private:
         uint64_t outfitLruKey = 0;
         uint32_t poseVersion = 1u;
         bool isCustomRig = false;
+        QVector<OsmmJoint> joints;
         QStringList clipNames;
         QHash<QString, int> jointNameToIndex;
         QHash<OsmClip, uint32_t> clipHandleToRow;
+        QVector<uint8_t> rowOneShot;
+        uint32_t restPoseRow = 0u;
         QVector<SkinnedVertex> vertices;
         QVector<uint32_t> indices;
+        QVector<SkinnedVertex> midVertices;
+        QVector<uint32_t> midIndices;
+        QVector<SkinnedVertex> farVertices;
+        QVector<uint32_t> farIndices;
         QVector<float> poseTexRgba32f; // width = boneCount * 3, height = poseClipCount * poseFramesPerClip
         uint32_t poseClipCount = kCanonicalClipCount;
         uint32_t poseFramesPerClip = 16u;
         QByteArray customAlbedoRgba;
         uint32_t customAlbedoW = 0;
         uint32_t customAlbedoH = 0;
+        QByteArray customMaskRgba;
+        uint32_t customMaskW = 0;
+        uint32_t customMaskH = 0;
         QByteArray helmetRgba;
         uint32_t helmetW = 0;
         uint32_t helmetH = 0;
+        QByteArray bareSkinRgba;
+        uint32_t bareSkinW = 0;
+        uint32_t bareSkinH = 0;
+        QByteArray wingRgba;
+        uint32_t wingW = 0;
+        uint32_t wingH = 0;
+    };
+
+    struct BuildJob
+    {
+        OsmArchetype handle = 0;
+        bool isCustomRig = false;
+        bool hasDna = false;
+        QByteArray dnaBytes;
+        SpeciesMapping species;
+        OutfitSpec outfit;
+        uint32_t chroma = 0;
+        QByteArray outfitPng;
+        QByteArray maskPng;
+        QByteArray rigPng;
+        QString gameTexDir;
+        std::function<bool(const QString&, Mesh3dsData*)> pieces;
     };
 
     struct ClipRecord
@@ -360,18 +450,28 @@ private:
     }
 
     static uint32_t resolveClipRowLocked(const ArchetypeRecord& arch, uint32_t clipId);
+    static float phaseForRow(const ArchetypeRecord& arch, uint32_t row, float phase);
     uint64_t ensureOutfitKeyLocked(const OutfitCacheKey& ock);
     void maybeLoadRetargetLocked(const QString& modId, const QString& packId, const mods::Packs* packs);
 
     void handleEvictionsLocked(const QVector<uint64_t>& evicted);
     void bakePoseTableLocked(ArchetypeRecord& rec);
     bool resolveAtomModelMatrixLocked(const void* atomPtr, double outModel[16]) const;
+    bool resolveAtomIdModelMatrixLocked(uint32_t atomId, const void* matrices, double outModel[16]) const;
     void renderFrameBatch(uint32_t frameKind, uint32_t frameHandle, bool isShip,
                           const double modelCol[16], const double projCol[16],
                           const float eyeLocal[3], const float ambientRgb[3],
-                          bool useSunShadow, bool useLightShadow);
+                          float sunDiffuseScale,
+                          const CollectedLight* lights, uint32_t lightCount,
+                          bool useSunShadow, bool useLightShadow,
+                          const SceneSun* suns = nullptr, uint32_t sunCount = 0u,
+                          bool lightsEyeRelative = false, bool useSceneLights = false,
+                          const float* fogRgb = nullptr, float fogDensity = -1.f);
     void samplePoseRowLocked(const ArchetypeRecord& arch, uint32_t clipRow, float phase, uint32_t boneIdx, float out12[12]) const;
     void cacheHandBoneTransformLocked(uint32_t frameKind, uint32_t frameHandle, const QueuedActor& qa, const ArchetypeRecord& arch);
+    void runBuildJob(const BuildJob& job, ArchetypeRecord& rec);
+    void enqueueBuildJob(BuildJob job);
+    void workerLoop();
 
     const mods::Packs* m_packs = nullptr;
     const Parts* m_parts = nullptr;
@@ -417,9 +517,32 @@ private:
     QHash<OsmArchetype, ArchetypeRecord> m_archetypes;
     QHash<OsmClip, ClipRecord> m_clips;
     QHash<uint64_t, QVector<QueuedActor>> m_queues;
+    QHash<uint64_t, uint32_t> m_frameAtoms;
+    QHash<uint64_t, uint32_t> m_drawnLast;
+    QHash<uint64_t, std::array<float, 3>> m_frameEyes;
+    float m_worldSunlight = 1.f;
+    bool m_hasWorldSunlight = false;
+    bool m_hasWorldAtmosphere = false;
+    float m_worldAmbientRgb[3] = {};
+    float m_worldFogRgb[3] = {};
+    float m_worldFogDensity = 0.f;
+    SceneLights m_sceneLights;
+    SpeciesDnaFn m_speciesDnaLookup;
     QHash<ActorKey, HandBoneEntry> m_handBones;
     QVector<OsmArchetype> m_pendingGlFree;
     QVector<uint64_t> m_pendingOutfitFree;
+
+    std::function<bool(const QString&, Mesh3dsData*)> m_testBodyPieces;
+    QString m_testGameTexDir;
+    bool m_forceAsyncBuild = false;
+
+    QMutex m_jobMutex;
+    QWaitCondition m_jobCv;
+    QWaitCondition m_jobDoneCv;
+    std::deque<BuildJob> m_jobs;
+    int m_activeJobs = 0;
+    bool m_workerStop = false;
+    std::thread m_worker;
 };
 
 } // namespace draw

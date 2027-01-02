@@ -28,8 +28,13 @@
 #include <iphlpapi.h>
 #include <tlhelp32.h>
 #elif defined(__linux__)
+#include "wayland_mouse.h"
+#include <QCoreApplication>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QSet>
 #include <QThread>
+#include <QWidget>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <fstream>
@@ -124,7 +129,8 @@ QJsonObject HookOptions::toJson() const
                        {QStringLiteral("paletteFullSizeLive"), paletteFullSizeLive},
                        {QStringLiteral("cloakPanelFix"), cloakPanelFix},
                        {QStringLiteral("longFrameSampler"), longFrameSampler},
-                       {QStringLiteral("longFrameMs"), longFrameMs}};
+                       {QStringLiteral("longFrameMs"), longFrameMs},
+                       {QStringLiteral("waylandMouseLook"), waylandMouseLook}};
 }
 
 HookOptions parseOptions(const QByteArray& json, QString* note)
@@ -172,6 +178,7 @@ HookOptions parseOptions(const QByteArray& json, QString* note)
     readBool(j, "cloakPanelFix", &o.cloakPanelFix, &notes);
     readBool(j, "longFrameSampler", &o.longFrameSampler, &notes);
     readInt(j, "longFrameMs", kLongFrameMsMin, kLongFrameMsMax, &o.longFrameMs, &notes);
+    readBool(j, "waylandMouseLook", &o.waylandMouseLook, &notes);
     if (note)
         *note = notes.join(QStringLiteral("; "));
     return o;
@@ -2688,3 +2695,591 @@ bool installPaletteGate(quintptr base, const PaletteRepairLayout& l, const int s
     state->why = notes.join(QStringLiteral("; "));
     return true;
 }
+
+// --- Linux native Wayland mouse-look hooks --------------------------------------------------------------
+
+#ifdef __linux__
+namespace waylandMouseHook {
+namespace {
+
+struct SavedPatchSite
+{
+    quintptr at = 0;
+    QByteArray expect;
+    QByteArray patch;
+};
+
+std::atomic<bool> s_active{false};
+std::atomic<int> s_inFlight{0};
+std::atomic<wayland_mouse::Controller*> s_wayland{nullptr};
+std::atomic<const StateOps*> s_stateOps{nullptr};
+WaylandMouseLayout s_layout{};
+quintptr s_base = 0;
+volatile qint32* s_rawActivePtr = nullptr;
+volatile qint32* s_rawXPtr = nullptr;
+volatile qint32* s_rawYPtr = nullptr;
+bool (*s_isSceneConnected)(const void*) = nullptr;
+bool (*s_isInTransition)(const void*) = nullptr;
+volatile long s_processControlsCount = 0;
+volatile long s_rawTakeCount = 0;
+volatile long s_lockRequestCount = 0;
+codepatch::NearBlock s_block{};
+QVector<codepatch::NearBlock> s_retiredBlocks;
+QVector<SavedPatchSite> s_savedSites;
+thread_local bool t_keepLockAcrossRelease = false;
+
+struct InFlightGuard
+{
+    InFlightGuard() { s_inFlight.fetch_add(1, std::memory_order_seq_cst); }
+    ~InFlightGuard() { s_inFlight.fetch_sub(1, std::memory_order_release); }
+};
+
+bool queryLocked(wayland_mouse::Controller* w)
+{
+    const StateOps* ops = s_stateOps.load(std::memory_order_acquire);
+    return (ops && ops->isLocked) ? ops->isLocked(w) : w->isLocked();
+}
+
+void queryTakeDelta(wayland_mouse::Controller* w, int* dx, int* dy)
+{
+    const StateOps* ops = s_stateOps.load(std::memory_order_acquire);
+    if (ops && ops->takeDelta)
+        ops->takeDelta(w, dx, dy);
+    else
+        w->takeDelta(dx, dy);
+}
+
+bool callLockForWidget(wayland_mouse::Controller* w, QWidget* widget)
+{
+    const StateOps* ops = s_stateOps.load(std::memory_order_acquire);
+    return (ops && ops->lockForWidget) ? ops->lockForWidget(w, widget) : w->lockForWidget(widget);
+}
+
+void callUnlock(wayland_mouse::Controller* w)
+{
+    const StateOps* ops = s_stateOps.load(std::memory_order_acquire);
+    if (ops && ops->unlock)
+        ops->unlock(w);
+    else
+        w->unlock();
+}
+
+bool queryHasFocus(QWidget* widget)
+{
+    const StateOps* ops = s_stateOps.load(std::memory_order_acquire);
+    return (ops && ops->hasFocus) ? ops->hasFocus(widget) : widget->hasFocus();
+}
+
+QByteArray expectedIsActivePatch(const WaylandMouseLayout& l)
+{
+    QByteArray b = QByteArray::fromHex("8b05"); // mov s_RawActive(%rip),%eax
+    put32(b, qint32(qint64(l.rawActiveVarRva) - qint64(l.rawIsActiveRva + 10)));
+    return b;
+}
+
+QByteArray expectedTakePatch(const WaylandMouseLayout& l)
+{
+    QByteArray b = QByteArray::fromHex("31d289d08705"); // xor %edx,%edx; mov %edx,%eax; xchg %eax,s_RawX(%rip)
+    put32(b, qint32(qint64(l.rawXVarRva) - qint64(l.rawTakeRva + 14)));
+    return b;
+}
+
+QByteArray expectedGrabPatch(const WaylandMouseLayout& l)
+{
+    QByteArray b = QByteArray::fromHex("80bf"); // cmpb $0,mouseGrabbedOffset(%rdi)
+    put32(b, qint32(l.mouseGrabbedOffset));
+    b.append(char(0x00));
+    return b;
+}
+
+QByteArray expectedReleasePatch()
+{
+    return QByteArray::fromHex("4154534883ec08"); // push %r12; push %rbx; sub $8,%rsp
+}
+
+QByteArray expectedSetCursorBlankPatch(const WaylandMouseLayout& l)
+{
+    QByteArray b = QByteArray::fromHex("488d05"); // lea gp_AuGlobal(%rip),%rax
+    put32(b, qint32(qint64(l.gpAuGlobalRva) - qint64(l.setCursorBlankRva + 7)));
+    return b;
+}
+
+QByteArray expectedProcessGrabPatch()
+{
+    return QByteArray::fromHex("488b4728488d742418"); // mov 0x28(%rdi),%rax; lea 0x18(%rsp),%rsi
+}
+
+void appendU64(QByteArray& b, quint64 v)
+{
+    b.append(reinterpret_cast<const char*>(&v), 8);
+}
+
+bool appendRel32Jmp(QByteArray& b, quintptr stubStart, quintptr target)
+{
+    qint32 rel = 0;
+    if (!codepatch::rel32(stubStart + quintptr(b.size()), 5, target, &rel))
+        return false;
+    b.append(char(0xe9));
+    put32(b, rel);
+    return true;
+}
+
+QByteArray makeAbsJmp(quintptr patchAt, quintptr target, int siteLen, bool* ok)
+{
+    qint32 rel = 0;
+    if (siteLen < 5 || !codepatch::rel32(patchAt, 5, target, &rel)) {
+        *ok = false;
+        return QByteArray();
+    }
+    QByteArray j(1, char(0xe9));
+    put32(j, rel);
+    while (j.size() < siteLen)
+        j.append(char(0x90));
+    return j;
+}
+
+bool hasEndbr64(quintptr addr)
+{
+    return std::memcmp(reinterpret_cast<const void*>(addr), "\xf3\x0f\x1e\xfa", 4) == 0;
+}
+
+QJsonObject statusDetails()
+{
+    InFlightGuard flight;
+    wayland_mouse::Controller* w = s_wayland.load(std::memory_order_acquire);
+    return QJsonObject{{QStringLiteral("active"), s_active.load(std::memory_order_seq_cst)},
+                       {QStringLiteral("locked"), w ? queryLocked(w) : false},
+                       {QStringLiteral("processControls"), int(__atomic_load_n(&s_processControlsCount, __ATOMIC_RELAXED))},
+                       {QStringLiteral("rawTakes"), int(__atomic_load_n(&s_rawTakeCount, __ATOMIC_RELAXED))},
+                       {QStringLiteral("lockRequests"), int(__atomic_load_n(&s_lockRequestCount, __ATOMIC_RELAXED))}};
+}
+
+} // namespace
+
+void setStateOps(const StateOps* ops)
+{
+    s_stateOps.store(ops, std::memory_order_release);
+}
+
+void applyDeltaToView(void* view, int dx, int dy, const WaylandMouseLayout& l)
+{
+    if (!view || (dx == 0 && dy == 0))
+        return;
+    auto* bytes = static_cast<quint8*>(view);
+    QMutex* lock = reinterpret_cast<QMutex*>(bytes + l.controlLockOffset);
+    QMutexLocker guard(lock);
+    auto* vecX = reinterpret_cast<qint32*>(bytes + l.mouseVecAtomOffset);
+    auto* vecY = reinterpret_cast<qint32*>(bytes + l.mouseVecAtomOffset + 4);
+    *vecX += dx;
+    *vecY += dy;
+}
+
+bool onProcessControlsLocked(void* view)
+{
+    InFlightGuard flight;
+    if (!s_active.load(std::memory_order_seq_cst))
+        return false;
+    wayland_mouse::Controller* w = s_wayland.load(std::memory_order_acquire);
+    if (!w || !queryLocked(w) || !view)
+        return false;
+    int dx = 0, dy = 0;
+    queryTakeDelta(w, &dx, &dy);
+    applyDeltaToView(view, dx, dy, s_layout);
+    atomicInc(&s_processControlsCount);
+    return true;
+}
+
+bool rawMouseIsActive()
+{
+    InFlightGuard flight;
+    if (s_active.load(std::memory_order_seq_cst)) {
+        wayland_mouse::Controller* w = s_wayland.load(std::memory_order_acquire);
+        if (w && queryLocked(w))
+            return true;
+    }
+    return s_rawActivePtr && __atomic_load_n(s_rawActivePtr, __ATOMIC_ACQUIRE) != 0;
+}
+
+quint64 rawMouseTake()
+{
+    InFlightGuard flight;
+    int dx = 0;
+    int dy = 0;
+    if (s_active.load(std::memory_order_seq_cst)) {
+        wayland_mouse::Controller* w = s_wayland.load(std::memory_order_acquire);
+        if (w && queryLocked(w)) {
+            queryTakeDelta(w, &dx, &dy);
+            atomicInc(&s_rawTakeCount);
+            return quint64(quint32(dx)) | (quint64(quint32(dy)) << 32);
+        }
+    }
+    if (s_rawXPtr)
+        dx = __atomic_exchange_n(s_rawXPtr, 0, __ATOMIC_SEQ_CST);
+    if (s_rawYPtr)
+        dy = __atomic_exchange_n(s_rawYPtr, 0, __ATOMIC_SEQ_CST);
+    return quint64(quint32(dx)) | (quint64(quint32(dy)) << 32);
+}
+
+void onGrabMouse(void* view)
+{
+    InFlightGuard flight;
+    const bool fromSetCursor = t_keepLockAcrossRelease;
+    t_keepLockAcrossRelease = false;
+    if (!s_active.load(std::memory_order_seq_cst))
+        return;
+    wayland_mouse::Controller* w = s_wayland.load(std::memory_order_acquire);
+    if (!w || !view)
+        return;
+    const auto* bytes = static_cast<const quint8*>(view);
+    const bool freeMouse = bytes[s_layout.freeMouseOffset] != 0;
+    const bool sceneRendered = bytes[s_layout.sceneRenderedOffset] != 0;
+    auto* widget = reinterpret_cast<QWidget*>(view);
+    if (!freeMouse && sceneRendered && queryHasFocus(widget)) {
+        if (callLockForWidget(w, widget) && !fromSetCursor)
+            atomicInc(&s_lockRequestCount);
+    }
+}
+
+void onReleaseMouse()
+{
+    InFlightGuard flight;
+    if (t_keepLockAcrossRelease) {
+        t_keepLockAcrossRelease = false;
+        return;
+    }
+    if (!s_active.load(std::memory_order_seq_cst))
+        return;
+    wayland_mouse::Controller* w = s_wayland.load(std::memory_order_acquire);
+    if (w)
+        callUnlock(w);
+}
+
+void onSetCursorBlank(void* view, void* sceneAtom)
+{
+    InFlightGuard flight;
+    t_keepLockAcrossRelease = false;
+    if (!s_active.load(std::memory_order_seq_cst))
+        return;
+    wayland_mouse::Controller* w = s_wayland.load(std::memory_order_acquire);
+    if (!w || !view)
+        return;
+    const auto* bytes = static_cast<const quint8*>(view);
+    const bool freeMouse = bytes[s_layout.freeMouseOffset] != 0;
+    const bool sceneRendered = bytes[s_layout.sceneRenderedOffset] != 0;
+    auto* widget = reinterpret_cast<QWidget*>(view);
+    QCoreApplication* app = QCoreApplication::instance();
+    const bool connected = app && s_isSceneConnected && s_isSceneConnected(app);
+    const bool inTransition = sceneAtom && s_isInTransition && s_isInTransition(sceneAtom);
+    // Lock in blank-cursor character-look mode whenever focused, even if MouseGrab is false.
+    // OpenShores 2.0.9.6 AuDesignerView::SetCursor(DaPerson*) (0xa89324..0xa893a7) exits every
+    // branch after setCursorBlankRva via 0xa89288 -> ReleaseMouse() or 0xa893a7 -> GrabMouse(),
+    // and both clear t_keepLockAcrossRelease immediately.
+    if (!freeMouse && sceneRendered && sceneAtom && !inTransition && connected && queryHasFocus(widget)) {
+        if (callLockForWidget(w, widget)) {
+            t_keepLockAcrossRelease = true;
+            atomicInc(&s_lockRequestCount);
+            return;
+        }
+    }
+    callUnlock(w);
+}
+
+volatile long* processControlsCounter() { return &s_processControlsCount; }
+volatile long* rawTakeCounter() { return &s_rawTakeCount; }
+volatile long* lockRequestCounter() { return &s_lockRequestCount; }
+int inFlightCount() { return s_inFlight.load(std::memory_order_acquire); }
+
+} // namespace waylandMouseHook
+
+bool checkWaylandMouseLayout(quintptr base, const WaylandMouseLayout& l, QString* why)
+{
+    using waylandMouseHook::hasEndbr64;
+    auto fail = [&](const QString& msg) {
+        if (why)
+            *why = msg;
+        return false;
+    };
+    if (!base || !l.rawIsActiveRva || !l.rawTakeRva || !l.rawActiveVarRva || !l.rawXVarRva || !l.rawYVarRva ||
+        !l.grabMouseRva || !l.releaseMouseRva || !l.setCursorRva || !l.setCursorBlankRva || !l.gpAuGlobalRva ||
+        !l.isSceneConnectedRva || !l.isInTransitionRva || !l.processPart0Rva || !l.processGrabRva ||
+        !l.processUiRva || !l.freeMouseOffset || !l.mouseGrabbedOffset || !l.sceneRenderedOffset ||
+        !l.mouseVecAtomOffset || !l.controlLockOffset) {
+        return fail(QStringLiteral("Wayland mouse-look layout is incomplete for this build"));
+    }
+    if (!hasEndbr64(base + l.rawIsActiveRva))
+        return fail(QStringLiteral("AuRawMouse::IsActive prologue mismatch"));
+    if (!hasEndbr64(base + l.rawTakeRva))
+        return fail(QStringLiteral("AuRawMouse::Take prologue mismatch"));
+    if (!hasEndbr64(base + l.grabMouseRva))
+        return fail(QStringLiteral("AuDesignerView::GrabMouse prologue mismatch"));
+    if (!hasEndbr64(base + l.releaseMouseRva))
+        return fail(QStringLiteral("AuDesignerView::ReleaseMouse prologue mismatch"));
+
+    auto matchAt = [&](quint32 rva, const QByteArray& expect, const char* name) {
+        if (std::memcmp(reinterpret_cast<const void*>(base + rva), expect.constData(), size_t(expect.size())) != 0)
+            return fail(QStringLiteral("%1 bytes do not match this build").arg(QLatin1String(name)));
+        return true;
+    };
+    if (!matchAt(l.rawIsActiveRva + 4, waylandMouseHook::expectedIsActivePatch(l), "AuRawMouse::IsActive"))
+        return false;
+    if (!matchAt(l.rawTakeRva + 4, waylandMouseHook::expectedTakePatch(l), "AuRawMouse::Take"))
+        return false;
+    if (!matchAt(l.grabMouseRva + 4, waylandMouseHook::expectedGrabPatch(l), "AuDesignerView::GrabMouse"))
+        return false;
+    if (!matchAt(l.releaseMouseRva + 4, waylandMouseHook::expectedReleasePatch(), "AuDesignerView::ReleaseMouse"))
+        return false;
+    if (!matchAt(l.setCursorBlankRva, waylandMouseHook::expectedSetCursorBlankPatch(l),
+                 "AuDesignerView::SetCursor(DaPerson*)"))
+        return false;
+    if (!matchAt(l.processGrabRva, waylandMouseHook::expectedProcessGrabPatch(),
+                 "AuDesignerView::ProcessControls() [clone .part.0]"))
+        return false;
+    if (why)
+        why->clear();
+    return true;
+}
+
+bool installWaylandMouseLook(quintptr base, const WaylandMouseLayout& l, wayland_mouse::Controller* ctrl,
+                             GuardState* state, PatchWriteFn write)
+{
+    using namespace waylandMouseHook;
+    state->installed = false;
+    if (!ctrl) {
+        state->why = QStringLiteral("no Wayland mouse controller");
+        return false;
+    }
+    if (!checkWaylandMouseLayout(base, l, &state->why))
+        return false;
+    if (s_block.code) {
+        state->why = QStringLiteral("Wayland mouse-look hooks are already installed");
+        return false;
+    }
+
+    const codepatch::NearBlock block = codepatch::allocNear(base + l.processGrabRva);
+    if (!block.code) {
+        state->why = QStringLiteral("no memory near the client's code for Wayland mouse-look stubs");
+        return false;
+    }
+
+    // Build all 6 stubs inside block.code (16-byte aligned between stubs).
+    quintptr cursor = reinterpret_cast<quintptr>(block.code);
+    auto placeStub = [&](const QByteArray& stub) -> quintptr {
+        const quintptr start = cursor;
+        std::memcpy(reinterpret_cast<void*>(start), stub.constData(), size_t(stub.size()));
+        cursor += quintptr((stub.size() + 15) & ~15);
+        return start;
+    };
+
+    bool ok = true;
+    QVector<SavedPatchSite> sites;
+
+    // 1. AuRawMouse::IsActive()+4 -> movabs rax, rawMouseIsActive; jmp rax
+    {
+        QByteArray stub = QByteArray::fromHex("48b8");
+        appendU64(stub, quint64(reinterpret_cast<quintptr>(&rawMouseIsActive)));
+        stub.append(QByteArray::fromHex("ffe0"));
+        const quintptr target = placeStub(stub);
+        const quintptr patchAt = base + l.rawIsActiveRva + 4;
+        const QByteArray expect = expectedIsActivePatch(l);
+        sites.append({patchAt, expect, makeAbsJmp(patchAt, target, expect.size(), &ok)});
+    }
+    // 2. AuRawMouse::Take()+4 -> movabs rax, rawMouseTake; jmp rax
+    {
+        QByteArray stub = QByteArray::fromHex("48b8");
+        appendU64(stub, quint64(reinterpret_cast<quintptr>(&rawMouseTake)));
+        stub.append(QByteArray::fromHex("ffe0"));
+        const quintptr target = placeStub(stub);
+        const quintptr patchAt = base + l.rawTakeRva + 4;
+        const QByteArray expect = expectedTakePatch(l);
+        sites.append({patchAt, expect, makeAbsJmp(patchAt, target, expect.size(), &ok)});
+    }
+    // 3. AuDesignerView::GrabMouse()+4 -> push rdi; call onGrabMouse; pop rdi; cmpb $0,off(rdi); jmp resume
+    {
+        const quintptr start = cursor;
+        QByteArray stub = QByteArray::fromHex("5748b8");
+        appendU64(stub, quint64(reinterpret_cast<quintptr>(&onGrabMouse)));
+        stub.append(QByteArray::fromHex("ffd05f"));
+        stub.append(expectedGrabPatch(l));
+        ok = ok && appendRel32Jmp(stub, start, base + l.grabMouseRva + 11);
+        placeStub(stub);
+        const quintptr patchAt = base + l.grabMouseRva + 4;
+        const QByteArray expect = expectedGrabPatch(l);
+        sites.append({patchAt, expect, makeAbsJmp(patchAt, start, expect.size(), &ok)});
+    }
+    // 4. AuDesignerView::ReleaseMouse()+4 -> push rdi; call onReleaseMouse; pop rdi; push r12; push rbx; sub $8,rsp; jmp resume
+    {
+        const quintptr start = cursor;
+        QByteArray stub = QByteArray::fromHex("5748b8");
+        appendU64(stub, quint64(reinterpret_cast<quintptr>(&onReleaseMouse)));
+        stub.append(QByteArray::fromHex("ffd05f"));
+        stub.append(expectedReleasePatch());
+        ok = ok && appendRel32Jmp(stub, start, base + l.releaseMouseRva + 11);
+        placeStub(stub);
+        const quintptr patchAt = base + l.releaseMouseRva + 4;
+        const QByteArray expect = expectedReleasePatch();
+        sites.append({patchAt, expect, makeAbsJmp(patchAt, start, expect.size(), &ok)});
+    }
+    // 5. AuDesignerView::SetCursor(DaPerson*) blank-cursor branch -> save caller-saved, call onSetCursorBlank(rbp, r12), load gp_AuGlobal, jmp resume
+    {
+        const quintptr start = cursor;
+        QByteArray stub = QByteArray::fromHex("515256574150415141524153" // push rcx,rdx,rsi,rdi,r8,r9,r10,r11
+                                              "4889ef4c89e6"             // mov rdi,rbp; mov rsi,r12
+                                              "48b8");
+        appendU64(stub, quint64(reinterpret_cast<quintptr>(&onSetCursorBlank)));
+        stub.append(QByteArray::fromHex("ffd0"
+                                        "415b415a415941585f5e5a59" // pop r11,r10,r9,r8,rdi,rsi,rdx,rcx
+                                        "48b8"));
+        appendU64(stub, quint64(base + l.gpAuGlobalRva));
+        ok = ok && appendRel32Jmp(stub, start, base + l.setCursorBlankRva + 7);
+        placeStub(stub);
+        const quintptr patchAt = base + l.setCursorBlankRva;
+        const QByteArray expect = expectedSetCursorBlankPatch(l);
+        sites.append({patchAt, expect, makeAbsJmp(patchAt, start, expect.size(), &ok)});
+    }
+    // 6. AuDesignerView::ProcessControls() [clone .part.0] grab block -> call onProcessControlsLocked(rbp); if true jmp processUiRva; else orig+resume
+    {
+        const quintptr start = cursor;
+        QByteArray stub = QByteArray::fromHex("4889ef48b8"); // mov rdi,rbp; movabs rax,...
+        appendU64(stub, quint64(reinterpret_cast<quintptr>(&onProcessControlsLocked)));
+        stub.append(QByteArray::fromHex("ffd084c07405")); // call rax; test al,al; jz +5
+        ok = ok && appendRel32Jmp(stub, start, base + l.processUiRva);
+        stub.append(QByteArray::fromHex("4889ef")); // mov rdi,rbp
+        stub.append(expectedProcessGrabPatch());
+        ok = ok && appendRel32Jmp(stub, start, base + l.processGrabRva + 9);
+        placeStub(stub);
+        const quintptr patchAt = base + l.processGrabRva;
+        const QByteArray expect = expectedProcessGrabPatch();
+        sites.append({patchAt, expect, makeAbsJmp(patchAt, start, expect.size(), &ok)});
+    }
+
+    if (!ok) {
+        codepatch::freeNear(block);
+        state->why = QStringLiteral("Wayland mouse-look stubs are out of rel32 jump range");
+        return false;
+    }
+    if (!codepatch::finishCode(block)) {
+        codepatch::freeNear(block);
+        state->why = QStringLiteral("couldn't make Wayland mouse-look stubs executable");
+        return false;
+    }
+
+    s_active.store(false, std::memory_order_release);
+    s_layout = l;
+    s_base = base;
+    s_rawActivePtr = reinterpret_cast<volatile qint32*>(base + l.rawActiveVarRva);
+    s_rawXPtr = reinterpret_cast<volatile qint32*>(base + l.rawXVarRva);
+    s_rawYPtr = reinterpret_cast<volatile qint32*>(base + l.rawYVarRva);
+    s_isSceneConnected = l.isSceneConnectedRva ? reinterpret_cast<bool (*)(const void*)>(base + l.isSceneConnectedRva) : nullptr;
+    s_isInTransition = l.isInTransitionRva ? reinterpret_cast<bool (*)(const void*)>(base + l.isInTransitionRva) : nullptr;
+    s_wayland.store(ctrl, std::memory_order_release);
+
+    QStringList notes;
+    for (int i = 0; i < sites.size(); ++i) {
+        QString why;
+        if (write(sites[i].at, sites[i].expect, sites[i].patch, &why)) {
+            if (!why.isEmpty())
+                notes.append(why);
+            continue;
+        }
+        bool allUndone = true;
+        for (int k = i - 1; k >= 0; --k) {
+            QString undoWhy;
+            if (!write(sites[k].at, sites[k].patch, sites[k].expect, &undoWhy))
+                allUndone = false;
+        }
+        while (s_inFlight.load(std::memory_order_seq_cst) != 0)
+            QThread::yieldCurrentThread();
+        t_keepLockAcrossRelease = false;
+        s_wayland.store(nullptr, std::memory_order_release);
+        if (allUndone && i == 0) {
+            codepatch::freeNear(block);
+            state->why = why;
+            return false;
+        }
+        if (allUndone) {
+            // Earlier sites were briefly live before rollback: keep the stub page mapped.
+            s_retiredBlocks.append(block);
+            state->why = why;
+            return false;
+        }
+        s_block = block;
+        s_savedSites = sites;
+        state->installed = true;
+        state->why = QStringLiteral("partially installed: %1, and an earlier site couldn't be restored; stubs stay inert").arg(why);
+        return true;
+    }
+
+    s_block = block;
+    s_savedSites = sites;
+    s_active.store(true, std::memory_order_release);
+    state->fired = processControlsCounter();
+    state->details = statusDetails;
+    state->installed = true;
+    state->why = notes.join(QStringLiteral("; "));
+    return true;
+}
+
+void uninstallWaylandMouseLook(PatchWriteFn write)
+{
+    using namespace waylandMouseHook;
+    // Dekker pair with InFlightGuard::ctor (seq_cst fetch_add) and s_active.load(seq_cst) so no
+    // reader can miss s_active=false while uninstall skips waiting for that reader's s_inFlight bump.
+    s_active.store(false, std::memory_order_seq_cst);
+    t_keepLockAcrossRelease = false;
+
+    for (int i = s_savedSites.size() - 1; i >= 0; --i) {
+        QString why;
+        write(s_savedSites[i].at, s_savedSites[i].patch, s_savedSites[i].expect, &why);
+    }
+    s_savedSites.clear();
+
+    // Drain any thread already inside a C++ hook before clearing s_wayland so the caller can
+    // safely destroy the wayland_mouse::Controller right after this returns.
+    while (s_inFlight.load(std::memory_order_seq_cst) != 0)
+        QThread::yieldCurrentThread();
+    s_wayland.store(nullptr, std::memory_order_release);
+
+    // Keep the stub page mapped for process lifetime so an AuModel thread that jumped into the
+    // 5-byte entry right before restore can finish its inert fallback without hitting unmapped code.
+    if (s_block.code) {
+        s_retiredBlocks.append(s_block);
+        s_block = codepatch::NearBlock{};
+    }
+}
+
+#else // !__linux__
+
+namespace waylandMouseHook {
+void setStateOps(const StateOps*) {}
+void applyDeltaToView(void*, int, int, const WaylandMouseLayout&) {}
+bool onProcessControlsLocked(void*) { return false; }
+bool rawMouseIsActive() { return false; }
+quint64 rawMouseTake() { return 0; }
+void onGrabMouse(void*) {}
+void onReleaseMouse() {}
+void onSetCursorBlank(void*, void*) {}
+static volatile long s_zero = 0;
+volatile long* processControlsCounter() { return &s_zero; }
+volatile long* rawTakeCounter() { return &s_zero; }
+volatile long* lockRequestCounter() { return &s_zero; }
+int inFlightCount() { return 0; }
+} // namespace waylandMouseHook
+
+bool checkWaylandMouseLayout(quintptr, const WaylandMouseLayout&, QString* why)
+{
+    if (why)
+        *why = QStringLiteral("Linux Wayland only");
+    return false;
+}
+
+bool installWaylandMouseLook(quintptr, const WaylandMouseLayout&, wayland_mouse::Controller*, GuardState* state,
+                             PatchWriteFn)
+{
+    state->installed = false;
+    state->why = QStringLiteral("Linux Wayland only");
+    return false;
+}
+
+void uninstallWaylandMouseLook(PatchWriteFn) {}
+
+#endif // __linux__
