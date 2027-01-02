@@ -45,8 +45,8 @@ P3 applyPoint(const double m[16], const P3& p)
     return {m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7], m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]};
 }
 
-// Writes one AuScPart::Pack blob (type 1 = Part_Mesh, type 4 = Part_Hull, version 0x11) of quads given CCW from front.
-QByteArray packQuads(quint8 partType, quint8 bits, const QVector<QPair<std::array<P3, 4>, float>>& quads, const QString& group = QString())
+// Writes one AuScPart::Pack blob (type 1 = Part_Mesh, type 4 = Part_Hull, version 0x11) of quads given CCW from front; the last `painted` of them have a paint colour.
+QByteArray packQuads(quint8 partType, quint8 bits, const QVector<QPair<std::array<P3, 4>, float>>& quads, const QString& group = QString(), int painted = 0)
 {
     QByteArray ba;
     QDataStream out(&ba, QIODevice::WriteOnly);
@@ -55,16 +55,20 @@ QByteArray packQuads(quint8 partType, quint8 bits, const QVector<QPair<std::arra
     out << quint8(0xf0 | (bits & 0x0f)) << quint8(0x11);
     out << quint32(0) << QString() << group;
     out << quint32(quads.size());
+    int at = 0;
     for (const auto& q : quads) {
         const auto& c = q.first;
         const float opacity = q.second;
         const P3 nRaw = cross(sub(c[1], c[0]), sub(c[2], c[0]));
         const double nl = len(nRaw);
         const P3 n = nl > 0 ? P3{nRaw.x / nl, nRaw.y / nl, nRaw.z / nl} : P3{0, 0, 1};
-        const quint8 has = opacity != 1.f ? 0x04 : 0x00;
+        const bool isPainted = at++ >= quads.size() - painted;
+        const quint8 has = (opacity != 1.f ? 0x04 : 0x00) | (isPainted ? 0x08 : 0x00);
         out << quint8(2) << has; // quad
         if (has & 0x04)
             out << opacity;
+        if (has & 0x08)
+            out << QColor(40, 44, 52);
         static const float uv[4][2] = {{0.f, 0.f}, {1.f, 0.f}, {1.f, 1.f}, {0.f, 1.f}};
         static const int order[6] = {0, 3, 2, 2, 1, 0}; // stored CW seen from front
         for (int idx : order)
@@ -352,6 +356,54 @@ TEST(faces_good_ones_have_size_and_matrix)
 
     // Omitted part returns nullopt with no refusal word.
     CHECK(!ship::faceOfPacked(13, packQuads(1, 0x04, {{top, 1.f}}), tag, true, &why).has_value() && why.isEmpty());
+}
+
+TEST(faces_unpainted_screen_in_a_painted_housing)
+{
+    ship::Tag tag;
+    tag.kind = QStringLiteral("status");
+    QString why;
+    // A 4 x 2 ft screen facing aft, in a housing 0.5 ft deep: its back, top and bottom, and a border in the screen's own plane.
+    const std::array<P3, 4> screen = {{{0.0, 0.0, 0.0}, {4.0, 0.0, 0.0}, {4.0, 0.0, 2.0}, {0.0, 0.0, 2.0}}};
+    const std::array<P3, 4> back = {{{4.0, 0.5, 0.0}, {0.0, 0.5, 0.0}, {0.0, 0.5, 2.0}, {4.0, 0.5, 2.0}}};
+    const std::array<P3, 4> top = {{{0.0, 0.0, 2.0}, {4.0, 0.0, 2.0}, {4.0, 0.5, 2.0}, {0.0, 0.5, 2.0}}};
+    const std::array<P3, 4> bottom = {{{0.0, 0.5, 0.0}, {4.0, 0.5, 0.0}, {4.0, 0.0, 0.0}, {0.0, 0.0, 0.0}}};
+    const std::array<P3, 4> border = {{{0.0, 0.0, 2.0}, {4.0, 0.0, 2.0}, {4.0, 0.0, 2.5}, {0.0, 0.0, 2.5}}};
+
+    const std::optional<ship::Face> f = ship::faceOfPacked(1, packQuads(1, 0, {{screen, 1.f}, {back, 1.f}, {top, 1.f}, {bottom, 1.f}}, QString(), 3), tag, false, &why);
+    CHECK(f.has_value() && why.isEmpty());
+    if (f) {
+        CHECK(std::fabs(f->widthFt - 4.f) < 1e-4f && std::fabs(f->heightFt - 2.f) < 1e-4f);
+        CHECK(dist(applyPoint(f->toShip, {0.0, 0.0, 0.0}), {2.0, 0.0, 1.0}) < 1e-6);
+    }
+
+    // As before: without paint, or with nothing but paint, the piece counts as a whole.
+    CHECK(!ship::faceOfPacked(2, packQuads(1, 0, {{screen, 1.f}, {back, 1.f}, {top, 1.f}, {bottom, 1.f}}), tag, false, &why).has_value() && why == QLatin1String("bent"));
+    CHECK(!ship::faceOfPacked(3, packQuads(1, 0, {{screen, 1.f}, {back, 1.f}, {top, 1.f}, {bottom, 1.f}}, QString(), 4), tag, false, &why).has_value() && why == QLatin1String("bent"));
+    CHECK(ship::faceOfPacked(4, packQuads(1, 0, {{screen, 1.f}}, QString(), 1), tag, false, &why).has_value() && why.isEmpty());
+    // A flat piece with a painted border is one face with its border, as before.
+    const std::optional<ship::Face> whole = ship::faceOfPacked(5, packQuads(1, 0, {{screen, 1.f}, {border, 1.f}}, QString(), 1), tag, false, &why);
+    CHECK(whole.has_value() && std::fabs(whole->heightFt - 2.5f) < 1e-4f);
+    // The screen's own fault is still one, under the whole piece's word; a tilted hologram stays refused.
+    CHECK(!ship::faceOfPacked(6, packQuads(1, 0, {{screen, 1.f}, {top, 1.f}, {back, 1.f}}, QString(), 1), tag, false, &why).has_value() && why == QLatin1String("bent"));
+    CHECK(!ship::faceOfPacked(7, packQuads(1, 0, {{screen, 1.f}, {back, 1.f}, {top, 1.f}}, QString(), 2), tag, true, &why).has_value() && why == QLatin1String("bent"));
+    // A level screen on a painted foot, for a hologram, and without a place for the word.
+    const std::array<P3, 4> pad = {{{0.0, 0.0, 1.0}, {3.0, 0.0, 1.0}, {3.0, 2.0, 1.0}, {0.0, 2.0, 1.0}}};
+    const std::array<P3, 4> foot = {{{0.0, 0.0, 0.0}, {3.0, 0.0, 0.0}, {3.0, 0.0, 1.0}, {0.0, 0.0, 1.0}}};
+    CHECK(ship::faceOfPacked(8, packQuads(1, 0, {{pad, 1.f}, {foot, 1.f}}, QString(), 1), tag, true, nullptr).has_value());
+    // A flat L with one leg painted: the other leg is the screen.
+    const std::array<P3, 4> leg = {{{0.0, 0.0, 2.0}, {1.0, 0.0, 2.0}, {1.0, 0.0, 5.0}, {0.0, 0.0, 5.0}}};
+    CHECK(ship::faceOfPacked(9, packQuads(1, 0, {{screen, 1.f}, {leg, 1.f}}, QString(), 1), tag, false, &why).has_value() && why.isEmpty());
+    // A sliver that was left unpainted isn't a screen.
+    const std::array<P3, 4> sliver = {{{0.0, 0.0, 0.0}, {4.0, 0.0, 0.0}, {4.0, 0.0, 0.01}, {0.0, 0.0, 0.01}}};
+    CHECK(!ship::faceOfPacked(10, packQuads(1, 0, {{sliver, 1.f}, {back, 1.f}, {top, 1.f}}, QString(), 2), tag, false, &why).has_value() && why == QLatin1String("bent"));
+
+    // The same in a building.
+    ship::Kinds kinds;
+    kinds.insert(QStringLiteral("status"), false);
+    QVector<ship::Face> faces;
+    CHECK(ship::facesInBuilding({packQuads(4, 0, {{screen, 1.f}, {back, 1.f}, {top, 1.f}, {bottom, 1.f}}, QStringLiteral("Lobby #osd1-status"), 3)}, kinds, &faces));
+    CHECK(faces.size() == 1 && std::fabs(faces[0].heightFt - 2.f) < 1e-4f);
 }
 
 TEST(faces_wrong_ones_are_refused_by_name)

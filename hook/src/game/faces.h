@@ -41,7 +41,8 @@ struct RefusedFace
 
 // The one face of a part, from its packed form (AuScPart::Pack; Drydock documents the layout in packages/core-rs/rust/src/format/parts.rs).
 // None, with the word in `refusal`, for a part that can't be a display; without a word for one that is left out of the ship. It touches nothing of the game: the tests run it on
-// hook/tests/faces/. Drydock finds the same face by the same steps (interior/display_tags.rs, face_round).
+// hook/tests/faces/. A part that isn't one face as a whole, and has paint on some of its triangles only, has its face in the others.
+// Drydock finds the same face by the same steps (interior/display_tags.rs, face_round).
 std::optional<Face> faceOfPacked(uint16_t part, const QByteArray& packed, const Tag& tag, bool level, QString* refusal);
 
 // Extracts display quad faces from a building's packed parts: accepts both part type 4 (Hull, building exteriors)
@@ -56,6 +57,7 @@ struct PackedCorner
     float uv[2];
     float normal[3] = {};
     uint8_t texIndex = 0;
+    bool isPainted = false; // its face has a paint colour of its own (AuScFace::IsPainted)
 };
 
 // Reads the type, the bits and the faces of a packed part (AuScPart::operator>>, AuScFaceList; data/designs/auscparts.cpp:453-467, :534-542, math/auscface.cpp:4236-4279). `each` is given every triangle,

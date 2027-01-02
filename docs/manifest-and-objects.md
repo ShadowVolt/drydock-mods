@@ -235,6 +235,7 @@ Parsers scan whitespace-separated tokens independently per family (`display`, `a
 - `#osd1-` is **frozen** (API 1.0/1.1): `-f<height>` and `-holo` are rejected on `#osd1-` tags.
 - `<pack-or-tag-id>`: display pack ID or a code mod's `tag_id` (never `anim`, `light`, `model`, `x`, or `sys`). `kit/displays` declares `"tag_id": "dd"` and accepts `#osm1-dd-<kind>`, legacy `#osm1-displays-<kind>`, `#osd2-<kind>`, and `#osd1-<kind>`.
 - `<kind>`: code-mod display kind or `displays.json` `kind` (`^[a-z][a-z0-9_]{0,31}$`).
+- The display's face is the tagged part as a whole when that is one flat rectangle. Otherwise, if only some of its triangles have a paint colour, the ones without (a texture alone is not paint) are the face, so a screen can be one piece with its painted frame, housing, or foot. Paint everything but the screen: an unpainted back would be taken as the face.
 - `<look>`: 1–2 digit theme index; optional `h` selects the high-contrast palette.
 - `-z<size>`: 2–3 digits in hundredths (minimum `10`).
 - `-f<height>`: **API 1.2** (`#osd2-` / `#osm1-` only): 2–3 digits in tenths of a foot (`1`..`999`, e.g. `-f45` = `4.5` ft). Populates `OsmDisplayInfo.raise_ft`.
